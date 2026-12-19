@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/trm-proto", "crates/trm-daemon", "crates/trm-ui"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+thiserror = "2"
+rustix = { version = "1", features = ["process"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+trm-proto = { path = "crates/trm-proto" }
+# gpui is pre-1.0: keep the pin exact and upgrade gpui-kit (which pins gpui + gpui-component) as one unit.
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

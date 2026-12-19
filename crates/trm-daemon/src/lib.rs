@@ -1,0 +1,6 @@
+//! Headless Linux daemon behind `trm-ui`: Unix socket server plus the stdio `connect` bridge.
+
+pub mod connect;
+pub mod error;
+pub mod paths;
+pub mod serve;
