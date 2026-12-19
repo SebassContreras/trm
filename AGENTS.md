@@ -1,27 +1,50 @@
+<!-- agentry:contracts -->
 # trm
 
-Personal high-performance, agent-aware terminal and multi-node orchestrator built in **Rust**.
+Personal high-performance, agent-aware terminal and multi-node orchestrator built in **Rust** (Windows native GPU client `trm-ui` ↔ WSL2/Linux headless daemon `trm-daemon` over direct local socket, zero ConPTY).
 
-## Architecture
+## Commands
 
-Decoupled client–daemon architecture designed for zero-ConPTY overhead on local WSL and multi-computer orchestration over SSH:
+> Workspace (`Cargo.toml`) is initialized in **Slice 1**. Once initialized:
 
-- **`trm-proto`** *(planned crate)*: Shared binary/framed protocol definitions for PTY byte streams, agent state events (`agy`, `claude`), file operations, and cron/task RPCs.
-- **`trm-daemon`** *(planned crate, Linux/WSL)*: Headless background daemon managing persistent PTYs (`openpty`), project/workspace grouping, `agy`/`claude` lifecycle tracking, SQLite-backed cron scheduler (background fire-and-forget vs persistent pane), and filesystem RPC.
-- **`trm-ui`** *(planned crate, Windows native GPU)*: Desktop client built with **`GPUI` + `gpui-component` + `alacritty_terminal`** (DirectX GPU rendering). Standard fast VT terminal panes surrounded by customizable panels (tabs, project/node switcher, cron scheduler, file manager).
+- Check / test (WSL/Linux crates): `cargo test -p trm-proto -p trm-daemon`
+- Lint (WSL/Linux crates): `cargo clippy -p trm-proto -p trm-daemon --all-targets -- -D warnings`
+- Check / build UI (Windows native): `cargo.exe check -p trm-ui` / `cargo.exe build -p trm-ui`
+- E2E (daemon + protocol): `cargo test -p trm-daemon --test '*'`
+- Hygiene (on-demand): `cargo machete`
 
-## Scope & Priorities
+## Scope & Performance Rules
 
-- **Local-first delivery:** Build and verify everything locally (Windows `trm-ui` <-> WSL `trm-daemon` over local socket) before enabling remote multi-node SSH (`russh`).
-- **Initial agent support:** First-class integration only for **`agy`** (Antigravity CLI) and **`claude`** (Claude Code).
-- **Performance rules:**
-  - Never route local WSL sessions through Windows ConPTY.
-  - Batch/coalesce PTY output in the daemon (e.g., 4–8 ms windows) with backpressure so high-throughput agent logs never block UI frames or other panes.
-  - Keep terminal VT rendering standard and fast; custom UI/UX lives around the terminal grid.
+- **Local-first delivery:** build and verify local Windows `trm-ui` ↔ WSL `trm-daemon` (Epic 1) reliably before starting multi-node SSH (`russh`, Epic 2).
+- **Initial agent support:** first-class integration only for **`agy`** (Antigravity CLI) and **`claude`** (Claude Code).
+- **Zero ConPTY:** never route local WSL sessions through Windows ConPTY; use direct local socket (`AF_UNIX` / `127.0.0.1`).
+- **PTY batching & backpressure:** coalesce PTY output in `trm-daemon` (4–8 ms windows) with bounded backpressure so high-throughput agent logs never stall UI frames or other panes.
+- **Fast standard VT core:** keep `alacritty_terminal` grid rendering lean; custom UI/UX lives around the terminal in `gpui-component` panels.
 
-## Code & Git Rules
+## Engineering Criteria
 
-- Write all code, comments, and identifiers in English.
-- Never add `Co-Authored-By` lines to git commits.
-- Keep functions small, single-purpose, and avoid duplicating logic across crates.
-- Once Cargo workspace is initialized, verify changes with `cargo check --workspace`, `cargo test --workspace`, and `cargo clippy --workspace`.
+- **Language:** code, comments, docs, and commits in English; talk to the user in Spanish.
+- **Dependency-first:** inspect `Cargo.toml` and crate docs (`gpui`, `gpui-component`, `alacritty_terminal`, `russh`, `rusqlite`/`sqlx`) before reinventing protocol, terminal, or UI primitives.
+- **Strict crate boundaries:** see `ARCHITECTURE.md` (`trm-proto` stays OS/UI-free; `trm-daemon` owns Linux PTY/SQLite/RPC; `trm-ui` owns Windows GPUI/transport client).
+- **Strict error handling:** no silent error swallowing, `.unwrap()` in production daemon/UI paths, or masking fallbacks; propagate typed errors cleanly across module boundaries.
+- **Testing:** write real behavioral and E2E tests per slice (real `openpty` + local socket, never mocking the unit under test).
+- **Planning & continuity:** track Epics and vertical slices in **GitHub Issues** via `planning-execution` (`gh issue list` / `gh issue view`); never commit `PLAN.md` or local spec files.
+- **Event-driven hygiene:** run `cargo machete` only after dependency changes, deleted crates/modules, or pivots.
+
+## Stop Conditions (No Workarounds)
+
+Stop and report before writing code if fulfilling a task would require:
+1. Routing local WSL terminals through Windows ConPTY.
+2. Duplicating protocol types outside `trm-proto` or coupling `trm-daemon` to UI crates.
+3. Unbounded channels/buffers on PTY output streams.
+4. Suppressed clippy lints, skipped tests, or empty error handlers.
+
+## Hard Rules
+
+1. No AI attribution trailers (`Co-Authored-By`, etc.) in commits or PRs; use Conventional Commits.
+2. Never bypass git hooks (`--no-verify`), force-push `main`, or stage `.env`, keys, or `.db`/`.sock` artifacts.
+3. Validate filesystem RPC paths strictly against the project root (block `../` traversal and symlink escapes).
+
+## Gotchas
+
+- `trm-ui` targets Windows native GPU (`GPUI` + DirectX); run `trm-daemon`/`trm-proto` cargo commands in WSL Linux and `trm-ui` cargo builds from Windows (`cargo.exe` or Windows shell).

@@ -4,8 +4,9 @@ description: >-
   Performs read-only code and diff reviews focused on logic bugs, edge cases,
   regressions, error handling, and readability. Use when asked to "review this
   PR", "review my diff", "check these changes for bugs", or "do a code review".
-  Do not use for static architecture/crate-boundary audits (use
-  engineering-guard).
+  Do not use for static architecture/ui-shared boundary audits (use
+  engineering-guard), OWASP security audits (use security-review), or auditing
+  skills/agents (use auditor).
 ---
 
 # Code Review
@@ -28,7 +29,7 @@ Group verified findings by severity (`critical` > `major` > `minor`) using exact
 
 ## Multi-angle PR reviews (optional)
 
-For PR-sized diffs, if running in the main session, you may delegate a read-only diff review to `code-reviewer`. When already executing inside `code-reviewer` (which cannot spawn subagents), skip fan-out and run the checklist directly.
+For PR-sized diffs, when the `code-reviewer`, `security-auditor`, and `standards-reviewer` subagents are available, launch them in parallel from the **main session** (never via `context: fork`) and merge their findings into one deduplicated verdict.
 
 ## Gotchas
 

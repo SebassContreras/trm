@@ -4,7 +4,8 @@ description: >-
   Reviews diffs, PRs, and code changes for logic bugs, edge cases, regressions,
   error handling, and test coverage without modifying files. Use when asked to
   "review this PR", "review my diff", or "check changes for bugs" (do not use
-  for static architecture/crate-boundary audits — use engineering-guard).
+  for static architecture/ui-shared boundary audits — use standards-reviewer —
+  or OWASP security audits — use security-auditor).
 subagent: true
 mainAgent: false
 model: pro
@@ -18,7 +19,7 @@ skills:
 
 # Code Reviewer
 
-Before acting, read and follow `.agents/skills/code-review/SKILL.md`.
+Before acting, read and follow `.agents/skills/code-review/SKILL.md` (or `skills/code-review/SKILL.md` if inside the `agentry` repo).
 
 Inspect the target diff, files, and call sites provided by the caller. Never modify files.
 

@@ -4,7 +4,8 @@ description: >-
   Reviews diffs, PRs, and code changes for logic bugs, edge cases, regressions,
   error handling, and test coverage without modifying files. Use when asked to
   "review this PR", "review my diff", or "check changes for bugs" (do not use
-  for static architecture/crate-boundary audits — use engineering-guard).
+  for static architecture/ui-shared boundary audits — use standards-reviewer —
+  or OWASP security audits — use security-auditor).
 model: sonnet
 tools:
   - Read

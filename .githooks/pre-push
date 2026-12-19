@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run fast Linux/WSL crate tests once Cargo.toml exists.
+# Keep pre-push fast; Windows GPUI builds and heavy suites run explicitly or in CI.
+if [[ -f Cargo.toml ]] && command -v cargo >/dev/null 2>&1; then
+  cargo test -p trm-proto -p trm-daemon --quiet
+fi
+
+exit 0

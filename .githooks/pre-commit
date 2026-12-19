@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Block staged secret files (.env* except .env.example, *.pem, *.key, secrets/)
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [[ -n "$staged" ]]; then
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    [[ "$f" =~ (^|/)\.env\.example$ ]] && continue
+    if [[ "$f" =~ (^|/)\.env(\.[^/]+)?$ ]] || [[ "$f" =~ \.(pem|key)$ ]] || [[ "$f" =~ (^|/)secrets/ ]]; then
+      echo "Blocked: secret file staged ($f)" >&2
+      exit 1
+    fi
+  done <<< "$staged"
+fi
+
+# 2. Optional secret scan if gitleaks is installed
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --no-banner || exit 1
+fi
+
+exit 0

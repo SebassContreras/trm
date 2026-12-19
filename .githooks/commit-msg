@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+msg_file="$1"
+msg="$(cat "$msg_file")"
+
+# 1. Block AI attribution trailers
+if printf '%s' "$msg" | grep -qiE '(Co-authored-by:[[:space:]]*(Claude|Gemini|Copilot|Cursor|AI)([^A-Za-z]|$)|Generated[[:space:]]+with[[:space:]]+(Claude|Gemini|AI)([^A-Za-z]|$))'; then
+  echo "Blocked: AI attribution trailers are forbidden in commit messages." >&2
+  exit 1
+fi
+
+# 2. Enforce Conventional Commits (skip merge/revert commits)
+first_line="$(printf '%s\n' "$msg" | head -n 1)"
+if [[ ! "$first_line" =~ ^(Merge|Revert|fixup!|squash!)[[:space:]] ]] &&
+   [[ ! "$first_line" =~ ^(feat|fix|chore|docs|refactor|test|ci|build|perf|style)(\([a-z0-9._-]+\))?!?:[[:space:]].+ ]]; then
+  echo "Blocked: commit subject must follow Conventional Commits (e.g. 'feat: add guardrails')." >&2
+  exit 1
+fi
+
+exit 0

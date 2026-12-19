@@ -1,4 +1,5 @@
 /target/
+/target-win/
 **/*.rs.bk
 *.db
 *.db-shm
