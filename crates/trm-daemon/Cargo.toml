@@ -10,6 +10,8 @@ trm-proto.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 rustix.workspace = true
+alacritty_terminal.workspace = true
+rustix-openpty.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

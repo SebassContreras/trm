@@ -52,4 +52,9 @@ pub enum ConnectionError {
     Frame(#[from] FrameError),
     #[error("I/O error on the client connection: {0}")]
     Io(#[from] io::Error),
+    /// Not a failure: the client disconnected while the daemon still had something to send.
+    #[error("the client disconnected")]
+    ClientGone,
+    #[error("the connection writer thread panicked")]
+    WriterPanic,
 }

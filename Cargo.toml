@@ -12,8 +12,10 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 thiserror = "2"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "termios", "stdio", "pty"] }
+rustix-openpty = "0.2"
 clap = { version = "4", features = ["derive"] }
+alacritty_terminal = "0.26"
 tempfile = "3"
 trm-proto = { path = "crates/trm-proto" }
 # gpui is pre-1.0: keep the pin exact and upgrade gpui-kit (which pins gpui + gpui-component) as one unit.

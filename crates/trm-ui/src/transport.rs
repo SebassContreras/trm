@@ -14,10 +14,16 @@ pub enum TransportError {
     MissingPipe(&'static str),
 }
 
+/// A running `wsl.exe -e trm-daemon connect`. Dropping the guard stops the child, which
+/// closes the pipes; the daemon and its shells keep running.
 pub struct StdioTransport {
-    child: Child,
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
+    pub guard: ChildGuard,
+}
+
+pub struct ChildGuard {
+    child: Child,
     stderr: ChildStderr,
 }
 
@@ -37,18 +43,20 @@ impl StdioTransport {
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let mut guard_less = child;
+            let _ = guard_less.kill();
+            let _ = guard_less.wait();
             return Err(TransportError::MissingPipe("stdin/stdout/stderr"));
         };
         Ok(Self {
-            child,
             stdin,
             stdout,
-            stderr,
+            guard: ChildGuard { child, stderr },
         })
     }
+}
 
+impl ChildGuard {
     /// Stops the child and returns whatever it wrote to stderr, for diagnostics.
     /// `wsl.exe` prints its own errors as UTF-16, so NUL bytes are dropped.
     pub fn stop_and_collect_stderr(&mut self) -> String {
@@ -60,7 +68,7 @@ impl StdioTransport {
             .chars()
             .filter(|c| *c != '\0')
             .collect();
-        let mut notes = Vec::new();
+        let mut notes = vec![text.trim().to_owned()];
         if let Err(e) = kill {
             notes.push(format!("kill failed: {e}"));
         }
@@ -70,13 +78,12 @@ impl StdioTransport {
         if let Err(e) = read {
             notes.push(format!("stderr unreadable: {e}"));
         }
-        notes.insert(0, text.trim().to_owned());
         notes.retain(|n| !n.is_empty());
         notes.join("; ")
     }
 }
 
-impl Drop for StdioTransport {
+impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Closing the UI must not leave a wsl.exe behind. The daemon itself keeps running.
         let _ = self.child.kill();

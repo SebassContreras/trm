@@ -7,12 +7,22 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Largest accepted payload; larger frames are rejected before allocating.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
 
+/// Largest `PtyOutput` / `PtyInput` payload, so one pane cannot monopolize a connection.
+pub const MAX_PTY_CHUNK: usize = 64 * 1024;
+
+/// Accepted terminal size range, in cells.
+pub const MAX_TERMINAL_DIMENSION: u16 = 1000;
+
 const HEADER_LEN: usize = 4;
+
+/// Identifies one daemon-owned shell session; stable across client connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
@@ -23,12 +33,50 @@ pub enum ClientMessage {
     Ping {
         seq: u64,
     },
+    /// Starts a shell on a new PTY of the given size and attaches this connection to it.
+    CreateSession {
+        cols: u16,
+        rows: u16,
+    },
+    /// Receives the live output of an existing session from now on (no replay yet).
+    Attach {
+        session: SessionId,
+    },
+    PtyInput {
+        session: SessionId,
+        data: Vec<u8>,
+    },
+    Resize {
+        session: SessionId,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
-    Hello { version: u16, daemon_pid: u32 },
-    Pong { seq: u64 },
+    Hello {
+        version: u16,
+        daemon_pid: u32,
+    },
+    Pong {
+        seq: u64,
+    },
+    SessionCreated {
+        session: SessionId,
+    },
+    Attached {
+        session: SessionId,
+    },
+    PtyOutput {
+        session: SessionId,
+        data: Vec<u8>,
+    },
+    /// The shell ended. `exit_code` is `None` when it was killed by a signal.
+    SessionExited {
+        session: SessionId,
+        exit_code: Option<i32>,
+    },
     Error(ProtocolError),
 }
 
@@ -40,6 +88,16 @@ pub enum ProtocolError {
     HandshakeRequired,
     #[error("unexpected message for the current connection state")]
     UnexpectedMessage,
+    #[error("no such session: {session:?}")]
+    UnknownSession { session: SessionId },
+    #[error("invalid terminal size {cols}x{rows}")]
+    InvalidSize { cols: u16, rows: u16 },
+    #[error("could not start the shell: {reason}")]
+    SessionStartFailed { reason: String },
+    #[error("session {session:?} is no longer running")]
+    SessionClosed { session: SessionId },
+    #[error("PTY payload of {len} bytes exceeds the {MAX_PTY_CHUNK} byte limit")]
+    PayloadTooLarge { len: u64 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +187,47 @@ mod tests {
             Some(ClientMessage::Ping { seq: 7 })
         );
         assert_eq!(read_frame::<ClientMessage, _>(&mut reader)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn session_messages_round_trip() -> Result<(), FrameError> {
+        let session = SessionId(9);
+        let messages = [
+            ClientMessage::CreateSession {
+                cols: 120,
+                rows: 40,
+            },
+            ClientMessage::Attach { session },
+            ClientMessage::PtyInput {
+                session,
+                data: b"ls\r".to_vec(),
+            },
+            ClientMessage::Resize {
+                session,
+                cols: 80,
+                rows: 24,
+            },
+        ];
+        let mut wire = Vec::new();
+        for message in &messages {
+            write_frame(&mut wire, message)?;
+        }
+        let mut reader = wire.as_slice();
+        for expected in messages {
+            assert_eq!(read_frame::<ClientMessage, _>(&mut reader)?, Some(expected));
+        }
+
+        let output = ServerMessage::PtyOutput {
+            session,
+            data: vec![0x1b, b'[', b'm', 0xff],
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &output)?;
+        assert_eq!(
+            read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
+            Some(output)
+        );
         Ok(())
     }
 
