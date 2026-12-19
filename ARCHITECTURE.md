@@ -4,32 +4,63 @@
 
 ```text
   trm-ui (Windows native GPU)          trm-daemon (Linux / WSL2 headless)
-  GPUI + gpui-component                openpty + scrollback ring buffer
+  GPUI + gpui-component                openpty + headless VT per pane
   + alacritty_terminal                 + SQLite (layout, cron) + FS RPC
-  + transport client (local / russh)   + claude/agy adapters + socket server
+  + stdio client (wsl.exe / ssh.exe)   + claude/agy adapters + Unix socket
                \                                  /
                 \------>    trm-proto    <-------/
                       (OS-free, UI-free framed
                        binary protocol & types)
 ```
 
-- **`trm-proto`:** shared binary/framed protocol types (PTY byte streams, session/project/pane RPCs, `AgentStatus` events, cron RPCs, filesystem RPCs). **Allowed dependencies:** serialization/framing crates only (`serde`, `bincode`/`postcard`/`bytes`, `thiserror`). Zero OS, PTY, SQLite, SSH, or UI dependencies.
-- **`trm-daemon` (Linux/WSL2):** headless PTY manager (`openpty`), 10k-line scrollback ring buffer, 4–8 ms output batcher with bounded backpressure, local socket server, SQLite persistence (workspaces + cron scheduler in `background` and `persistent_pane` modes), `claude`/`agy` state adapters, and project-scoped filesystem RPC/watcher. **Allowed dependencies:** `trm-proto` + Linux/async/SQLite crates. Never depends on `trm-ui` or `gpui`.
-- **`trm-ui` (Windows native GPU):** `GPUI` + `gpui-component` dock layout (project sidebar, tabs, split panes, command palette, Cron Manager, File Manager) wrapping `alacritty_terminal` panes; connects to local WSL `trm-daemon` (Epic 1) and remote daemons over `russh` Unix-socket forwarding (Epic 2). **Allowed dependencies:** `trm-proto` + UI/transport crates. Never depends on `trm-daemon` or Linux `openpty`.
+- **`trm-proto`:** shared binary/framed protocol types (PTY byte streams, session/project/pane RPCs, `AgentStatus` events, cron RPCs, filesystem RPCs). **Allowed dependencies:** serialization/framing crates only (`serde`, `postcard`, `bytes`, `thiserror`). Zero OS, PTY, SQLite, SSH, or UI dependencies.
+- **`trm-daemon` (Linux/WSL2):** headless PTY manager (`openpty`), headless `alacritty_terminal` state per pane with 10k-line scrollback, 4–8 ms output batcher with bounded backpressure, Unix socket server, `connect` stdio bridge, SQLite persistence (workspaces + cron scheduler in `background` and `persistent_pane` modes), `claude`/`agy` state adapters, and project-scoped filesystem RPC/watcher. **Allowed dependencies:** `trm-proto` + `alacritty_terminal` + Linux/async/SQLite crates. Never depends on `trm-ui` or `gpui`.
+- **`trm-ui` (Windows native GPU):** `GPUI` + `gpui-component` dock layout (project sidebar, tabs, split panes, command palette, Cron Manager, File Manager) wrapping `alacritty_terminal` panes; connects over child-process stdio to the local WSL `trm-daemon` via `wsl.exe` (Epic 1) and to remote daemons via `ssh.exe` (Epic 2). **Allowed dependencies:** `trm-proto` + UI/transport crates. Never depends on `trm-daemon` or Linux `openpty`.
+
+## Transport
+
+```text
+trm-ui --stdio--> wsl.exe -e trm-daemon connect      --> Unix socket (0600) --> trm-daemon (WSL)
+trm-ui --stdio--> ssh.exe <host> trm-daemon connect  --> Unix socket (0600) --> trm-daemon (remote, Epic 2)
+```
+
+- `trm-daemon connect` is a thin byte bridge between stdio and the daemon's Unix socket. It starts the daemon if none is running, guarded by a lock so concurrent clients never start two.
+- Its stdout carries protocol frames only; logs and errors go to stderr.
+- Every connection opens with a versioned `Hello` handshake, because a running daemon can outlive a `trm-ui` upgrade. A mismatch is a typed error, never a silent daemon restart that would kill sessions.
+
+## Terminal State
+
+- `trm-daemon` feeds PTY output to both attached clients and a headless `alacritty_terminal` per pane (10k-line scrollback).
+- `Snapshot` is a self-contained VT byte stream generated from that state (scrollback, screen, cursor, modes, alternate screen). Clients feed it to a fresh parser, so `trm-proto` never exposes `alacritty_terminal` types.
+- Each snapshot carries the output sequence number it includes, so live output resumes without gaps or duplicates.
+- Only the daemon answers terminal queries (cursor position, device attributes). `trm-ui` discards replies from its own parser; otherwise the child process would receive them twice.
 
 ## Invariants
 
-- **Zero ConPTY on local WSL:** local sessions always travel directly between Windows `trm-ui` and WSL `trm-daemon` via local socket (`AF_UNIX` / `127.0.0.1`). Checked via architecture review and E2E transport tests.
-- **Bounded PTY backpressure:** every PTY output stream uses bounded buffers/channels and 4–8 ms coalescing frames so noisy agent logs cannot freeze UI rendering or starve sibling panes. Checked via burst-output E2E test (Slice 2).
+- **Zero ConPTY on local WSL:** local sessions always travel between Windows `trm-ui` and WSL `trm-daemon` through redirected `wsl.exe` stdio pipes, never a pseudo-console. The daemon opens no TCP port. Checked via architecture review and E2E transport tests.
+- **Bounded PTY backpressure:** every PTY output stream uses bounded buffers/channels and 4–8 ms coalescing frames so noisy agent logs cannot freeze UI rendering or starve sibling panes. A client that falls behind has its queued output discarded and receives a fresh `Snapshot`; output is never dropped without that resync. Checked via burst-output E2E test (Slice 2).
 - **FS RPC confinement:** all filesystem RPCs canonicalize and verify target paths stay inside the registered project root. Checked via path-traversal E2E test (Slice 6).
 - **Crate isolation:** `cargo check -p trm-proto` must succeed on both Linux and Windows without platform-specific features.
 
 ## Decisions
 
 - **Decision:** Decoupled Rust client–daemon (`trm-ui` on Windows GPUI, `trm-daemon` on WSL/Linux, shared `trm-proto`).
-  - **Why:** Eliminates Windows ConPTY overhead, keeps sessions alive across UI restarts, and makes multi-node SSH orchestration a transport swap (`russh`) without rewriting PTY logic.
-  - **Revisit if:** `GPUI` Windows DirectX stability blocks Slice 1 rendering for >1 week.
+  - **Why:** Eliminates Windows ConPTY overhead, keeps sessions alive across UI restarts, and makes multi-node SSH orchestration a transport swap (`ssh.exe` instead of `wsl.exe`) without rewriting PTY logic.
+  - **Revisit if:** `GPUI` Windows DirectX stability blocks Slice 0 or Slice 1 rendering for >1 week.
   - **Trade-off:** Cross-OS build/test workflow (WSL + Windows); mitigated by keeping `trm-proto` platform-neutral and running daemon/protocol E2E natively in WSL.
+- **Decision:** Child-process stdio transport (`wsl.exe` / `ssh.exe` + `trm-daemon connect`), no TCP and no `russh`.
+  - **Why:** Windows↔WSL2 `AF_UNIX` does not work (microsoft/WSL#5961), and loopback TCP needs a port and an auth token. Measured on the dev machine (2026-12-19, 64-byte round trip): stdio p50 0.11 ms / p99 0.24 ms, TCP p50 0.12 ms / p99 0.19 ms. OpenSSH already handles keys, agent, host aliases, and host-key verification.
+  - **Revisit if:** Slice 0 finds stdio unreliable for long-lived connections; fall back to `127.0.0.1` + token.
+- **Decision:** Daemon-side headless VT instead of a raw-byte scrollback ring buffer.
+  - **Why:** Replaying truncated bytes or dropping frames corrupts full-screen TUIs such as `claude`.
+  - **Trade-off:** Output is parsed twice (daemon and UI) and each pane holds its grid in daemon memory.
+- **Decision:** `postcard` for `trm-proto` serialization.
+  - **Why:** Compact and maintained; `bincode` is unmaintained (RUSTSEC-2025-0141).
+- **Decision:** Keep the WSL VM alive with `systemd=true` in `/etc/wsl.conf`; no helper process.
+  - **Evidence (Slice 0, 2026-12-19):** with systemd enabled, the daemon (started by `connect`, detached with `setsid`) survived 10 minutes with `trm-ui` closed and no other WSL session open: same `boot_id` and same daemon start time at +0, +4 and +10 minutes. Not tested for longer, nor without systemd.
+  - **Limits:** `wsl --shutdown`, a Windows reboot, or a WSL update still kill the daemon and its panes; sessions are not restored after that.
+  - **Revisit if:** the daemon dies while idle for longer than 10 minutes; then add a hidden `wsl.exe` holder process or a scheduled task.
+- **Measured (Slice 0):** a 20+ minute `trm-ui` ↔ `wsl.exe` ↔ `connect` ↔ daemon connection (1200 pings at 1 Hz, debug build) showed RTT 0.46–0.72 ms, no gap above 4 s and no failures. A 92 s Windows suspend/resume (sleep 21:32:35, wake 21:34:07) did not break the connection: the same session kept counting pings, with no reconnect and no error; the WSL VM was paused for the same time and the daemon pid was unchanged. Longer suspends were not tested. Building `trm-ui` with `cargo.exe` from the WSL checkout works: 2 min 4 s cold, 3–7 s incremental.
 - **Decision:** Local-first MVP (Epic 1) strictly before multi-node SSH (Epic 2).
   - **Why:** Proves PTY persistence, GPUI rendering, agent awareness, cron, and FS RPC without distributed SSH complexity.
   - **Revisit if:** Remote SSH becomes a hard blocker before local workflows stabilize.
