@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, process::ExitStatus};
 
-use trm_proto::{FrameError, ProjectId, TabId};
+use trm_proto::{CronJobId, FrameError, ProjectId, TabId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
@@ -30,6 +30,8 @@ pub enum StoreError {
     UnknownProject(ProjectId),
     #[error("no such tab: {0:?}")]
     UnknownTab(TabId),
+    #[error("no such cron job: {0:?}")]
+    UnknownCronJob(CronJobId),
     #[error("{0}")]
     InvalidLayout(String),
 }

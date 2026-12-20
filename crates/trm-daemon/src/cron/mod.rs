@@ -1,0 +1,350 @@
+//! The cron scheduler: a daemon thread that fires due jobs, in the background or in a pane.
+//!
+//! **Missed runs.** If the daemon was not running when a job was due (WSL or Windows was
+//! down), that run is *not* made up. At startup each such job gets one `Skipped` entry in its
+//! history and its next run is computed from the present. Runs that were still going when the
+//! daemon stopped are marked `Failed`.
+
+pub mod schedule;
+mod store;
+
+use std::{
+    collections::HashSet,
+    io::Read,
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rustix::process::{Pid, Signal, kill_process_group};
+use trm_proto::{CronJobInfo, CronMode, CronRunId, CronRunStatus, ProtocolError, SessionId};
+
+pub use store::NewJob;
+
+use crate::{
+    error::StoreError,
+    session::{NewPane, Sessions, login_shell},
+};
+
+/// How often the scheduler looks for due jobs.
+const TICK: Duration = Duration::from_secs(1);
+
+/// Bytes of a background run's output kept as its summary (the tail).
+const SUMMARY_BYTES: usize = 4096;
+
+/// A background run that takes longer than this is killed.
+const RUN_TIMEOUT: Duration = Duration::from_secs(3600);
+
+const PANE_COLS: u16 = 120;
+const PANE_ROWS: u16 = 30;
+
+/// Seconds since the Unix epoch. A clock set before 1970 reads as 0, which only makes every
+/// job look due once.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Applies the missed-run policy and starts the scheduler thread.
+pub fn start(sessions: &Arc<Sessions>) -> Result<(), StoreError> {
+    let store = sessions.store();
+    let now = unix_now();
+    store.fail_interrupted_cron_runs(now)?;
+    for job in store.due_cron_jobs(now)? {
+        store.start_cron_run(
+            job.id,
+            now,
+            CronRunStatus::Skipped,
+            "missed: the daemon was not running at the scheduled time",
+        )?;
+        advance(sessions, &job, now)?;
+    }
+    let scheduler = Scheduler {
+        sessions: Arc::clone(sessions),
+        running: Mutex::new(HashSet::new()),
+    };
+    thread::spawn(move || scheduler.run());
+    Ok(())
+}
+
+/// Moves a job's next run past `now`.
+fn advance(sessions: &Sessions, job: &CronJobInfo, now: u64) -> Result<(), StoreError> {
+    match schedule::parse(&job.schedule) {
+        Ok(parsed) => sessions
+            .store()
+            .set_next_run(job.id, parsed.next_after(now)),
+        // Unreachable for stored jobs (validated on create); disable rather than loop on it.
+        Err(reason) => {
+            eprintln!(
+                "trm-daemon: cron job {:?} has an invalid schedule ({reason}); disabling it",
+                job.id
+            );
+            sessions.store().set_cron_enabled(job.id, None).map(|_| ())
+        }
+    }
+}
+
+struct Scheduler {
+    sessions: Arc<Sessions>,
+    /// Jobs with a background run in progress.
+    running: Mutex<HashSet<trm_proto::CronJobId>>,
+}
+
+impl Scheduler {
+    fn run(self) -> ! {
+        let this = Arc::new(self);
+        loop {
+            thread::sleep(TICK);
+            let now = unix_now();
+            match this.sessions.store().due_cron_jobs(now) {
+                Ok(due) => {
+                    for job in due {
+                        if let Err(e) = this.fire(&job, now) {
+                            eprintln!("trm-daemon: cron job {:?} could not start: {e}", job.id);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("trm-daemon: cannot read the cron jobs: {e}"),
+            }
+        }
+    }
+
+    fn fire(self: &Arc<Self>, job: &CronJobInfo, now: u64) -> Result<(), StoreError> {
+        let store = self.sessions.store();
+        advance(&self.sessions, job, now)?;
+        match job.mode {
+            CronMode::Background => {
+                if !lock(&self.running).insert(job.id) {
+                    store.start_cron_run(
+                        job.id,
+                        now,
+                        CronRunStatus::Skipped,
+                        "skipped: the previous run is still going",
+                    )?;
+                    return Ok(());
+                }
+                let run = store.start_cron_run(job.id, now, CronRunStatus::Running, "")?;
+                let this = Arc::clone(self);
+                let job = job.clone();
+                thread::spawn(move || {
+                    this.run_background(&job, run);
+                    lock(&this.running).remove(&job.id);
+                });
+            }
+            CronMode::PersistentPane => {
+                let run = store.start_cron_run(job.id, now, CronRunStatus::Running, "")?;
+                let outcome = self.open_pane(job);
+                let (status, summary, pane) = match outcome {
+                    Ok(pane) => (
+                        CronRunStatus::Succeeded,
+                        format!("started in pane {}", pane.0),
+                        Some(pane),
+                    ),
+                    Err(e) => (
+                        CronRunStatus::Failed,
+                        format!("could not open a pane: {e}"),
+                        None,
+                    ),
+                };
+                store.finish_cron_run(run, unix_now(), status, None, &summary, pane)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A new tab named after the job, with one pane that is typed the command.
+    fn open_pane(&self, job: &CronJobInfo) -> Result<SessionId, ProtocolError> {
+        let store = self.sessions.store();
+        let tab = store.create_tab(job.project, &job.name)?;
+        let (session, pane) = self.sessions.spawn_detached_pane(NewPane {
+            tab: tab.id,
+            name: Some(&job.name),
+            cols: PANE_COLS,
+            rows: PANE_ROWS,
+            split: None,
+        })?;
+        // The tty holds the input until the shell is ready to read it.
+        session.write_input(format!("{}\n", job.command).as_bytes())?;
+        Ok(pane.id)
+    }
+
+    fn run_background(&self, job: &CronJobInfo, run: CronRunId) {
+        let root = self.job_root(job);
+        let result = execute(&job.command, root.as_deref());
+        let (status, exit_code, summary) = match result {
+            Ok(done) => (done.status, done.exit_code, done.summary),
+            Err(e) => (CronRunStatus::Failed, None, format!("could not run: {e}")),
+        };
+        if let Err(e) = self.sessions.store().finish_cron_run(
+            run,
+            unix_now(),
+            status,
+            exit_code,
+            &summary,
+            None,
+        ) {
+            eprintln!("trm-daemon: cannot record the result of cron run {run:?}: {e}");
+        }
+    }
+
+    fn job_root(&self, job: &CronJobInfo) -> Option<String> {
+        match self.sessions.store().projects() {
+            Ok(projects) => projects
+                .into_iter()
+                .find(|p| p.id == job.project)
+                .map(|p| p.root),
+            Err(e) => {
+                eprintln!(
+                    "trm-daemon: cannot look up the project of cron job {:?}: {e}",
+                    job.id
+                );
+                None
+            }
+        }
+    }
+}
+
+struct Finished {
+    status: CronRunStatus,
+    exit_code: Option<i32>,
+    summary: String,
+}
+
+/// Runs `command` through the login shell with stderr merged into stdout, and waits for it.
+fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
+    let mut shell = Command::new(login_shell());
+    shell
+        .args(["-lc", &format!("exec 2>&1\n{command}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Its own process group, so a timeout can stop everything the job started.
+        .process_group(0);
+    match root.filter(|r| Path::new(r).is_dir()) {
+        Some(dir) => {
+            shell.current_dir(dir);
+        }
+        None => {
+            if let Some(home) = std::env::var_os("HOME") {
+                shell.current_dir(home);
+            }
+        }
+    }
+    let mut child = shell.spawn()?;
+    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader = child.stdout.take().map(|stdout| {
+        let tail = Arc::clone(&tail);
+        thread::spawn(move || keep_tail(stdout, &tail))
+    });
+
+    let started = std::time::Instant::now();
+    let (status, exit_code, note) = loop {
+        if let Some(code) = child.try_wait()? {
+            let exit = code.code();
+            let status = if exit == Some(0) {
+                CronRunStatus::Succeeded
+            } else {
+                CronRunStatus::Failed
+            };
+            break (status, exit, None);
+        }
+        if started.elapsed() > RUN_TIMEOUT {
+            stop(&mut child);
+            break (
+                CronRunStatus::Failed,
+                None,
+                Some("timed out after 1 hour; killed".to_owned()),
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    // The reader ends when the pipe closes; a job that left a background process holding it
+    // open must not hold the run hostage.
+    if let Some(reader) = reader {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let output = String::from_utf8_lossy(&lock(&tail)).into_owned();
+    let summary = match note {
+        Some(note) => format!("{note}\n{output}"),
+        None => output,
+    };
+    Ok(Finished {
+        status,
+        exit_code,
+        summary,
+    })
+}
+
+/// Kills the job's whole process group and reaps the shell.
+fn stop(child: &mut Child) {
+    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw)
+        && let Err(e) = kill_process_group(group, Signal::KILL)
+        && e != rustix::io::Errno::SRCH
+    {
+        eprintln!("trm-daemon: cannot kill a timed-out cron job: {e}");
+    }
+    if let Err(e) = child.wait() {
+        eprintln!("trm-daemon: cannot reap a timed-out cron job: {e}");
+    }
+}
+
+/// Reads `source` to its end, keeping only the last [`SUMMARY_BYTES`] bytes.
+fn keep_tail(mut source: impl Read, tail: &Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match source.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut kept = lock(tail);
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > SUMMARY_BYTES {
+                    let excess = kept.len() - SUMMARY_BYTES;
+                    kept.drain(..excess);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                eprintln!("trm-daemon: reading a cron job's output failed: {e}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_background_run_captures_both_streams_and_the_exit_code() -> std::io::Result<()> {
+        let done = execute("echo out; echo err >&2; exit 3", None)?;
+        assert_eq!(done.status, CronRunStatus::Failed);
+        assert_eq!(done.exit_code, Some(3));
+        assert!(done.summary.contains("out") && done.summary.contains("err"));
+        let ok = execute("true", None)?;
+        assert_eq!(
+            (ok.status, ok.exit_code),
+            (CronRunStatus::Succeeded, Some(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_tail_of_long_output_is_kept() -> std::io::Result<()> {
+        let done = execute("seq 1 5000", None)?;
+        assert!(done.summary.len() <= SUMMARY_BYTES);
+        assert!(done.summary.trim_end().ends_with("5000"));
+        Ok(())
+    }
+}

@@ -15,16 +15,20 @@ use std::{
 };
 
 use trm_proto::{
-    ClientMessage, FrameError, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, ProtocolError,
-    ServerMessage, TabInfo, read_frame, write_frame,
+    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo,
+    ProtocolError, ServerMessage, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
+    cron::{self, NewJob, schedule},
     error::{ConnectionError, ServeError},
     paths::ensure_private_parent,
     session::{NewPane, Session, Sessions},
     storage::Store,
 };
+
+/// Longest command line a cron job may hold.
+const MAX_COMMAND_LEN: usize = 4096;
 
 /// Messages queued per connection before producers (PTY pumps) must wait for the client.
 const OUTBOUND_QUEUE: usize = 64;
@@ -40,6 +44,7 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
     let listener = bind(socket)?;
     let store = Store::open(&workspace_path(socket))?;
     let sessions = Sessions::new(Arc::new(store), socket.to_path_buf());
+    cron::start(&sessions)?;
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -300,6 +305,59 @@ fn serve_requests(
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
+            ClientMessage::CreateCronJob {
+                project,
+                name,
+                schedule: text,
+                command,
+                mode,
+            } => {
+                let created = check_name(Some(&name))
+                    .and_then(|()| check_command(&command))
+                    .and_then(|()| {
+                        let parsed = schedule::parse(&text)
+                            .map_err(|reason| ProtocolError::InvalidSchedule { reason })?;
+                        Ok(sessions.store().create_cron_job(&NewJob {
+                            project,
+                            name: &name,
+                            schedule: text.trim(),
+                            command: &command,
+                            mode,
+                            next_run: parsed.next_after(cron::unix_now()),
+                        })?)
+                    })
+                    .map(|job| ServerMessage::CronJobCreated { job });
+                reply(queue, created)?;
+            }
+            ClientMessage::ListCronJobs => reply(
+                queue,
+                sessions
+                    .store()
+                    .cron_jobs()
+                    .map(|jobs| ServerMessage::CronJobs { jobs })
+                    .map_err(Into::into),
+            )?,
+            ClientMessage::SetCronEnabled { job, enabled } => {
+                let updated = set_cron_enabled(sessions, job, enabled)
+                    .map(|job| ServerMessage::CronJobUpdated { job });
+                reply(queue, updated)?;
+            }
+            ClientMessage::DeleteCronJob { job } => reply(
+                queue,
+                sessions
+                    .store()
+                    .delete_cron_job(job)
+                    .map(|()| ServerMessage::CronJobDeleted { job })
+                    .map_err(Into::into),
+            )?,
+            ClientMessage::ListCronRuns { job, limit } => reply(
+                queue,
+                sessions
+                    .store()
+                    .cron_runs(job, limit.min(MAX_CRON_RUNS))
+                    .map(|runs| ServerMessage::CronRuns { runs })
+                    .map_err(Into::into),
+            )?,
             ClientMessage::ReadScreen { session, history } => reply(
                 queue,
                 sessions
@@ -336,7 +394,7 @@ fn start_pane(
     attached: &mut Vec<Arc<Session>>,
     answer: impl FnOnce(PaneInfo, TabInfo) -> ServerMessage,
 ) -> Result<(), ConnectionError> {
-    match sessions.create_pane(request, connection, queue.clone()) {
+    match sessions.create_pane(request, Some((connection, queue.clone()))) {
         Ok((session, pump, pane, tab)) => {
             let created = send(queue, answer(pane, tab));
             // Start pumping even if the client just vanished: the session is daemon-owned
@@ -360,6 +418,33 @@ fn check_name(name: Option<&str>) -> Result<(), ProtocolError> {
         }
         _ => Ok(()),
     }
+}
+
+fn check_command(command: &str) -> Result<(), ProtocolError> {
+    if command.trim().is_empty() || command.len() > MAX_COMMAND_LEN || command.contains('\0') {
+        return Err(ProtocolError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Enabling schedules the next run from now; disabling clears it.
+fn set_cron_enabled(
+    sessions: &Sessions,
+    job: trm_proto::CronJobId,
+    enabled: bool,
+) -> Result<trm_proto::CronJobInfo, ProtocolError> {
+    let next_run = if enabled {
+        let info = sessions
+            .store()
+            .cron_job(job)?
+            .ok_or(ProtocolError::UnknownCronJob { job })?;
+        let parsed = schedule::parse(&info.schedule)
+            .map_err(|reason| ProtocolError::InvalidSchedule { reason })?;
+        Some(parsed.next_after(cron::unix_now()))
+    } else {
+        None
+    };
+    Ok(sessions.store().set_cron_enabled(job, next_run)?)
 }
 
 fn check_root(root: &str) -> Result<(), ProtocolError> {

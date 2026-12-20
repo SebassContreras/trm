@@ -7,7 +7,10 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
+
+/// Most runs a `ListCronRuns` answer carries.
+pub const MAX_CRON_RUNS: u32 = 200;
 
 /// Most scrollback lines `ReadScreen` can return.
 pub const MAX_SCREEN_HISTORY: u32 = 10_000;
@@ -40,6 +43,62 @@ pub struct ProjectId(pub u64);
 /// A tab of one project; holds a tree of split panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
+
+/// A scheduled job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CronJobId(pub u64);
+
+/// One execution of a scheduled job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CronRunId(pub u64);
+
+/// How a job runs when it fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CronMode {
+    /// Runs without a terminal; the exit code and the tail of the output are stored.
+    Background,
+    /// Types the command into a new interactive pane (in a new tab of the project).
+    PersistentPane,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobInfo {
+    pub id: CronJobId,
+    pub project: ProjectId,
+    pub name: String,
+    /// `every <n>s|m|h` or `daily HH:MM` (UTC).
+    pub schedule: String,
+    /// A shell command line, run in the project's root.
+    pub command: String,
+    pub mode: CronMode,
+    pub enabled: bool,
+    /// Unix seconds of the next run; `None` while disabled.
+    pub next_run: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CronRunStatus {
+    Running,
+    Succeeded,
+    Failed,
+    /// The scheduled time passed while the daemon was down; the run was not made up.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronRunInfo {
+    pub id: CronRunId,
+    pub job: CronJobId,
+    /// Unix seconds.
+    pub started: u64,
+    pub finished: Option<u64>,
+    pub status: CronRunStatus,
+    pub exit_code: Option<i32>,
+    /// The tail of the output of a background run, or a note about what happened.
+    pub summary: String,
+    /// The pane a `PersistentPane` run opened.
+    pub pane: Option<SessionId>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -257,6 +316,26 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
+    CreateCronJob {
+        project: ProjectId,
+        name: String,
+        schedule: String,
+        command: String,
+        mode: CronMode,
+    },
+    ListCronJobs,
+    SetCronEnabled {
+        job: CronJobId,
+        enabled: bool,
+    },
+    DeleteCronJob {
+        job: CronJobId,
+    },
+    /// The latest runs, newest first: of one job, or of all jobs.
+    ListCronRuns {
+        job: Option<CronJobId>,
+        limit: u32,
+    },
     /// Asks for the pane's current screen as plain text, preceded by up to `history` lines of
     /// scrollback. Needs no attach, and starts the pane's shell if it is not running.
     ReadScreen {
@@ -293,6 +372,8 @@ pub enum AgentStatus {
     Done,
 }
 
+/// Variants are encoded by position, so they are append-only. `Hello`, `Pong` and `Error` sit
+/// first and never move: that is what lets an old client still decode "version mismatch".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
     Hello {
@@ -302,6 +383,7 @@ pub enum ServerMessage {
     Pong {
         seq: u64,
     },
+    Error(ProtocolError),
     /// The live sessions, in ascending id order.
     Sessions {
         sessions: Vec<SessionId>,
@@ -358,6 +440,21 @@ pub enum ServerMessage {
         rows: u16,
         data: Vec<u8>,
     },
+    CronJobCreated {
+        job: CronJobInfo,
+    },
+    CronJobs {
+        jobs: Vec<CronJobInfo>,
+    },
+    CronJobUpdated {
+        job: CronJobInfo,
+    },
+    CronJobDeleted {
+        job: CronJobId,
+    },
+    CronRuns {
+        runs: Vec<CronRunInfo>,
+    },
     /// Answer to `ReadScreen`. `lines` holds `history` scrollback lines followed by one line
     /// per screen row, each without trailing blanks. The cursor is relative to the screen.
     ScreenText {
@@ -381,7 +478,6 @@ pub enum ServerMessage {
         session: SessionId,
         exit_code: Option<i32>,
     },
-    Error(ProtocolError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -410,6 +506,10 @@ pub enum ProtocolError {
     InvalidName,
     #[error("project root {root:?} must be an existing absolute directory")]
     InvalidRoot { root: String },
+    #[error("no such cron job: {job:?}")]
+    UnknownCronJob { job: CronJobId },
+    #[error("invalid schedule: {reason}")]
+    InvalidSchedule { reason: String },
     #[error("the workspace database failed: {reason}")]
     Storage { reason: String },
     #[error("PTY payload of {len} bytes exceeds the {MAX_PTY_CHUNK} byte limit")]
@@ -478,6 +578,30 @@ mod tests {
             Err(err) => err,
             Ok(frame) => panic!("expected a frame error, got {frame:?}"),
         }
+    }
+
+    /// A client from any other protocol version must still be able to read the reply that
+    /// tells it the versions differ, so these positions are frozen.
+    #[test]
+    fn the_version_mismatch_reply_keeps_its_wire_encoding() -> Result<(), postcard::Error> {
+        let mismatch = ServerMessage::Error(ProtocolError::VersionMismatch {
+            server: 8,
+            client: 5,
+        });
+        // [ServerMessage::Error = 2, ProtocolError::VersionMismatch = 0, server, client]
+        assert_eq!(postcard::to_allocvec(&mismatch)?, [2, 0, 8, 5]);
+        assert_eq!(
+            postcard::to_allocvec(&ServerMessage::Hello {
+                version: 1,
+                daemon_pid: 1
+            })?,
+            [0, 1, 1]
+        );
+        assert_eq!(
+            postcard::to_allocvec(&ServerMessage::Pong { seq: 3 })?,
+            [1, 3]
+        );
+        Ok(())
     }
 
     #[test]

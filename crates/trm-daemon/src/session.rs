@@ -432,20 +432,14 @@ impl Sessions {
     pub fn create_pane(
         self: &Arc<Self>,
         request: NewPane<'_>,
-        connection: u64,
-        queue: SyncSender<ServerMessage>,
+        subscriber: Option<(u64, SyncSender<ServerMessage>)>,
     ) -> Result<(Arc<Session>, Pump, PaneInfo, TabInfo), ProtocolError> {
         // Checked first so an invalid size leaves nothing behind in the workspace.
         winsize(request.cols, request.rows)?;
         let (record, tab) = self
             .store
             .create_pane(request.tab, request.name, request.split)?;
-        let started = self.start(
-            &record,
-            request.cols,
-            request.rows,
-            Some((connection, queue)),
-        );
+        let started = self.start(&record, request.cols, request.rows, subscriber);
         let (session, pump) = match started {
             Ok(started) => started,
             Err(e) => {
@@ -466,6 +460,17 @@ impl Sessions {
             running: true,
         };
         Ok((session, pump, pane, tab))
+    }
+
+    /// Starts a pane that no client is attached to yet (for scheduled jobs). Clients find it
+    /// through `ListPanes` and attach like to any other.
+    pub fn spawn_detached_pane(
+        self: &Arc<Self>,
+        request: NewPane<'_>,
+    ) -> Result<(Arc<Session>, PaneInfo), ProtocolError> {
+        let (session, pump, pane, _tab) = self.create_pane(request, None)?;
+        pump.spawn();
+        Ok((session, pane))
     }
 
     /// Ends the pane's shell, if one is running, and removes the pane from its tab.
@@ -745,7 +750,7 @@ fn spawn_shell(
 
 /// `$SHELL`, else the shell recorded for the current user in `/etc/passwd`, else `/bin/sh`.
 /// `wsl.exe -e` does not set `SHELL`, so the passwd entry is the normal source here.
-fn login_shell() -> OsString {
+pub(crate) fn login_shell() -> OsString {
     if let Some(shell) = std::env::var_os("SHELL").filter(|shell| !shell.is_empty()) {
         return shell;
     }

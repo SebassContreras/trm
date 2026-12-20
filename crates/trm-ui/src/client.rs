@@ -24,14 +24,18 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentStatus, ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo,
-    ProjectId, ProjectInfo, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
-    read_frame, write_frame,
+    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
+    CronRunInfo, CronRunStatus, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId,
+    ProjectInfo, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame,
+    write_frame,
 };
 
 use crate::transport::{StdioTransport, TransportError};
 
 const REQUEST_QUEUE: usize = 1024;
+
+/// Runs of all jobs kept in the model.
+const CRON_RUNS_SHOWN: u32 = 100;
 
 /// Well under the daemon's per-message limit, so a large paste is never rejected.
 const PASTE_CHUNK: usize = 16 * 1024;
@@ -124,6 +128,11 @@ pub struct Model {
     /// Things the user should be told about even if trm is in the background; drained by the
     /// view with `Handle::take_alerts`.
     pub alerts: Vec<Alert>,
+    pub cron_jobs: Vec<CronJobInfo>,
+    /// The latest runs of all jobs, newest first.
+    pub cron_runs: Vec<CronRunInfo>,
+    /// A divider is being dragged: the shown layout is ahead of the daemon's.
+    pub previewing: bool,
 }
 
 /// A desktop notification to show.
@@ -260,6 +269,9 @@ impl Handle {
                 focused: None,
                 agents: HashMap::new(),
                 alerts: Vec::new(),
+                cron_jobs: Vec::new(),
+                cron_runs: Vec::new(),
+                previewing: false,
             }),
             dirty: AtomicBool::new(true),
             requests,
@@ -341,6 +353,71 @@ impl Handle {
             }
             drop(model);
             self.shared.touch();
+        }
+    }
+
+    /// Asks the daemon for everything that may have changed behind this client's back: panes
+    /// and tabs opened by scheduled jobs or by `trm`, job runs. Skipped while a divider is
+    /// being dragged, so a stale layout never snaps back under the pointer.
+    pub fn refresh(&self) {
+        if lock(&self.shared.model).previewing {
+            return;
+        }
+        self.shared.post(ClientMessage::ListProjects);
+        self.shared.post(ClientMessage::ListTabs);
+        self.shared.post(ClientMessage::ListPanes);
+        self.shared.post(ClientMessage::ListCronJobs);
+        self.shared.post(ClientMessage::ListCronRuns {
+            job: None,
+            limit: CRON_RUNS_SHOWN,
+        });
+    }
+
+    pub fn cron_create(
+        &self,
+        project: ProjectId,
+        name: String,
+        schedule: String,
+        command: String,
+        mode: CronMode,
+    ) {
+        self.shared.post(ClientMessage::CreateCronJob {
+            project,
+            name,
+            schedule,
+            command,
+            mode,
+        });
+    }
+
+    /// Switches a job on or off.
+    pub fn cron_toggle(&self, job: CronJobId) {
+        let enabled = lock(&self.shared.model)
+            .cron_jobs
+            .iter()
+            .find(|j| j.id == job)
+            .map(|j| j.enabled);
+        if let Some(enabled) = enabled {
+            self.shared.post(ClientMessage::SetCronEnabled {
+                job,
+                enabled: !enabled,
+            });
+        }
+    }
+
+    pub fn cron_delete(&self, job: CronJobId) {
+        self.shared.post(ClientMessage::DeleteCronJob { job });
+    }
+
+    /// Shows the tab that holds `pane`, if this client knows it.
+    pub fn show_pane(&self, pane: SessionId) {
+        let tab = lock(&self.shared.model)
+            .panes
+            .get(&pane)
+            .map(|p| p.info.tab);
+        if let Some(tab) = tab {
+            self.select_tab(tab);
+            self.focus(pane);
         }
     }
 
@@ -429,17 +506,22 @@ impl Handle {
         if let Some(slot) = model.tabs.iter_mut().find(|t| t.id == tab) {
             slot.layout = Some(layout);
         }
+        model.previewing = true;
         drop(model);
         self.shared.touch();
     }
 
     /// Persists the layout currently shown for `tab`.
     pub fn commit_layout(&self, tab: TabId) {
-        let layout = lock(&self.shared.model)
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
-            .and_then(|t| t.layout.clone());
+        let layout = {
+            let mut model = lock(&self.shared.model);
+            model.previewing = false;
+            model
+                .tabs
+                .iter()
+                .find(|t| t.id == tab)
+                .and_then(|t| t.layout.clone())
+        };
         if let Some(layout) = layout {
             self.shared.post(ClientMessage::SetLayout { tab, layout });
         }
@@ -515,6 +597,11 @@ impl Shared {
         self.post(ClientMessage::ListProjects);
         self.post(ClientMessage::ListTabs);
         self.post(ClientMessage::ListPanes);
+        self.post(ClientMessage::ListCronJobs);
+        self.post(ClientMessage::ListCronRuns {
+            job: None,
+            limit: CRON_RUNS_SHOWN,
+        });
 
         let mut sync = Sync::default();
         loop {
@@ -643,6 +730,25 @@ impl Shared {
                     });
                 }
             }
+            ServerMessage::CronJobs { jobs } => lock(&self.model).cron_jobs = jobs,
+            ServerMessage::CronJobCreated { job } => lock(&self.model).cron_jobs.push(job),
+            ServerMessage::CronJobUpdated { job } => {
+                let mut model = lock(&self.model);
+                match model.cron_jobs.iter_mut().find(|j| j.id == job.id) {
+                    Some(slot) => *slot = job,
+                    None => model.cron_jobs.push(job),
+                }
+            }
+            ServerMessage::CronJobDeleted { job } => {
+                let mut model = lock(&self.model);
+                model.cron_jobs.retain(|j| j.id != job);
+                model.cron_runs.retain(|r| r.job != job);
+            }
+            ServerMessage::CronRuns { runs } => {
+                let mut model = lock(&self.model);
+                alert_new_runs(&mut model, sync, &runs);
+                model.cron_runs = runs;
+            }
             ServerMessage::Error(e) => lock(&self.model).notice = Some(e.to_string()),
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
@@ -746,10 +852,50 @@ impl Shared {
 /// What the reader thread tracks besides the shared model.
 #[derive(Default)]
 struct Sync {
+    /// Runs already known to be finished, so each is announced once. `None` until the first
+    /// list arrives: runs that finished before this client started are not news.
+    announced_runs: Option<HashSet<CronRunId>>,
     processors: HashMap<SessionId, Processor>,
     attached: HashSet<SessionId>,
     bootstrapped: bool,
     last_respawn: Option<Instant>,
+}
+
+/// Raises a notification for every job run that finished since the last list.
+fn alert_new_runs(model: &mut Model, sync: &mut Sync, runs: &[CronRunInfo]) {
+    let finished =
+        |run: &&CronRunInfo| matches!(run.status, CronRunStatus::Succeeded | CronRunStatus::Failed);
+    let Some(announced) = sync.announced_runs.as_mut() else {
+        sync.announced_runs = Some(runs.iter().filter(finished).map(|r| r.id).collect());
+        return;
+    };
+    for run in runs.iter().filter(finished) {
+        if !announced.insert(run.id) {
+            continue;
+        }
+        let name = model
+            .cron_jobs
+            .iter()
+            .find(|j| j.id == run.job)
+            .map_or_else(|| "a scheduled job".to_owned(), |j| j.name.clone());
+        let (verb, session) = match (run.status, run.pane) {
+            (CronRunStatus::Failed, pane) => ("failed", pane),
+            (_, Some(pane)) => ("opened a pane", Some(pane)),
+            (_, None) => ("finished", None),
+        };
+        let last = run
+            .summary
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        model.alerts.push(Alert {
+            session,
+            title: format!("{name} {verb}"),
+            body: last.chars().take(120).collect(),
+        });
+    }
 }
 
 fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, ClientError> {

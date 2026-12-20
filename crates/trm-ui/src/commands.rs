@@ -10,6 +10,7 @@ pub enum Entry {
     Action(Action),
     SwitchProject(ProjectId),
     NewProject,
+    NewCronJob,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,11 @@ pub fn items(keymap: &Keymap, projects: &[(ProjectId, String)], query: &str) -> 
         label: "New project…".to_owned(),
         shortcut: None,
     });
+    all.push(Item {
+        entry: Entry::NewCronJob,
+        label: "New scheduled job…".to_owned(),
+        shortcut: None,
+    });
     let needle = query.trim().to_lowercase();
     all.retain(|item| item.label.to_lowercase().contains(&needle));
     all
@@ -52,6 +58,8 @@ pub enum Mode {
     Commands,
     /// The text box holds the WSL folder of a project about to be created.
     NewProject,
+    /// The text box holds `name :: schedule :: mode :: command`.
+    NewCronJob,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +98,13 @@ impl Palette {
         self.selected = next as usize;
     }
 
+    /// Turns the text box into the prompt of a new scheduled job.
+    pub fn ask_for_cron_job(&mut self) {
+        self.mode = Mode::NewCronJob;
+        self.query.clear();
+        self.selected = 0;
+    }
+
     /// Turns the text box into the folder prompt of a new project.
     pub fn ask_for_project_folder(&mut self) {
         self.mode = Mode::NewProject;
@@ -122,7 +137,7 @@ mod tests {
     fn an_empty_query_lists_everything_but_the_palette_itself() {
         let keymap = Keymap::defaults();
         let all = items(&keymap, &projects(), "");
-        assert_eq!(all.len(), Action::ALL.len() - 1 + 2 + 1);
+        assert_eq!(all.len(), Action::ALL.len() - 1 + 2 + 2);
         assert!(
             all.iter()
                 .all(|i| i.entry != Entry::Action(Action::Palette))

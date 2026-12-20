@@ -18,10 +18,12 @@ pub enum Action {
     FocusRight,
     FocusUp,
     FocusDown,
+    ToggleCron,
+    ToggleFiles,
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 13] = [
         Action::Palette,
         Action::SplitRight,
         Action::SplitDown,
@@ -33,6 +35,8 @@ impl Action {
         Action::FocusRight,
         Action::FocusUp,
         Action::FocusDown,
+        Action::ToggleCron,
+        Action::ToggleFiles,
     ];
 
     /// The name used in the keybindings file.
@@ -49,6 +53,8 @@ impl Action {
             Action::FocusRight => "focus_right",
             Action::FocusUp => "focus_up",
             Action::FocusDown => "focus_down",
+            Action::ToggleCron => "toggle_cron",
+            Action::ToggleFiles => "toggle_files",
         }
     }
 
@@ -65,6 +71,8 @@ impl Action {
             Action::FocusRight => "Focus pane on the right",
             Action::FocusUp => "Focus pane above",
             Action::FocusDown => "Focus pane below",
+            Action::ToggleCron => "Show or hide the scheduled jobs panel",
+            Action::ToggleFiles => "Show or hide the file manager panel",
         }
     }
 
@@ -81,6 +89,8 @@ impl Action {
             Action::FocusRight => "alt-right",
             Action::FocusUp => "alt-up",
             Action::FocusDown => "alt-down",
+            Action::ToggleCron => "ctrl-shift-j",
+            Action::ToggleFiles => "ctrl-shift-f",
         }
     }
 

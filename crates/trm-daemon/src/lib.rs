@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod connect;
+pub mod cron;
 pub mod error;
 pub mod paths;
 pub mod serve;

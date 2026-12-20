@@ -4,6 +4,8 @@
 mod blocks;
 mod client;
 mod commands;
+mod cron;
+mod dock;
 mod geometry;
 mod keymap;
 mod keys;
@@ -26,6 +28,7 @@ use alacritty_terminal::{
 };
 use client::{Alert, Handle, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
+use dock::{DOCK_WIDTH, Dock};
 use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
 use gpui_kit::{
     AppContext as _, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
@@ -36,7 +39,9 @@ use gpui_kit::{
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{AgentKind, AgentStatus, MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId};
+use trm_proto::{
+    AgentKind, AgentStatus, CronJobId, MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId,
+};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
@@ -57,6 +62,8 @@ const INITIAL_ROWS: u16 = 30;
 const MIN_COLS: u16 = 10;
 const MIN_ROWS: u16 = 3;
 const REFRESH: Duration = Duration::from_millis(8);
+/// How often the view asks the daemon what changed behind its back.
+const SYNC_EVERY: Duration = Duration::from_secs(3);
 
 const BAR_COLOR: u32 = 0x252526;
 const SIDEBAR_COLOR: u32 = 0x1b1b1c;
@@ -66,6 +73,15 @@ const FOCUS_COLOR: u32 = 0x3b82f6;
 const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
 const DIVIDER_COLOR: u32 = 0x2a2a2a;
 const TEXT_COLOR: u32 = 0x9d9d9d;
+
+/// `TRM_OPEN_DOCK=cron|files` starts with that panel open.
+fn initial_dock() -> Option<Dock> {
+    match env::var("TRM_OPEN_DOCK").as_deref() {
+        Ok("cron") => Some(Dock::Cron),
+        Ok("files") => Some(Dock::Files),
+        _ => None,
+    }
+}
 
 fn main() {
     let daemon_path = match env::var(DAEMON_PATH_VAR) {
@@ -139,6 +155,10 @@ struct TerminalView {
     drag: Option<Drag>,
     /// The command palette, while it is open.
     palette: Option<Palette>,
+    /// The panel docked on the right, if one is open.
+    dock: Option<Dock>,
+    /// The job whose runs the cron panel lists.
+    cron_selected: Option<CronJobId>,
     /// Where the panes and dividers were drawn last frame, for focus moves and drags.
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
@@ -157,8 +177,13 @@ impl TerminalView {
         // The daemon threads cannot notify GPUI directly, so poll their dirty flag.
         let watched = handle.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let mut last_sync = std::time::Instant::now();
             loop {
                 cx.background_executor().timer(REFRESH).await;
+                if last_sync.elapsed() >= SYNC_EVERY {
+                    watched.refresh();
+                    last_sync = std::time::Instant::now();
+                }
                 let dirty = watched.take_dirty();
                 let alerts = watched.take_alerts();
                 if !dirty && alerts.is_empty() {
@@ -240,6 +265,8 @@ impl TerminalView {
             keymap_problems,
             drag: None,
             palette: None,
+            dock: initial_dock(),
+            cron_selected: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
         }
@@ -283,6 +310,8 @@ impl TerminalView {
             Action::FocusRight => self.move_focus(Direction::Right),
             Action::FocusUp => self.move_focus(Direction::Up),
             Action::FocusDown => self.move_focus(Direction::Down),
+            Action::ToggleCron => self.toggle_dock(Dock::Cron),
+            Action::ToggleFiles => self.toggle_dock(Dock::Files),
             Action::Palette => {
                 self.palette = if self.palette.is_some() {
                     None
@@ -292,6 +321,30 @@ impl TerminalView {
             }
         }
         cx.notify();
+    }
+
+    fn dock_width(&self) -> f32 {
+        if self.dock.is_some() { DOCK_WIDTH } else { 0.0 }
+    }
+
+    fn toggle_dock(&mut self, dock: Dock) {
+        self.dock = if self.dock == Some(dock) {
+            None
+        } else {
+            Some(dock)
+        };
+    }
+
+    /// Opens the job-creation prompt for the active project.
+    fn open_cron_form(&mut self, project: Option<ProjectId>) {
+        if project.is_none() {
+            self.keymap_problems
+                .push("open a project before scheduling a job".to_owned());
+            return;
+        }
+        let mut palette = Palette::new();
+        palette.ask_for_cron_job();
+        self.palette = Some(palette);
     }
 
     /// The projects as the palette lists them.
@@ -317,12 +370,32 @@ impl TerminalView {
                 if let Some(item) = list.get(palette.selected) {
                     match item.entry {
                         Entry::NewProject => palette.ask_for_project_folder(),
+                        Entry::NewCronJob => palette.ask_for_cron_job(),
                         entry => {
                             keep = false;
                             self.run_entry(entry, cx);
                         }
                     }
                 }
+            }
+            ("enter", Mode::NewCronJob) => {
+                keep = false;
+                let project = self.handle.read(|m| m.active_tab_info().map(|t| t.project));
+                match (project, cron::parse_form(&palette.query)) {
+                    (Some(project), Ok(form)) => self.handle.cron_create(
+                        project,
+                        form.name,
+                        form.schedule,
+                        form.command,
+                        form.mode,
+                    ),
+                    (None, _) => self
+                        .keymap_problems
+                        .push("open a project before scheduling a job".to_owned()),
+                    (_, Err(problem)) => self.keymap_problems.push(problem),
+                }
+                // Show the result where it will appear.
+                self.dock = Some(Dock::Cron);
             }
             ("enter", Mode::NewProject) => {
                 keep = false;
@@ -352,7 +425,7 @@ impl TerminalView {
         match entry {
             Entry::Action(action) => self.run(action, cx),
             Entry::SwitchProject(project) => self.handle.select_project(project),
-            Entry::NewProject => {}
+            Entry::NewProject | Entry::NewCronJob => {}
         }
     }
 
@@ -480,7 +553,7 @@ impl Render for TerminalView {
         let area = Rect::new(
             0.0,
             0.0,
-            (f32::from(viewport.width) - SIDEBAR_WIDTH).max(0.0),
+            (f32::from(viewport.width) - SIDEBAR_WIDTH - self.dock_width()).max(0.0),
             (f32::from(viewport.height) - TAB_BAR_HEIGHT - STATUS_HEIGHT).max(0.0),
         );
 
@@ -630,6 +703,7 @@ impl Render for TerminalView {
             .children(divider_elements);
 
         let sidebar = self.sidebar(active_project, cx);
+        let dock_panel = self.dock.map(|dock| self.dock_panel(dock, cx));
         let overlay = self.palette_overlay();
 
         div()
@@ -660,7 +734,8 @@ impl Render for TerminalView {
                             .flex_col()
                             .child(tab_bar)
                             .child(pane_area),
-                    ),
+                    )
+                    .children(dock_panel),
             )
             .child(status_bar(&message))
             .children(overlay)
@@ -749,6 +824,10 @@ impl TerminalView {
             Mode::NewProject => (
                 format!("Project folder (a WSL path): {}", palette.query),
                 Vec::new(),
+            ),
+            Mode::NewCronJob => (
+                format!("Job: {}", palette.query),
+                vec![(cron::FORM_HINT.to_owned(), None, false)],
             ),
             Mode::Commands => {
                 let list = items(&self.keymap, &self.project_choices(), &palette.query);

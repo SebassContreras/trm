@@ -18,7 +18,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -37,6 +37,30 @@ const MIGRATION_1: &str = "
         tab_id INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
         name   TEXT NOT NULL
     );
+";
+
+const MIGRATION_2: &str = "
+    CREATE TABLE cron_jobs (
+        id         INTEGER PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        schedule   TEXT NOT NULL,
+        command    TEXT NOT NULL,
+        mode       INTEGER NOT NULL,
+        enabled    INTEGER NOT NULL,
+        next_run   INTEGER
+    );
+    CREATE TABLE cron_runs (
+        id        INTEGER PRIMARY KEY,
+        job_id    INTEGER NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+        started   INTEGER NOT NULL,
+        finished  INTEGER,
+        status    INTEGER NOT NULL,
+        exit_code INTEGER,
+        summary   TEXT NOT NULL DEFAULT '',
+        pane_id   INTEGER
+    );
+    CREATE INDEX cron_runs_by_job ON cron_runs(job_id, id);
 ";
 
 const DEFAULT_PROJECT: &str = "default";
@@ -85,17 +109,22 @@ impl Store {
                 "BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"
             ))?;
         }
+        if version < 2 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_2} PRAGMA user_version = 2; COMMIT;"
+            ))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
     #[cfg(test)]
-    fn in_memory() -> Result<Self, StoreError> {
+    pub(crate) fn in_memory() -> Result<Self, StoreError> {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         // A panic in another request must not make the whole workspace unusable.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -328,15 +357,15 @@ impl Store {
 }
 
 /// SQLite integers are signed; ids here are always small and positive.
-fn sql(id: u64) -> i64 {
+pub(crate) fn sql(id: u64) -> i64 {
     i64::try_from(id).unwrap_or(i64::MAX)
 }
 
-fn uid(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+pub(crate) fn uid(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     row.get::<_, i64>(index).map(row_id)
 }
 
-fn row_id(id: i64) -> u64 {
+pub(crate) fn row_id(id: i64) -> u64 {
     // SQLite row ids of an AUTOINCREMENT-free INTEGER PRIMARY KEY are positive.
     u64::try_from(id).unwrap_or(0)
 }
@@ -409,6 +438,7 @@ impl From<StoreError> for ProtocolError {
         match error {
             StoreError::UnknownProject(project) => ProtocolError::UnknownProject { project },
             StoreError::UnknownTab(tab) => ProtocolError::UnknownTab { tab },
+            StoreError::UnknownCronJob(job) => ProtocolError::UnknownCronJob { job },
             StoreError::InvalidLayout(reason) => ProtocolError::InvalidLayout { reason },
             other => ProtocolError::Storage {
                 reason: other.to_string(),
