@@ -23,7 +23,7 @@ use gpui_kit::{
     prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
-use keys::{Key, key_bytes};
+use keys::{Key, is_paste, key_bytes, paste_bytes};
 use trm_proto::MAX_TERMINAL_DIMENSION;
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
@@ -178,6 +178,16 @@ impl Render for TerminalView {
 }
 
 impl TerminalView {
+    fn paste(&self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let bracketed = self
+            .handle
+            .read(|model| model.term.mode().contains(TermMode::BRACKETED_PASTE));
+        self.handle.send_paste(&paste_bytes(&text, bracketed));
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform {
@@ -192,6 +202,11 @@ impl TerminalView {
             alt: keystroke.modifiers.alt && !text_wins,
             shift: keystroke.modifiers.shift,
         };
+        if is_paste(&key) {
+            self.paste(cx);
+            cx.stop_propagation();
+            return;
+        }
         let app_cursor = self
             .handle
             .read(|model| model.term.mode().contains(TermMode::APP_CURSOR));

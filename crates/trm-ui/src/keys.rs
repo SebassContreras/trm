@@ -114,9 +114,67 @@ fn control_byte(name: &str) -> Option<u8> {
     }
 }
 
+/// Whether this key press is a paste shortcut: Ctrl+V, Ctrl+Shift+V or Shift+Insert.
+pub fn is_paste(key: &Key<'_>) -> bool {
+    !key.alt && ((key.control && key.name == "v") || (key.shift && key.name == "insert"))
+}
+
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+/// The bytes to send for pasted `text`. Line breaks become CR, which is what Enter sends.
+/// With bracketed paste on, the text is wrapped so the shell can tell it from typing; any
+/// bracket marker inside it is dropped, or pasted text could end the paste early and run
+/// the rest as commands.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return text.into_bytes();
+    }
+    while text.contains(PASTE_END) || text.contains(PASTE_START) {
+        text = text.replace(PASTE_END, "").replace(PASTE_START, "");
+    }
+    format!("{PASTE_START}{text}{PASTE_END}").into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_normalizes_line_breaks() {
+        assert_eq!(paste_bytes("a\r\nb\nc\rd", false), b"a\rb\rc\rd");
+    }
+
+    #[test]
+    fn bracketed_paste_is_wrapped_and_cannot_end_early() {
+        assert_eq!(paste_bytes("ls\n", true), b"\x1b[200~ls\r\x1b[201~");
+        assert_eq!(
+            paste_bytes("x\x1b[201~rm -rf ~", true),
+            b"\x1b[200~xrm -rf ~\x1b[201~"
+        );
+        // Removing a marker must not assemble a new one from the pieces around it.
+        assert_eq!(
+            paste_bytes("a\x1b[2\x1b[201~01~b", true),
+            b"\x1b[200~ab\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn paste_shortcuts_are_recognized() {
+        let key = |name, control, shift, alt| Key {
+            name,
+            text: None,
+            control,
+            alt,
+            shift,
+        };
+        assert!(is_paste(&key("v", true, false, false)));
+        assert!(is_paste(&key("v", true, true, false)));
+        assert!(is_paste(&key("insert", false, true, false)));
+        assert!(!is_paste(&key("v", false, false, false)));
+        assert!(!is_paste(&key("v", true, false, true)));
+    }
 
     fn press<'a>(name: &'a str, text: Option<&'a str>) -> Key<'a> {
         Key {

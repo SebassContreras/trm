@@ -28,6 +28,9 @@ use crate::transport::{StdioTransport, TransportError};
 
 const INPUT_QUEUE: usize = 1024;
 
+/// Well under the daemon's per-message limit, so a large paste is never rejected.
+const PASTE_CHUNK: usize = 16 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Connecting,
@@ -142,6 +145,13 @@ impl Handle {
         self.enqueue(Command::Input(bytes));
     }
 
+    /// Sends pasted bytes in chunks the daemon accepts in one `PtyInput`.
+    pub fn send_paste(&self, bytes: &[u8]) {
+        for chunk in bytes.chunks(PASTE_CHUNK) {
+            self.send_input(chunk.to_vec());
+        }
+    }
+
     /// Resizes the local terminal and tells the daemon. No-op if the size is unchanged.
     pub fn resize(&self, cols: u16, rows: u16) {
         {
@@ -217,11 +227,36 @@ impl Handle {
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
         }
-        write_frame(&mut stdin, &ClientMessage::CreateSession { cols, rows })?;
-        let session = match read_message(&mut reader)? {
-            ServerMessage::SessionCreated { session } => session,
+        // Reattach to a session that outlived the previous window; otherwise start a shell.
+        write_frame(&mut stdin, &ClientMessage::ListSessions)?;
+        let existing = match read_message(&mut reader)? {
+            ServerMessage::Sessions { sessions } => sessions.first().copied(),
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
+        };
+        let session = if let Some(session) = existing {
+            // Resize first so the `Snapshot` that answers `Attach` already has this window's size.
+            write_frame(
+                &mut stdin,
+                &ClientMessage::Resize {
+                    session,
+                    cols,
+                    rows,
+                },
+            )?;
+            write_frame(&mut stdin, &ClientMessage::Attach { session })?;
+            match read_message(&mut reader)? {
+                ServerMessage::Attached { session } => session,
+                ServerMessage::Error(e) => return Err(e.into()),
+                other => return Err(ClientError::Unexpected(other)),
+            }
+        } else {
+            write_frame(&mut stdin, &ClientMessage::CreateSession { cols, rows })?;
+            match read_message(&mut reader)? {
+                ServerMessage::SessionCreated { session } => session,
+                ServerMessage::Error(e) => return Err(e.into()),
+                other => return Err(ClientError::Unexpected(other)),
+            }
         };
         lock(&self.model).status = Status::Running(session);
         self.dirty.store(true, Ordering::Release);
@@ -233,6 +268,18 @@ impl Handle {
             match read_message(&mut reader)? {
                 ServerMessage::PtyOutput { data, .. } => {
                     processor.advance(&mut lock(&self.model).term, &data);
+                    self.dirty.store(true, Ordering::Release);
+                }
+                // A full state transfer: the data starts with a terminal reset.
+                ServerMessage::Snapshot {
+                    cols, rows, data, ..
+                } => {
+                    let mut model = lock(&self.model);
+                    model.term.resize(GridSize {
+                        cols: usize::from(cols),
+                        rows: usize::from(rows),
+                    });
+                    processor.advance(&mut model.term, &data);
                     self.dirty.store(true, Ordering::Release);
                 }
                 ServerMessage::SessionExited { exit_code, .. } => {
