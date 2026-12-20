@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Most scrollback lines `ReadScreen` can return.
 pub const MAX_SCREEN_HISTORY: u32 = 10_000;
@@ -265,6 +265,34 @@ pub enum ClientMessage {
     },
 }
 
+/// The coding agents trm knows how to follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentKind {
+    Claude,
+    Agy,
+}
+
+impl AgentKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+/// What an agent running in a pane is doing, in increasing order of urgency to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentStatus {
+    /// Waiting at its prompt for the next instruction.
+    Idle,
+    Working,
+    /// Blocked until the user approves or rejects something.
+    WaitingApproval,
+    /// The agent process ended.
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
     Hello {
@@ -339,6 +367,14 @@ pub enum ServerMessage {
         cursor_col: u16,
         cursor_row: u16,
         alt_screen: bool,
+    },
+    /// An agent started, changed state or ended in a pane. Sent to every client attached to
+    /// the pane, and again after a `Snapshot` so a client that fell behind never misses the
+    /// current state.
+    AgentStatus {
+        session: SessionId,
+        agent: AgentKind,
+        status: AgentStatus,
     },
     /// The shell ended. `exit_code` is `None` when it was killed by a signal.
     SessionExited {

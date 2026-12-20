@@ -24,8 +24,9 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId, ProjectInfo,
-    ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
+    AgentKind, AgentStatus, ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo,
+    ProjectId, ProjectInfo, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
+    read_frame, write_frame,
 };
 
 use crate::transport::{StdioTransport, TransportError};
@@ -118,6 +119,32 @@ pub struct Model {
     pub panes: HashMap<SessionId, PaneView>,
     pub active_tab: Option<TabId>,
     pub focused: Option<SessionId>,
+    /// The agent running in each pane, if any, as last announced by the daemon.
+    pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
+    /// Things the user should be told about even if trm is in the background; drained by the
+    /// view with `Handle::take_alerts`.
+    pub alerts: Vec<Alert>,
+}
+
+/// A desktop notification to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub session: Option<SessionId>,
+    pub title: String,
+    pub body: String,
+}
+
+/// The most urgent state among `states`: approval, then work, then finished, then idle.
+pub fn most_urgent(
+    states: impl Iterator<Item = (AgentKind, AgentStatus)>,
+) -> Option<(AgentKind, AgentStatus)> {
+    let rank = |status: AgentStatus| match status {
+        AgentStatus::WaitingApproval => 3,
+        AgentStatus::Working => 2,
+        AgentStatus::Done => 1,
+        AgentStatus::Idle => 0,
+    };
+    states.max_by_key(|(_, status)| rank(*status))
 }
 
 impl Model {
@@ -128,6 +155,27 @@ impl Model {
 
     pub fn active_layout(&self) -> Option<&Layout> {
         self.active_tab_info()?.layout.as_ref()
+    }
+
+    /// The most urgent agent state among the panes of `tab`.
+    pub fn tab_agent(&self, tab: TabId) -> Option<(AgentKind, AgentStatus)> {
+        let layout = self.tabs.iter().find(|t| t.id == tab)?.layout.as_ref()?;
+        most_urgent(
+            layout
+                .panes()
+                .into_iter()
+                .filter_map(|pane| self.agents.get(&pane).copied()),
+        )
+    }
+
+    /// The most urgent agent state among the panes of every tab of `project`.
+    pub fn project_agent(&self, project: ProjectId) -> Option<(AgentKind, AgentStatus)> {
+        most_urgent(
+            self.tabs
+                .iter()
+                .filter(|tab| tab.project == project)
+                .filter_map(|tab| self.tab_agent(tab.id)),
+        )
     }
 
     /// The tabs of the active tab's project, in creation order.
@@ -144,7 +192,13 @@ impl Model {
     /// Keeps the active tab and the focused pane pointing at something that exists.
     fn repair_selection(&mut self) {
         if self.active_tab_info().is_none() {
-            self.active_tab = self.tabs.first().map(|tab| tab.id);
+            // Prefer a tab that has something to show over an emptied one.
+            self.active_tab = self
+                .tabs
+                .iter()
+                .find(|tab| tab.layout.is_some())
+                .or_else(|| self.tabs.first())
+                .map(|tab| tab.id);
         }
         let shown = self.active_layout().map(Layout::panes).unwrap_or_default();
         if !self.focused.is_some_and(|id| shown.contains(&id)) {
@@ -204,6 +258,8 @@ impl Handle {
                 panes: HashMap::new(),
                 active_tab: None,
                 focused: None,
+                agents: HashMap::new(),
+                alerts: Vec::new(),
             }),
             dirty: AtomicBool::new(true),
             requests,
@@ -279,9 +335,24 @@ impl Handle {
         let shown = model.active_layout().map(Layout::panes).unwrap_or_default();
         if shown.contains(&session) && model.focused != Some(session) {
             model.focused = Some(session);
+            // Looking at a pane acknowledges that its agent has finished.
+            if matches!(model.agents.get(&session), Some((_, AgentStatus::Done))) {
+                model.agents.remove(&session);
+            }
             drop(model);
             self.shared.touch();
         }
+    }
+
+    /// Notifications raised since the last call.
+    pub fn take_alerts(&self) -> Vec<Alert> {
+        std::mem::take(&mut lock(&self.shared.model).alerts)
+    }
+
+    /// Shows `text` in the status bar.
+    pub fn notice(&self, text: String) {
+        lock(&self.shared.model).notice = Some(text);
+        self.shared.touch();
     }
 
     pub fn select_tab(&self, tab: TabId) {
@@ -290,7 +361,19 @@ impl Handle {
             model.active_tab = Some(tab);
             model.focused = None;
             model.repair_selection();
+            let empty = model.active_layout().is_none();
             drop(model);
+            // A tab whose panes were all closed gets a fresh shell instead of staying blank.
+            if empty {
+                let (cols, rows) = self.shared.default_size;
+                self.shared.post(ClientMessage::CreatePane {
+                    tab,
+                    name: None,
+                    cols,
+                    rows,
+                    split: None,
+                });
+            }
             self.shared.touch();
         }
     }
@@ -539,6 +622,27 @@ impl Shared {
                 self.post(ClientMessage::ListTabs);
                 self.respawn_if_empty(sync);
             }
+            ServerMessage::AgentStatus {
+                session,
+                agent,
+                status,
+            } => {
+                let mut model = lock(&self.model);
+                let before = model.agents.insert(session, (agent, status));
+                let newly_waiting = status == AgentStatus::WaitingApproval
+                    && before.map(|(_, s)| s) != Some(AgentStatus::WaitingApproval);
+                if newly_waiting {
+                    let name = model
+                        .panes
+                        .get(&session)
+                        .map_or_else(String::new, |pane| pane.info.name.clone());
+                    model.alerts.push(Alert {
+                        session: Some(session),
+                        title: format!("{} needs approval", agent.name()),
+                        body: format!("Pane {name} is waiting for your decision."),
+                    });
+                }
+            }
             ServerMessage::Error(e) => lock(&self.model).notice = Some(e.to_string()),
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
@@ -566,7 +670,11 @@ impl Shared {
     }
 
     fn drop_pane(&self, sync: &mut Sync, session: SessionId) {
-        lock(&self.model).panes.remove(&session);
+        {
+            let mut model = lock(&self.model);
+            model.panes.remove(&session);
+            model.agents.remove(&session);
+        }
         sync.processors.remove(&session);
         sync.attached.remove(&session);
     }
@@ -655,5 +763,31 @@ fn write_requests(mut stdin: impl std::io::Write, inbox: &Receiver<ClientMessage
         if write_frame(&mut stdin, &message).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    const CLAUDE: AgentKind = AgentKind::Claude;
+
+    #[test]
+    fn the_most_urgent_state_wins() {
+        let states = [
+            (CLAUDE, AgentStatus::Idle),
+            (AgentKind::Agy, AgentStatus::WaitingApproval),
+            (CLAUDE, AgentStatus::Working),
+        ];
+        assert_eq!(
+            most_urgent(states.into_iter()),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(most_urgent(std::iter::empty()), None);
+        let calm = [(CLAUDE, AgentStatus::Idle), (CLAUDE, AgentStatus::Done)];
+        assert_eq!(
+            most_urgent(calm.into_iter()),
+            Some((CLAUDE, AgentStatus::Done))
+        );
     }
 }

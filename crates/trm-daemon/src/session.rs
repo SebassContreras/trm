@@ -34,14 +34,15 @@ use alacritty_terminal::{
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     process::{Pid, Signal, kill_process_group},
-    termios::{Winsize, tcsetwinsize},
+    termios::{Winsize, tcgetpgrp, tcsetwinsize},
 };
 use trm_proto::{
-    MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, PaneInfo,
-    ProtocolError, ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
+    AgentKind, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
+    PaneInfo, ProtocolError, ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
 };
 
 use crate::{
+    agents::{self, Tracker},
     snapshot,
     storage::{PaneRecord, Store},
 };
@@ -51,6 +52,10 @@ const BATCH_WINDOW: Duration = Duration::from_millis(6);
 
 /// How long the pump sleeps when the shell is silent before it retries lagging clients.
 const IDLE_TICK: Duration = Duration::from_millis(100);
+
+/// How often a busy pane is checked for agent state changes; a quiet one is checked on every
+/// idle tick.
+const AGENT_POLL: Duration = Duration::from_millis(250);
 
 /// Scrollback kept by the daemon's emulator, and therefore restored on reattach.
 const SCROLLBACK_LINES: usize = 10_000;
@@ -123,6 +128,8 @@ pub struct Session {
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
+    /// The agent (`claude`, `agy`) running in the foreground of this pane, if any.
+    agent: Mutex<Tracker>,
 }
 
 impl Session {
@@ -235,6 +242,7 @@ impl Session {
                 MAX_SNAPSHOT_LEN,
             ),
         };
+        let current_agent = lock(&self.agent).current();
         subscribers.retain_mut(|subscriber| {
             if !subscriber.lagging {
                 return true;
@@ -242,6 +250,15 @@ impl Session {
             match subscriber.queue.try_send(message.clone()) {
                 Ok(()) => {
                     subscriber.lagging = false;
+                    if let Some((agent, status)) = current_agent {
+                        // The queue just had room; if it filled up since, the next state
+                        // change is announced to this client anyway.
+                        let _ = subscriber.queue.try_send(ServerMessage::AgentStatus {
+                            session: self.id,
+                            agent,
+                            status,
+                        });
+                    }
                     true
                 }
                 Err(TrySendError::Full(_)) => true,
@@ -285,6 +302,37 @@ impl Session {
         let mut subscribers = lock(&self.subscribers);
         Self::broadcast(&mut subscribers, &message);
         self.resync_lagging(&mut emulator, &mut subscribers);
+    }
+
+    /// Looks at the pane's foreground process and screen, and announces a change of agent
+    /// state to the attached clients.
+    fn refresh_agent(&self) {
+        let seen = self
+            .foreground_agent()
+            .map(|kind| (kind, agents::classify(&self.screen_lines())));
+        let event = lock(&self.agent).observe(seen);
+        if let Some((agent, status)) = event {
+            let message = ServerMessage::AgentStatus {
+                session: self.id,
+                agent,
+                status,
+            };
+            Self::broadcast(&mut lock(&self.subscribers), &message);
+        }
+    }
+
+    /// The agent owning the PTY's foreground process group, if it is one we follow.
+    fn foreground_agent(&self) -> Option<AgentKind> {
+        let group = tcgetpgrp(&*lock(&self.writer)).ok()?;
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", group.as_raw_nonzero())).ok()?;
+        agents::detect(&cmdline)
+    }
+
+    fn screen_lines(&self) -> Vec<String> {
+        match self.screen_text(0) {
+            ServerMessage::ScreenText { lines, .. } => lines,
+            _ => Vec::new(),
+        }
     }
 
     /// Gives lagging clients their `Snapshot` while the shell is silent.
@@ -480,6 +528,7 @@ impl Sessions {
                 processor: Processor::default(),
                 seq: 0,
             }),
+            agent: Mutex::new(Tracker::default()),
             subscribers: Mutex::new(
                 subscriber
                     .map(|(connection, queue)| Subscriber {
@@ -535,10 +584,21 @@ impl Pump {
     fn run(mut self) {
         let id = self.session.id;
         let mut buf = vec![0u8; MAX_PTY_CHUNK];
+        let mut last_agent_check = Instant::now();
         loop {
             match self.next_batch(&mut buf) {
-                Ok(Batch::Data(len)) => self.session.apply_output(&buf[..len]),
-                Ok(Batch::Idle) => self.session.retry_lagging(),
+                Ok(Batch::Data(len)) => {
+                    self.session.apply_output(&buf[..len]);
+                    if last_agent_check.elapsed() >= AGENT_POLL {
+                        self.session.refresh_agent();
+                        last_agent_check = Instant::now();
+                    }
+                }
+                Ok(Batch::Idle) => {
+                    self.session.retry_lagging();
+                    self.session.refresh_agent();
+                    last_agent_check = Instant::now();
+                }
                 Ok(Batch::Closed(len)) => {
                     if len > 0 {
                         self.session.apply_output(&buf[..len]);

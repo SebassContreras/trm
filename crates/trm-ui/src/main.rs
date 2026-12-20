@@ -7,10 +7,12 @@ mod commands;
 mod geometry;
 mod keymap;
 mod keys;
+mod notify;
 mod palette;
 mod transport;
 
 use std::{
+    collections::HashMap,
     env::{self, VarError},
     fs, io,
     path::PathBuf,
@@ -22,7 +24,7 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
-use client::{Handle, PaneView, Status};
+use client::{Alert, Handle, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
 use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
 use gpui_kit::{
@@ -34,7 +36,7 @@ use gpui_kit::{
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId};
+use trm_proto::{AgentKind, AgentStatus, MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
@@ -154,10 +156,19 @@ impl TerminalView {
 
         // The daemon threads cannot notify GPUI directly, so poll their dirty flag.
         let watched = handle.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                if watched.take_dirty() && this.update(cx, |_, cx| cx.notify()).is_err() {
+                let dirty = watched.take_dirty();
+                let alerts = watched.take_alerts();
+                if !dirty && alerts.is_empty() {
+                    continue;
+                }
+                let updated = this.update_in(cx, |this, window, cx| {
+                    this.show_alerts(&alerts, window);
+                    cx.notify();
+                });
+                if updated.is_err() {
                     break;
                 }
             }
@@ -231,6 +242,21 @@ impl TerminalView {
             palette: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
+        }
+    }
+
+    /// Desktop notifications, except for a pane the user is already looking at.
+    fn show_alerts(&self, alerts: &[Alert], window: &Window) {
+        let focused = self.handle.read(|m| m.focused);
+        for alert in alerts {
+            let watching = window.is_window_active() && alert.session == focused;
+            if watching {
+                continue;
+            }
+            if let Err(e) = notify::show(&alert.title, &alert.body) {
+                self.handle
+                    .notice(format!("cannot show a notification: {e}"));
+            }
         }
     }
 
@@ -515,10 +541,10 @@ impl Render for TerminalView {
             .collect();
 
         let (tabs, active_tab, active_project, status, notice) = self.handle.read(|m| {
-            let tabs: Vec<(TabId, String)> = m
+            let tabs: Vec<(TabId, String, Option<AgentState>)> = m
                 .visible_tabs()
                 .iter()
-                .map(|t| (t.id, t.title.clone()))
+                .map(|t| (t.id, t.title.clone(), m.tab_agent(t.id)))
                 .collect();
             (
                 tabs,
@@ -530,7 +556,7 @@ impl Render for TerminalView {
         });
         let tab_buttons: Vec<Div> = tabs
             .into_iter()
-            .map(|(id, title)| {
+            .map(|(id, title, agent)| {
                 let active = active_tab == Some(id);
                 div()
                     .flex_none()
@@ -542,7 +568,9 @@ impl Render for TerminalView {
                     .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
                     .bg(rgb(if active { TAB_ACTIVE_COLOR } else { BAR_COLOR }))
                     .cursor_pointer()
+                    .gap(px(6.0))
                     .child(title)
+                    .children(agent.map(|state| status_dot(state.1)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -661,17 +689,27 @@ impl TerminalView {
                 .cursor_pointer()
                 .child(label)
         };
+        let agents: HashMap<ProjectId, AgentState> = self.handle.read(|m| {
+            m.projects
+                .iter()
+                .filter_map(|p| Some((p.id, m.project_agent(p.id)?)))
+                .collect()
+        });
         let projects: Vec<Div> = self
             .project_choices()
             .into_iter()
             .map(|(id, name)| {
-                entry(name, active_project == Some(id)).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        this.handle.select_project(id);
-                        cx.notify();
-                    }),
-                )
+                let badge = agents.get(&id).map(|state| status_badge(*state));
+                entry(name, active_project == Some(id))
+                    .justify_between()
+                    .children(badge)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.select_project(id);
+                            cx.notify();
+                        }),
+                    )
             })
             .collect();
         div()
@@ -773,6 +811,45 @@ impl TerminalView {
                 ),
         )
     }
+}
+
+type AgentState = (AgentKind, AgentStatus);
+
+fn status_color(status: AgentStatus) -> u32 {
+    match status {
+        AgentStatus::WaitingApproval => 0xe5a50a,
+        AgentStatus::Working => 0x3b82f6,
+        AgentStatus::Done => 0x22c55e,
+        AgentStatus::Idle => 0x888888,
+    }
+}
+
+fn status_dot(status: AgentStatus) -> Div {
+    div()
+        .flex_none()
+        .size(px(8.0))
+        .rounded_full()
+        .bg(rgb(status_color(status)))
+}
+
+/// A dot and a word, for the sidebar.
+fn status_badge((agent, status): AgentState) -> Div {
+    let word = match status {
+        AgentStatus::WaitingApproval => "needs approval",
+        AgentStatus::Working => "working",
+        AgentStatus::Done => "done",
+        AgentStatus::Idle => "idle",
+    };
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.0))
+        .text_color(rgb(status_color(status)))
+        .child(status_dot(status))
+        .child(format!("{} {word}", agent.name()))
 }
 
 /// A box at `rect`, positioned absolutely inside the pane area.
