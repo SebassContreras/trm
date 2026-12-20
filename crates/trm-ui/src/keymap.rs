@@ -20,10 +20,11 @@ pub enum Action {
     FocusDown,
     ToggleCron,
     ToggleFiles,
+    ToggleGit,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::Palette,
         Action::SplitRight,
         Action::SplitDown,
@@ -37,6 +38,7 @@ impl Action {
         Action::FocusDown,
         Action::ToggleCron,
         Action::ToggleFiles,
+        Action::ToggleGit,
     ];
 
     /// The name used in the keybindings file.
@@ -55,6 +57,7 @@ impl Action {
             Action::FocusDown => "focus_down",
             Action::ToggleCron => "toggle_cron",
             Action::ToggleFiles => "toggle_files",
+            Action::ToggleGit => "toggle_git",
         }
     }
 
@@ -73,6 +76,7 @@ impl Action {
             Action::FocusDown => "Focus pane below",
             Action::ToggleCron => "Show or hide the scheduled jobs panel",
             Action::ToggleFiles => "Show or hide the file manager panel",
+            Action::ToggleGit => "Show or hide the source control panel",
         }
     }
 
@@ -91,6 +95,7 @@ impl Action {
             Action::FocusDown => "alt-down",
             Action::ToggleCron => "ctrl-shift-j",
             Action::ToggleFiles => "ctrl-shift-f",
+            Action::ToggleGit => "ctrl-shift-g",
         }
     }
 

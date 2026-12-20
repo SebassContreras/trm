@@ -2,6 +2,7 @@
 //! tabs, split panes and one shell per pane.
 
 mod blocks;
+mod changes;
 mod client;
 mod commands;
 mod cron;
@@ -80,6 +81,7 @@ fn initial_dock() -> Option<Dock> {
     match env::var("TRM_OPEN_DOCK").as_deref() {
         Ok("cron") => Some(Dock::Cron),
         Ok("files") => Some(Dock::Files),
+        Ok("git") => Some(Dock::Git),
         _ => None,
     }
 }
@@ -313,6 +315,7 @@ impl TerminalView {
             Action::FocusDown => self.move_focus(Direction::Down),
             Action::ToggleCron => self.toggle_dock(Dock::Cron),
             Action::ToggleFiles => self.toggle_dock(Dock::Files),
+            Action::ToggleGit => self.toggle_dock(Dock::Git),
             Action::Palette => {
                 self.palette = if self.palette.is_some() {
                     None
@@ -348,6 +351,14 @@ impl TerminalView {
         self.palette = Some(palette);
     }
 
+    /// Opens the time-zone prompt, starting from the current zone.
+    fn open_timezone_form(&mut self) {
+        let current = self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
+        let mut palette = Palette::new();
+        palette.ask_for_timezone(&current);
+        self.palette = Some(palette);
+    }
+
     /// The projects as the palette lists them.
     fn project_choices(&self) -> Vec<(ProjectId, String)> {
         self.handle
@@ -372,6 +383,11 @@ impl TerminalView {
                     match item.entry {
                         Entry::NewProject => palette.ask_for_project_folder(),
                         Entry::NewCronJob => palette.ask_for_cron_job(),
+                        Entry::SetTimezone => {
+                            let current =
+                                self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
+                            palette.ask_for_timezone(&current);
+                        }
                         entry => {
                             keep = false;
                             self.run_entry(entry, cx);
@@ -396,6 +412,11 @@ impl TerminalView {
                     (_, Err(problem)) => self.keymap_problems.push(problem),
                 }
                 // Show the result where it will appear.
+                self.dock = Some(Dock::Cron);
+            }
+            ("enter", Mode::SetTimezone) => {
+                keep = false;
+                self.handle.set_timezone(palette.query.trim().to_owned());
                 self.dock = Some(Dock::Cron);
             }
             ("enter", Mode::NewProject) => {
@@ -426,7 +447,7 @@ impl TerminalView {
         match entry {
             Entry::Action(action) => self.run(action, cx),
             Entry::SwitchProject(project) => self.handle.select_project(project),
-            Entry::NewProject | Entry::NewCronJob => {}
+            Entry::NewProject | Entry::NewCronJob | Entry::SetTimezone => {}
         }
     }
 
@@ -704,6 +725,11 @@ impl Render for TerminalView {
             .children(divider_elements);
 
         let sidebar = self.sidebar(active_project, cx);
+        self.handle.watch_git(if self.dock == Some(Dock::Git) {
+            active_project
+        } else {
+            None
+        });
         let dock_panel = self.dock.map(|dock| self.dock_panel(dock, cx));
         let overlay = self.palette_overlay();
 
@@ -829,6 +855,14 @@ impl TerminalView {
             Mode::NewCronJob => (
                 format!("Job: {}", palette.query),
                 vec![(cron::FORM_HINT.to_owned(), None, false)],
+            ),
+            Mode::SetTimezone => (
+                format!("Time zone: {}", palette.query),
+                vec![(
+                    "an IANA name, like Europe/Madrid, America/New_York or UTC".to_owned(),
+                    None,
+                    false,
+                )],
             ),
             Mode::Commands => {
                 let list = items(&self.keymap, &self.project_choices(), &palette.query);

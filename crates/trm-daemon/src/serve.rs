@@ -22,7 +22,7 @@ use trm_proto::{
 use crate::{
     cron::{self, NewJob, schedule},
     error::{ConnectionError, ServeError},
-    files,
+    files, git,
     paths::ensure_private_parent,
     session::{NewPane, Session, Sessions},
     storage::Store,
@@ -320,19 +320,41 @@ fn serve_requests(
                 let created = check_name(Some(&name))
                     .and_then(|()| check_command(&command))
                     .and_then(|()| {
-                        let parsed = schedule::parse(&text)
-                            .map_err(|reason| ProtocolError::InvalidSchedule { reason })?;
+                        let next_run = cron::next_run(sessions.store(), &text, cron::unix_now())?;
                         Ok(sessions.store().create_cron_job(&NewJob {
                             project,
                             name: &name,
                             schedule: text.trim(),
                             command: &command,
                             mode,
-                            next_run: parsed.next_after(cron::unix_now()),
+                            next_run,
                         })?)
                     })
                     .map(|job| ServerMessage::CronJobCreated { job });
                 reply(queue, created)?;
+            }
+            ClientMessage::GetTimezone => {
+                let zone = sessions
+                    .store()
+                    .setting(cron::TIMEZONE_SETTING)
+                    .map(|name| ServerMessage::Timezone {
+                        name: name.unwrap_or_else(|| trm_proto::DEFAULT_TIMEZONE.to_owned()),
+                    })
+                    .map_err(Into::into);
+                reply(queue, zone)?;
+            }
+            ClientMessage::SetTimezone { name } => {
+                let name = name.trim().to_owned();
+                let changed = schedule::timezone(&name)
+                    .map_err(|_| ProtocolError::InvalidTimezone { name: name.clone() })
+                    .and_then(|_| {
+                        sessions
+                            .store()
+                            .set_setting(cron::TIMEZONE_SETTING, &name)?;
+                        cron::reschedule_daily(sessions)?;
+                        Ok(ServerMessage::Timezone { name })
+                    });
+                reply(queue, changed)?;
             }
             ClientMessage::ListCronJobs => reply(
                 queue,
@@ -390,6 +412,33 @@ fn serve_requests(
                         text: file.text,
                     });
                 reply(queue, file)?;
+            }
+            ClientMessage::GitStatus { project } => {
+                let status = project_root(sessions, project)
+                    .and_then(|root| git::status(&root))
+                    .map(|status| ServerMessage::GitStatus {
+                        project,
+                        branch: status.branch,
+                        changes: status.changes,
+                        truncated: status.truncated,
+                    });
+                reply(queue, status)?;
+            }
+            ClientMessage::GitDiff {
+                project,
+                path,
+                staged,
+            } => {
+                let diff = project_root(sessions, project)
+                    .and_then(|root| git::diff(&root, &path, staged))
+                    .map(|diff| ServerMessage::GitDiff {
+                        project,
+                        path,
+                        staged,
+                        text: diff.text,
+                        truncated: diff.truncated,
+                    });
+                reply(queue, diff)?;
             }
             ClientMessage::FsWatch { project, path } => {
                 let watching = project_root(sessions, project)
@@ -491,9 +540,11 @@ fn set_cron_enabled(
             .store()
             .cron_job(job)?
             .ok_or(ProtocolError::UnknownCronJob { job })?;
-        let parsed = schedule::parse(&info.schedule)
-            .map_err(|reason| ProtocolError::InvalidSchedule { reason })?;
-        Some(parsed.next_after(cron::unix_now()))
+        Some(cron::next_run(
+            sessions.store(),
+            &info.schedule,
+            cron::unix_now(),
+        )?)
     } else {
         None
     };

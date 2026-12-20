@@ -26,11 +26,12 @@ use alacritty_terminal::{
 use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
     CronRunInfo, CronRunStatus, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId,
-    ProjectInfo, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame,
-    write_frame,
+    ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
+    read_frame, write_frame,
 };
 
 use crate::{
+    changes::{DiffView, GitView},
     files::{Listing, Preview, parent_of},
     transport::{StdioTransport, TransportError},
 };
@@ -146,6 +147,12 @@ pub struct Model {
     /// Projects whose root is already listed and watched.
     pub fs_opened: HashSet<ProjectId>,
     pub fs_preview: Option<Preview>,
+    /// The IANA zone `daily` schedules are read in, once the daemon has said.
+    pub timezone: Option<String>,
+    /// The project whose source-control panel is open, if any; polled while it is.
+    pub git_wanted: Option<ProjectId>,
+    pub git: Option<(ProjectId, GitView)>,
+    pub git_diff: Option<DiffView>,
 }
 
 /// A desktop notification to show.
@@ -289,6 +296,10 @@ impl Handle {
                 fs_expanded: HashSet::new(),
                 fs_opened: HashSet::new(),
                 fs_preview: None,
+                timezone: None,
+                git_wanted: None,
+                git: None,
+                git_diff: None,
             }),
             dirty: AtomicBool::new(true),
             requests,
@@ -388,6 +399,65 @@ impl Handle {
             job: None,
             limit: CRON_RUNS_SHOWN,
         });
+        // The source-control panel stays current by polling while it is open.
+        let (wanted, diff) = {
+            let model = lock(&self.shared.model);
+            (
+                model.git_wanted,
+                model
+                    .git_diff
+                    .as_ref()
+                    .map(|d| (d.project, d.path.clone(), d.staged)),
+            )
+        };
+        if let Some(project) = wanted {
+            self.shared.post(ClientMessage::GitStatus { project });
+        }
+        if let Some((project, path, staged)) = diff {
+            self.shared.post(ClientMessage::GitDiff {
+                project,
+                path,
+                staged,
+            });
+        }
+    }
+
+    /// Says which project's source-control panel is open (`None` when none is). Called on
+    /// every frame; it only does something when the answer changes.
+    pub fn watch_git(&self, project: Option<ProjectId>) {
+        let changed = {
+            let mut model = lock(&self.shared.model);
+            if model.git_wanted == project {
+                false
+            } else {
+                model.git_wanted = project;
+                if project.is_none() {
+                    model.git = None;
+                    model.git_diff = None;
+                }
+                true
+            }
+        };
+        if let (true, Some(project)) = (changed, project) {
+            self.shared.post(ClientMessage::GitStatus { project });
+        }
+    }
+
+    pub fn git_diff(&self, project: ProjectId, path: String, staged: bool) {
+        self.shared.post(ClientMessage::GitDiff {
+            project,
+            path,
+            staged,
+        });
+    }
+
+    pub fn git_close_diff(&self) {
+        lock(&self.shared.model).git_diff = None;
+        self.shared.touch();
+    }
+
+    pub fn set_timezone(&self, name: String) {
+        self.shared.post(ClientMessage::SetTimezone { name });
     }
 
     pub fn cron_create(
@@ -669,6 +739,7 @@ impl Shared {
             job: None,
             limit: CRON_RUNS_SHOWN,
         });
+        self.post(ClientMessage::GetTimezone);
 
         let mut sync = Sync::default();
         loop {
@@ -860,6 +931,56 @@ impl Shared {
                 let mut model = lock(&self.model);
                 alert_new_runs(&mut model, sync, &runs);
                 model.cron_runs = runs;
+            }
+            ServerMessage::Timezone { name } => {
+                lock(&self.model).timezone = Some(name);
+                // Daily jobs may have moved.
+                self.post(ClientMessage::ListCronJobs);
+            }
+            ServerMessage::GitStatus {
+                project,
+                branch,
+                changes,
+                truncated,
+            } => {
+                lock(&self.model).git = Some((
+                    project,
+                    GitView::Repo {
+                        branch,
+                        changes,
+                        truncated,
+                    },
+                ));
+            }
+            ServerMessage::GitDiff {
+                project,
+                path,
+                staged,
+                text,
+                truncated,
+            } => {
+                let mut model = lock(&self.model);
+                // A late answer for a diff the user has since closed or replaced is dropped.
+                let wanted = model
+                    .git_diff
+                    .as_ref()
+                    .is_none_or(|d| d.project == project && d.path == path && d.staged == staged);
+                if wanted {
+                    model.git_diff = Some(DiffView {
+                        project,
+                        path,
+                        staged,
+                        text,
+                        truncated,
+                    });
+                }
+            }
+            // Not a failure: the panel says so instead of raising a notice every poll.
+            ServerMessage::Error(ProtocolError::NotAGitRepository { .. }) => {
+                let mut model = lock(&self.model);
+                if let Some(project) = model.git_wanted {
+                    model.git = Some((project, GitView::NotARepository));
+                }
             }
             ServerMessage::Error(e) => lock(&self.model).notice = Some(e.to_string()),
             ServerMessage::Hello { .. }

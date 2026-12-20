@@ -11,6 +11,7 @@ pub enum Entry {
     SwitchProject(ProjectId),
     NewProject,
     NewCronJob,
+    SetTimezone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,11 @@ pub fn items(keymap: &Keymap, projects: &[(ProjectId, String)], query: &str) -> 
         label: "New scheduled job…".to_owned(),
         shortcut: None,
     });
+    all.push(Item {
+        entry: Entry::SetTimezone,
+        label: "Set schedule time zone…".to_owned(),
+        shortcut: None,
+    });
     let needle = query.trim().to_lowercase();
     all.retain(|item| item.label.to_lowercase().contains(&needle));
     all
@@ -60,6 +66,8 @@ pub enum Mode {
     NewProject,
     /// The text box holds `name :: schedule :: mode :: command`.
     NewCronJob,
+    /// The text box holds an IANA time zone name.
+    SetTimezone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +113,13 @@ impl Palette {
         self.selected = 0;
     }
 
+    /// Turns the text box into the time-zone prompt, starting from the current zone.
+    pub fn ask_for_timezone(&mut self, current: &str) {
+        self.mode = Mode::SetTimezone;
+        self.query = current.to_owned();
+        self.selected = 0;
+    }
+
     /// Turns the text box into the folder prompt of a new project.
     pub fn ask_for_project_folder(&mut self) {
         self.mode = Mode::NewProject;
@@ -137,7 +152,7 @@ mod tests {
     fn an_empty_query_lists_everything_but_the_palette_itself() {
         let keymap = Keymap::defaults();
         let all = items(&keymap, &projects(), "");
-        assert_eq!(all.len(), Action::ALL.len() - 1 + 2 + 2);
+        assert_eq!(all.len(), Action::ALL.len() - 1 + 2 + 3);
         assert!(
             all.iter()
                 .all(|i| i.entry != Entry::Action(Action::Palette))

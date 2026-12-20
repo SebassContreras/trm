@@ -18,7 +18,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -61,6 +61,13 @@ const MIGRATION_2: &str = "
         pane_id   INTEGER
     );
     CREATE INDEX cron_runs_by_job ON cron_runs(job_id, id);
+";
+
+const MIGRATION_3: &str = "
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
 ";
 
 const DEFAULT_PROJECT: &str = "default";
@@ -114,9 +121,33 @@ impl Store {
                 "BEGIN; {MIGRATION_2} PRAGMA user_version = 2; COMMIT;"
             ))?;
         }
+        if version < 3 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_3} PRAGMA user_version = 3; COMMIT;"
+            ))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// A stored setting, if it was ever set.
+    pub fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]

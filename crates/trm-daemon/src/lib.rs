@@ -5,6 +5,7 @@ pub mod connect;
 pub mod cron;
 pub mod error;
 pub mod files;
+pub mod git;
 pub mod paths;
 pub mod serve;
 pub mod session;

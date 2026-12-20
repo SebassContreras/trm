@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -17,6 +17,15 @@ pub const MAX_FS_ENTRIES: usize = 5000;
 
 /// Most directories one connection may watch.
 pub const MAX_FS_WATCHES: usize = 64;
+
+/// Most changed files a `GitStatus` answer carries.
+pub const MAX_GIT_CHANGES: usize = 2000;
+
+/// Most bytes of diff a `GitDiff` answer carries.
+pub const MAX_GIT_DIFF: usize = 512 * 1024;
+
+/// The time zone schedules are read in until the user picks another.
+pub const DEFAULT_TIMEZONE: &str = "Europe/Madrid";
 
 /// Most runs a `ListCronRuns` answer carries.
 pub const MAX_CRON_RUNS: u32 = 200;
@@ -117,6 +126,31 @@ pub enum FsKind {
     /// refused if it leads outside the project.
     Symlink,
     Other,
+}
+
+/// How git sees a file, in the index or in the working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitChangeKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Untracked,
+    Conflicted,
+}
+
+/// One file with changes. `staged` is what is in the index versus HEAD, `unstaged` what is in
+/// the working tree versus the index; at least one is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChange {
+    /// Relative to the project root.
+    pub path: String,
+    /// For renames and copies, where the file came from.
+    pub old_path: Option<String>,
+    pub staged: Option<GitChangeKind>,
+    pub unstaged: Option<GitChangeKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +398,25 @@ pub enum ClientMessage {
         job: Option<CronJobId>,
         limit: u32,
     },
+    /// The time zone `daily HH:MM` schedules are read in.
+    GetTimezone,
+    /// Changes it (an IANA name such as `Europe/Madrid`) and recomputes the next run of every
+    /// enabled job.
+    SetTimezone {
+        name: String,
+    },
+    /// The files git reports as changed in a project (untracked ones included, ignored ones
+    /// not), like a source-control view.
+    GitStatus {
+        project: ProjectId,
+    },
+    /// The diff of one file: `staged` compares the index with HEAD, otherwise the working
+    /// tree with the index. Untracked files are shown as entirely added.
+    GitDiff {
+        project: ProjectId,
+        path: String,
+        staged: bool,
+    },
     /// Lists one directory of a project. `path` is relative to the project root (empty for the
     /// root itself); `..`, absolute paths and symlinks leading outside the root are refused.
     FsList {
@@ -505,6 +558,25 @@ pub enum ServerMessage {
     CronRuns {
         runs: Vec<CronRunInfo>,
     },
+    Timezone {
+        name: String,
+    },
+    GitStatus {
+        project: ProjectId,
+        /// The checked-out branch, or `None` on a detached HEAD.
+        branch: Option<String>,
+        changes: Vec<GitChange>,
+        /// More than `MAX_GIT_CHANGES` files changed; the rest are not listed.
+        truncated: bool,
+    },
+    GitDiff {
+        project: ProjectId,
+        path: String,
+        staged: bool,
+        text: String,
+        /// The diff was longer than `MAX_GIT_DIFF` and was cut.
+        truncated: bool,
+    },
     FsListing {
         project: ProjectId,
         path: String,
@@ -593,6 +665,12 @@ pub enum ProtocolError {
     UnknownCronJob { job: CronJobId },
     #[error("invalid schedule: {reason}")]
     InvalidSchedule { reason: String },
+    #[error("unknown time zone {name:?}: use an IANA name such as Europe/Madrid")]
+    InvalidTimezone { name: String },
+    #[error("{root:?} is not inside a git repository")]
+    NotAGitRepository { root: String },
+    #[error("git failed: {reason}")]
+    GitFailed { reason: String },
     #[error("{path:?} is outside the project")]
     PathOutsideProject { path: String },
     #[error("{path:?} does not exist")]

@@ -4,6 +4,9 @@
 //! down), that run is *not* made up. At startup each such job gets one `Skipped` entry in its
 //! history and its next run is computed from the present. Runs that were still going when the
 //! daemon stopped are marked `Failed`.
+//!
+//! **Time zone.** `daily` schedules are wall-clock times in one daemon-wide IANA zone, stored
+//! in `settings` (default Europe/Madrid). Changing it moves every enabled `daily` job.
 
 pub mod schedule;
 mod store;
@@ -20,14 +23,20 @@ use std::{
 };
 
 use rustix::process::{Pid, Signal, kill_process_group};
-use trm_proto::{CronJobInfo, CronMode, CronRunId, CronRunStatus, ProtocolError, SessionId};
+use trm_proto::{
+    CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE, ProtocolError, SessionId,
+};
 
 pub use store::NewJob;
 
 use crate::{
     error::StoreError,
     session::{NewPane, Sessions, login_shell},
+    storage::Store,
 };
+
+/// The `settings` key holding the IANA name of the schedule time zone.
+pub const TIMEZONE_SETTING: &str = "timezone";
 
 /// How often the scheduler looks for due jobs.
 const TICK: Duration = Duration::from_secs(1);
@@ -67,6 +76,8 @@ pub fn start(sessions: &Arc<Sessions>) -> Result<(), StoreError> {
         )?;
         advance(sessions, &job, now)?;
     }
+    // Daily jobs are read in the configured zone; this also fixes any stored before it existed.
+    reschedule_daily(sessions)?;
     let scheduler = Scheduler {
         sessions: Arc::clone(sessions),
         running: Mutex::new(HashSet::new()),
@@ -75,21 +86,53 @@ pub fn start(sessions: &Arc<Sessions>) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The time zone `daily` schedules are read in: the stored setting, else the default.
+pub fn zone(store: &Store) -> Result<jiff::tz::TimeZone, ProtocolError> {
+    let name = store
+        .setting(TIMEZONE_SETTING)?
+        .unwrap_or_else(|| DEFAULT_TIMEZONE.to_owned());
+    schedule::timezone(&name).map_err(|_| ProtocolError::InvalidTimezone { name })
+}
+
+/// The first run of `text` after `now`, in the configured zone.
+pub fn next_run(store: &Store, text: &str, now: u64) -> Result<u64, ProtocolError> {
+    let parsed =
+        schedule::parse(text).map_err(|reason| ProtocolError::InvalidSchedule { reason })?;
+    parsed
+        .next_after(now, &zone(store)?)
+        .map_err(|reason| ProtocolError::InvalidSchedule { reason })
+}
+
 /// Moves a job's next run past `now`.
 fn advance(sessions: &Sessions, job: &CronJobInfo, now: u64) -> Result<(), StoreError> {
-    match schedule::parse(&job.schedule) {
-        Ok(parsed) => sessions
-            .store()
-            .set_next_run(job.id, parsed.next_after(now)),
+    let store = sessions.store();
+    match next_run(store, &job.schedule, now) {
+        Ok(next) => store.set_next_run(job.id, next),
         // Unreachable for stored jobs (validated on create); disable rather than loop on it.
         Err(reason) => {
             eprintln!(
-                "trm-daemon: cron job {:?} has an invalid schedule ({reason}); disabling it",
+                "trm-daemon: cron job {:?} cannot be scheduled ({reason}); disabling it",
                 job.id
             );
-            sessions.store().set_cron_enabled(job.id, None).map(|_| ())
+            store.set_cron_enabled(job.id, None).map(|_| ())
         }
     }
+}
+
+/// After the time zone changed: `daily` jobs move to the new wall-clock time. Intervals keep
+/// their rhythm.
+pub fn reschedule_daily(sessions: &Sessions) -> Result<(), StoreError> {
+    let now = unix_now();
+    for job in sessions.store().cron_jobs()? {
+        let daily = matches!(
+            schedule::parse(&job.schedule),
+            Ok(schedule::Schedule::Daily { .. })
+        );
+        if job.enabled && daily {
+            advance(sessions, &job, now)?;
+        }
+    }
+    Ok(())
 }
 
 struct Scheduler {
