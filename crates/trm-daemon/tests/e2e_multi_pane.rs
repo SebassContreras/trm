@@ -495,7 +495,8 @@ fn closing_a_pane_kills_its_shell_and_collapses_the_layout() -> TestResult {
     wait_until("the shell to die", || !is_alive(shell))?;
     assert!(client.panes()?.iter().all(|p| p.id != ws.a2));
 
-    // A shell that ends by itself leaves the workspace the same way.
+    // A shell that ends by itself leaves the workspace the same way, and a tab ends with its
+    // last pane.
     client.type_line(ws.b1, "exit")?;
     wait_until("the pane to disappear", || {
         client.poll(Duration::from_millis(50)).is_err()
@@ -503,12 +504,8 @@ fn closing_a_pane_kills_its_shell_and_collapses_the_layout() -> TestResult {
                 .panes()
                 .is_ok_and(|panes| panes.iter().all(|p| p.id != ws.b1))
     })?;
-    let tabs = client.tabs()?;
-    let tab_b = tabs
-        .iter()
-        .find(|t| t.id == ws.tab_b)
-        .ok_or("tab missing")?;
-    assert_eq!(tab_b.layout, None, "the tab stays, now empty");
+    let tabs: Vec<TabId> = client.tabs()?.iter().map(|t| t.id).collect();
+    assert!(tabs.contains(&ws.tab_a) && !tabs.contains(&ws.tab_b));
 
     assert_eq!(
         client.call(&ClientMessage::ClosePane { session: ws.a2 })?,

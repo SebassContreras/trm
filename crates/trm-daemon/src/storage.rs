@@ -339,7 +339,8 @@ impl Store {
         ))
     }
 
-    /// Removes a pane and drops it from its tab's layout. `None` if there was no such pane.
+    /// Removes a pane and drops it from its tab's layout. A tab ends with its last pane: it
+    /// is removed too and returned without a layout. `None` if there was no such pane.
     pub fn delete_pane(&self, id: SessionId) -> Result<Option<TabInfo>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -356,7 +357,11 @@ impl Store {
         let (mut info, _) = load_tab(&tx, tab)?;
         tx.execute("DELETE FROM panes WHERE id = ?1", [sql(id.0)])?;
         info.layout = info.layout.and_then(|layout| layout.without(id));
-        store_layout(&tx, tab, info.layout.as_ref())?;
+        if info.layout.is_some() {
+            store_layout(&tx, tab, info.layout.as_ref())?;
+        } else {
+            tx.execute("DELETE FROM tabs WHERE id = ?1", [sql(tab.0)])?;
+        }
         forget_closed_panes(&tx)?;
         tx.commit()?;
         Ok(Some(info))
@@ -564,6 +569,7 @@ mod tests {
         store.delete_pane(first.id)?;
         let info = store.delete_pane(third.id)?.ok_or("pane vanished")?;
         assert_eq!(info.layout, None);
+        assert!(store.tabs()?.is_empty(), "the tab ends with its last pane");
         Ok(())
     }
 

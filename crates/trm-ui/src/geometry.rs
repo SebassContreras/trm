@@ -202,8 +202,42 @@ pub fn neighbor(panes: &[PanePlace], from: SessionId, direction: Direction) -> O
         .map(|(id, ..)| id)
 }
 
+/// A place in a pane's grid of characters, as pointed at with the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSpot {
+    pub col: usize,
+    pub row: usize,
+    /// The pointer is over the right half of the character.
+    pub right_half: bool,
+}
+
+/// The spot under `pointer`, which is relative to the first character. Outside the grid it is
+/// the nearest one, so a drag may leave the pane.
+pub fn grid_spot(pointer: (f32, f32), cell: (f32, f32), cols: u16, rows: u16) -> GridSpot {
+    let last_col = f32::from(cols.saturating_sub(1));
+    let last_row = f32::from(rows.saturating_sub(1));
+    let x = pointer.0 / cell.0;
+    GridSpot {
+        col: x.floor().clamp(0.0, last_col) as usize,
+        row: (pointer.1 / cell.1).floor().clamp(0.0, last_row) as usize,
+        right_half: x >= last_col + 1.0 || (x >= 0.0 && x.fract() >= 0.5),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pointer_is_mapped_to_the_nearest_character() {
+        let at = |x, y| {
+            let spot = grid_spot((x, y), (10.0, 20.0), 80, 24);
+            (spot.col, spot.row, spot.right_half)
+        };
+        assert_eq!(at(0.0, 0.0), (0, 0, false));
+        assert_eq!(at(26.0, 45.0), (2, 2, true));
+        assert_eq!(at(-30.0, -5.0), (0, 0, false), "left of and above the pane");
+        assert_eq!(at(9000.0, 9000.0), (79, 23, true), "beyond the last one");
+    }
+
     use super::*;
 
     fn pane(id: u64) -> Layout {

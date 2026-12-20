@@ -14,12 +14,13 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::Dimensions,
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{Config, Term},
     vte::ansi::Processor,
 };
@@ -33,6 +34,7 @@ use crate::{
     changes::{DiffView, GitView},
     closing::{self, Closing},
     files::{Listing, Preview, parent_of},
+    geometry::GridSpot,
     transport::{StdioTransport, TransportError},
 };
 
@@ -46,9 +48,6 @@ const CRON_RUNS_SHOWN: u32 = 100;
 
 /// Well under the daemon's per-message limit, so a large paste is never rejected.
 const PASTE_CHUNK: usize = 16 * 1024;
-
-/// A shell that keeps dying right away must not be restarted in a tight loop.
-const MIN_RESPAWN_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -80,6 +79,21 @@ impl Dimensions for GridSize {
     }
     fn columns(&self) -> usize {
         self.cols
+    }
+}
+
+impl GridSpot {
+    fn point(self) -> Point {
+        let line = i32::try_from(self.row).unwrap_or(i32::MAX);
+        Point::new(Line(line), Column(self.col))
+    }
+
+    fn side(self) -> Side {
+        if self.right_half {
+            Side::Right
+        } else {
+            Side::Left
+        }
     }
 }
 
@@ -156,17 +170,19 @@ pub struct Model {
     pub git_diff: Option<DiffView>,
 }
 
-/// The most urgent state among `states`: approval, then work, then finished, then idle.
+/// Every agent state, the one that needs the user most first.
+const BY_URGENCY: [AgentStatus; 4] = [
+    AgentStatus::WaitingApproval,
+    AgentStatus::Working,
+    AgentStatus::Done,
+    AgentStatus::Idle,
+];
+
+/// The most urgent state among `states`.
 pub fn most_urgent(
     states: impl Iterator<Item = (AgentKind, AgentStatus)>,
 ) -> Option<(AgentKind, AgentStatus)> {
-    let rank = |status: AgentStatus| match status {
-        AgentStatus::WaitingApproval => 3,
-        AgentStatus::Working => 2,
-        AgentStatus::Done => 1,
-        AgentStatus::Idle => 0,
-    };
-    states.max_by_key(|(_, status)| rank(*status))
+    states.min_by_key(|(_, status)| BY_URGENCY.iter().position(|s| s == status))
 }
 
 impl Model {
@@ -216,14 +232,20 @@ impl Model {
         )
     }
 
-    /// The most urgent agent state among the panes of every tab of `project`.
-    pub fn project_agent(&self, project: ProjectId) -> Option<(AgentKind, AgentStatus)> {
-        most_urgent(
-            self.tabs
-                .iter()
-                .filter(|tab| tab.project == project)
-                .filter_map(|tab| self.tab_agent(tab.id)),
-        )
+    /// The states the agents of `project` are in, each once, the most urgent first.
+    pub fn project_states(&self, project: ProjectId) -> Vec<AgentStatus> {
+        let states: Vec<AgentStatus> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.project == project)
+            .filter_map(|tab| tab.layout.as_ref())
+            .flat_map(Layout::panes)
+            .filter_map(|pane| Some(self.agents.get(&pane)?.1))
+            .collect();
+        BY_URGENCY
+            .into_iter()
+            .filter(|status| states.contains(status))
+            .collect()
     }
 
     /// The project being shown: the one of the active tab, or one without tabs.
@@ -271,34 +293,39 @@ impl Model {
     /// Forgets a closed tab and returns its panes. If it was active, its neighbour in the same
     /// project takes over, or the project stays selected without tabs.
     fn remove_tab(&mut self, tab: TabId) -> Vec<SessionId> {
-        if self.closing.as_ref().is_some_and(|c| c.tab == tab) {
-            self.closing = None;
-        }
-        let project = self.tabs.iter().find(|t| t.id == tab).map(|t| t.project);
-        if self.active_tab == Some(tab) {
-            let siblings: Vec<TabId> = self
-                .tabs
-                .iter()
-                .filter(|t| Some(t.project) == project)
-                .map(|t| t.id)
-                .collect();
-            let at = siblings.iter().position(|id| *id == tab).unwrap_or(0);
-            let next = siblings
-                .get(at + 1)
-                .or_else(|| siblings.get(at.checked_sub(1)?));
-            self.active_tab = next.copied();
-            self.focused = None;
-            if next.is_none() {
-                self.empty_project = project;
-            }
-        }
-        self.tabs.retain(|t| t.id != tab);
-        self.repair_selection();
+        let left = self.tabs.iter().filter(|t| t.id != tab).cloned().collect();
+        self.replace_tabs(left);
         self.panes
             .iter()
             .filter(|(_, pane)| pane.info.tab == tab)
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Takes over a new list of tabs. If the active one is gone, its neighbour in the same
+    /// project is shown, or the project stays selected without tabs.
+    fn replace_tabs(&mut self, tabs: Vec<TabInfo>) {
+        let remains = |id: TabId| tabs.iter().any(|t| t.id == id);
+        self.closing.take_if(|c| !remains(c.tab));
+        if let Some(gone) = self.active_tab_info().filter(|t| !remains(t.id)) {
+            let siblings: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|t| t.project == gone.project)
+                .map(|t| t.id)
+                .collect();
+            let at = siblings.iter().position(|id| *id == gone.id).unwrap_or(0);
+            let (before, after) = siblings.split_at(at);
+            let next = after
+                .iter()
+                .chain(before.iter().rev())
+                .find(|id| remains(**id));
+            self.empty_project = Some(gone.project);
+            self.active_tab = next.copied();
+            self.focused = None;
+        }
+        self.tabs = tabs;
+        self.repair_selection();
     }
 
     fn replace_tab(&mut self, tab: TabInfo) {
@@ -366,6 +393,49 @@ impl Handle {
 
     pub fn send_input(&self, session: SessionId, data: Vec<u8>) {
         self.shared.post(ClientMessage::PtyInput { session, data });
+    }
+
+    /// Starts selecting text in a pane, replacing any other selection.
+    pub fn start_selection(&self, session: SessionId, kind: SelectionType, at: GridSpot) {
+        let mut model = lock(&self.shared.model);
+        for pane in model.panes.values_mut() {
+            pane.term.selection = None;
+        }
+        if let Some(pane) = model.panes.get_mut(&session) {
+            pane.term.selection = Some(Selection::new(kind, at.point(), at.side()));
+        }
+        drop(model);
+        self.shared.touch();
+    }
+
+    pub fn extend_selection(&self, session: SessionId, to: GridSpot) {
+        let mut model = lock(&self.shared.model);
+        if let Some(pane) = model.panes.get_mut(&session)
+            && let Some(selection) = pane.term.selection.as_mut()
+        {
+            selection.update(to.point(), to.side());
+        }
+        drop(model);
+        self.shared.touch();
+    }
+
+    /// Ends the drag: returns the selected text, or drops a selection that holds none.
+    pub fn finish_selection(&self, session: SessionId) -> Option<String> {
+        let mut model = lock(&self.shared.model);
+        let term = &mut model.panes.get_mut(&session)?.term;
+        let text = term.selection_to_string().filter(|text| !text.is_empty());
+        if text.is_none() {
+            term.selection = None;
+        }
+        drop(model);
+        self.shared.touch();
+        text
+    }
+
+    pub fn clear_selection(&self, session: SessionId) {
+        if let Some(pane) = lock(&self.shared.model).panes.get_mut(&session) {
+            pane.term.selection = None;
+        }
     }
 
     /// Sends pasted bytes in chunks the daemon accepts in one `PtyInput`.
@@ -644,9 +714,16 @@ impl Handle {
     }
 
     pub fn close_focused(&self) {
-        let focused = lock(&self.shared.model).focused;
-        if let Some(session) = focused {
-            self.shared.post(ClientMessage::ClosePane { session });
+        let (focused, last_of) = {
+            let model = lock(&self.shared.model);
+            let alone = matches!(model.active_layout(), Some(Layout::Pane(_)));
+            (model.focused, model.active_tab.filter(|_| alone))
+        };
+        match (last_of, focused) {
+            // The tab ends with its last pane, so it asks like any other way to close a tab.
+            (Some(tab), _) => self.close_tab(tab),
+            (None, Some(session)) => self.shared.post(ClientMessage::ClosePane { session }),
+            (None, None) => {}
         }
     }
 
@@ -814,9 +891,7 @@ impl Shared {
                 });
             }
             ServerMessage::Tabs { tabs } => {
-                let mut model = lock(&self.model);
-                model.tabs = tabs;
-                model.repair_selection();
+                lock(&self.model).replace_tabs(tabs);
             }
             ServerMessage::Panes { panes } => self.adopt_panes(sync, panes),
             ServerMessage::SessionCreated { session } => {
@@ -844,8 +919,12 @@ impl Shared {
             ServerMessage::PaneClosed { session, tab } => {
                 self.drop_pane(sync, session);
                 let mut model = lock(&self.model);
-                model.replace_tab(tab);
-                model.repair_selection();
+                if tab.layout.is_some() {
+                    model.replace_tab(tab);
+                    model.repair_selection();
+                } else {
+                    model.remove_tab(tab.id);
+                }
             }
             ServerMessage::TabCreated { tab } => {
                 let id = tab.id;
@@ -921,10 +1000,9 @@ impl Shared {
             // The shell of a closed tab ended, as it should: nothing to replace.
             ServerMessage::SessionExited { session, .. } if sync.closed.remove(&session) => {}
             ServerMessage::SessionExited { session, .. } => {
-                // The daemon already removed the pane from its tab: learn the new layouts.
+                // The daemon already removed the pane, and its tab if it was the last one.
                 self.drop_pane(sync, session);
                 self.post(ClientMessage::ListTabs);
-                self.respawn_if_empty(sync);
             }
             ServerMessage::AgentStatus {
                 session,
@@ -1153,32 +1231,6 @@ impl Shared {
             });
         }
     }
-
-    /// A tab is never left without a shell: if its last pane ended, start a new one.
-    fn respawn_if_empty(&self, sync: &mut Sync) {
-        let (cols, rows) = self.default_size;
-        let tab = {
-            let model = lock(&self.model);
-            model.panes.is_empty().then_some(model.active_tab).flatten()
-        };
-        let Some(tab) = tab else { return };
-        if sync
-            .last_respawn
-            .is_some_and(|at| at.elapsed() < MIN_RESPAWN_GAP)
-        {
-            lock(&self.model).notice =
-                Some("the shell exits as soon as it starts; not restarting it".to_owned());
-            return;
-        }
-        sync.last_respawn = Some(Instant::now());
-        self.post(ClientMessage::CreatePane {
-            tab,
-            name: None,
-            cols,
-            rows,
-            split: None,
-        });
-    }
 }
 
 /// What the reader thread tracks besides the shared model.
@@ -1189,7 +1241,6 @@ struct Sync {
     /// Panes of closed tabs whose shells have not reported their end yet.
     closed: HashSet<SessionId>,
     bootstrapped: bool,
-    last_respawn: Option<Instant>,
 }
 
 fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, ClientError> {
@@ -1266,6 +1317,26 @@ mod tab_tests {
     }
 
     #[test]
+    fn a_project_shows_each_state_of_its_own_agents_once_by_urgency() {
+        let mut m = model(1);
+        assert!(m.project_states(P).is_empty());
+        m.agents = HashMap::from([
+            (SessionId(10), (AgentKind::Claude, AgentStatus::Working)),
+            (
+                SessionId(20),
+                (AgentKind::Agy, AgentStatus::WaitingApproval),
+            ),
+            (SessionId(30), (AgentKind::Claude, AgentStatus::Working)),
+            (SessionId(90), (AgentKind::Claude, AgentStatus::Idle)),
+        ]);
+        assert_eq!(
+            m.project_states(P),
+            [AgentStatus::WaitingApproval, AgentStatus::Working]
+        );
+        assert_eq!(m.project_states(Q), [AgentStatus::Idle]);
+    }
+
+    #[test]
     fn closing_the_active_tab_shows_its_neighbour_in_the_same_project() {
         let mut m = model(2);
         assert_eq!(m.remove_tab(TabId(2)), [SessionId(20)]);
@@ -1273,6 +1344,57 @@ mod tab_tests {
         assert_eq!(m.focused, Some(SessionId(30)));
         m.remove_tab(TabId(3));
         assert_eq!(m.active_tab, Some(TabId(1)), "the last tab falls back");
+    }
+
+    /// What happens after Ctrl+D in the last pane: the daemon's next list lacks the tab.
+    #[test]
+    fn a_tab_that_vanishes_from_the_list_is_replaced_like_a_closed_one() {
+        let without = |m: &Model, gone: u64| -> Vec<TabInfo> {
+            m.tabs.iter().filter(|t| t.id.0 != gone).cloned().collect()
+        };
+        let mut m = model(2);
+        m.replace_tabs(without(&m, 2));
+        assert_eq!(m.active_tab, Some(TabId(3)));
+
+        let mut m = model(9);
+        m.replace_tabs(without(&m, 9));
+        assert_eq!((m.active_tab, m.active_project()), (None, Some(Q)));
+    }
+
+    #[test]
+    fn selected_text_is_returned_and_a_plain_click_selects_nothing() {
+        let (requests, _inbox) = sync_channel(REQUEST_QUEUE);
+        let mut m = model(1);
+        let id = SessionId(10);
+        if let Some(pane) = m.panes.get_mut(&id) {
+            let mut processor: Processor = Processor::default();
+            processor.advance(&mut pane.term, b"one two\r\nthree");
+        }
+        let handle = Handle {
+            shared: Arc::new(Shared {
+                model: Mutex::new(m),
+                dirty: AtomicBool::new(false),
+                requests,
+                default_size: (80, 24),
+            }),
+        };
+        let spot = |col, row, right_half| GridSpot {
+            col,
+            row,
+            right_half,
+        };
+
+        handle.start_selection(id, SelectionType::Simple, spot(4, 0, false));
+        handle.extend_selection(id, spot(2, 1, true));
+        assert_eq!(handle.finish_selection(id).as_deref(), Some("two\nthr"));
+
+        // A double click takes the word under the pointer.
+        handle.start_selection(id, SelectionType::Semantic, spot(5, 0, false));
+        assert_eq!(handle.finish_selection(id).as_deref(), Some("two"));
+
+        handle.start_selection(id, SelectionType::Simple, spot(4, 0, false));
+        assert_eq!(handle.finish_selection(id), None);
+        assert!(handle.read(|m| m.panes[&id].term.selection.is_none()));
     }
 
     #[test]

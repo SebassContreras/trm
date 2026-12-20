@@ -324,6 +324,8 @@ fn a_closed_pane_never_affects_the_one_opened_after_it() -> TestResult {
     let mut client = daemon.client()?;
     let project = client.project(daemon.dir.path())?;
     let tab = client.tab(project)?;
+    // Keeps the tab open while the other pane is replaced.
+    let companion = client.pane(tab)?;
     let old = client.pane(tab)?;
     client.type_line(old, "trap '' HUP; echo $$ > old")?;
     let old_shell = daemon.pid("old")?;
@@ -343,7 +345,7 @@ fn a_closed_pane_never_affects_the_one_opened_after_it() -> TestResult {
     assert!(is_alive(new_shell));
     assert_eq!(
         client.panes()?.iter().map(|p| p.id).collect::<Vec<_>>(),
-        [new]
+        [companion, new]
     );
     Ok(())
 }

@@ -516,7 +516,8 @@ pub enum ServerMessage {
         pane: PaneInfo,
         tab: TabInfo,
     },
-    /// The pane is gone; `tab` is its tab with the pane removed from the layout.
+    /// The pane is gone; `tab` is its tab with the pane removed from the layout. Without a
+    /// layout that was the last pane, and the tab is gone too.
     PaneClosed {
         session: SessionId,
         tab: TabInfo,

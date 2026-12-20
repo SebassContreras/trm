@@ -16,7 +16,6 @@ mod palette;
 mod transport;
 
 use std::{
-    collections::HashMap,
     env::{self, VarError},
     fs, io,
     path::PathBuf,
@@ -25,24 +24,28 @@ use std::{
 
 use alacritty_terminal::{
     index::{Column, Line, Point},
+    selection::SelectionType,
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
 use client::{Handle, Model, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
 use dock::{DOCK_WIDTH, Dock};
-use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
+use geometry::{
+    Direction, DividerPlace, GridSpot, PanePlace, Rect, grid_spot, neighbor, ratio_for, with_ratio,
+};
 use gpui_kit::{
-    AppContext as _, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, TaskExt as _, TitlebarOptions,
-    Window, WindowOptions, div, font,
+    AppContext as _, ClipboardItem, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, TaskExt as _,
+    TitlebarOptions, Window, WindowOptions, div, font,
     prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
 use trm_proto::{
-    AgentKind, AgentStatus, CronJobId, MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId,
+    AgentKind, AgentStatus, CronJobId, MAX_TERMINAL_DIMENSION, ProjectId, SessionId, SplitAxis,
+    TabId,
 };
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
@@ -78,6 +81,11 @@ const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
 const DIVIDER_COLOR: u32 = 0x2a2a2a;
 const TEXT_COLOR: u32 = 0x9d9d9d;
 const DANGER_COLOR: u32 = 0xb91c1c;
+const SELECTION_COLOR: Rgb = Rgb {
+    r: 0x26,
+    g: 0x4f,
+    b: 0x78,
+};
 
 /// `TRM_OPEN_DOCK=cron|files` starts with that panel open.
 fn initial_dock() -> Option<Dock> {
@@ -166,6 +174,8 @@ struct TerminalView {
     /// Problems found in the keybindings file, shown until the first successful action.
     keymap_problems: Vec<String>,
     drag: Option<Drag>,
+    /// The pane whose text is being selected with the mouse.
+    selecting: Option<SessionId>,
     /// The command palette, while it is open.
     palette: Option<Palette>,
     /// The panel docked on the right, if one is open.
@@ -278,6 +288,7 @@ impl TerminalView {
             keymap,
             keymap_problems,
             drag: None,
+            selecting: None,
             palette: None,
             dock: initial_dock(),
             cron_selected: None,
@@ -537,8 +548,58 @@ impl TerminalView {
             return;
         };
         if let Some(bytes) = key_bytes(&key, app_cursor) {
+            self.handle.clear_selection(session);
             self.handle.send_input(session, bytes);
             cx.stop_propagation();
+        }
+    }
+
+    /// The character of `pane` under a window position.
+    fn spot(&self, pane: SessionId, position: gpui_kit::Point<Pixels>) -> Option<GridSpot> {
+        let rect = self.placed_panes.iter().find(|p| p.id == pane)?.rect;
+        let (cols, rows) = self
+            .handle
+            .read(|m| m.panes.get(&pane).map(|p| (p.cols, p.rows)))?;
+        let inset = PANE_BORDER + PANE_PADDING;
+        let pointer = (
+            f32::from(position.x) - SIDEBAR_WIDTH - rect.x - inset,
+            f32::from(position.y) - TAB_BAR_HEIGHT - rect.y - inset,
+        );
+        let cell = (f32::from(self.cell_width), LINE_HEIGHT);
+        Some(grid_spot(pointer, cell, cols, rows))
+    }
+
+    /// A click starts a selection: by character, by word (double) or by line (triple).
+    fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
+        self.handle.focus(pane);
+        if let Some(spot) = self.spot(pane, event.position) {
+            let kind = match event.click_count {
+                0 | 1 => SelectionType::Simple,
+                2 => SelectionType::Semantic,
+                _ => SelectionType::Lines,
+            };
+            self.handle.start_selection(pane, kind, spot);
+            self.selecting = Some(pane);
+        }
+    }
+
+    fn on_select_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(pane) = self.selecting else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released outside the window.
+            return self.end_selection(cx);
+        }
+        if let Some(spot) = self.spot(pane, event.position) {
+            self.handle.extend_selection(pane, spot);
+        }
+    }
+
+    /// Selecting is copying, as in other terminals.
+    fn end_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.selecting.take()
+            && let Some(text) = self.handle.finish_selection(pane)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -618,8 +679,8 @@ impl Render for TerminalView {
                 pane_box(place.rect, is_focused)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                            this.handle.focus(id);
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.on_pane_press(id, event);
                             cx.notify();
                         }),
                     )
@@ -783,6 +844,18 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key(event, cx);
             }))
+            // On the whole window, so a selection goes on when the pointer leaves its pane.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.on_select_drag(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_selection(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_selection(cx)),
+            )
             .size_full()
             .relative()
             .flex()
@@ -833,22 +906,23 @@ impl TerminalView {
                     SIDEBAR_COLOR
                 }))
                 .cursor_pointer()
-                .child(label)
+                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(label))
         };
-        let agents: HashMap<ProjectId, AgentState> = self.handle.read(|m| {
-            m.projects
-                .iter()
-                .filter_map(|p| Some((p.id, m.project_agent(p.id)?)))
-                .collect()
-        });
         let projects: Vec<Div> = self
             .project_choices()
             .into_iter()
             .map(|(id, name)| {
-                let badge = agents.get(&id).map(|state| status_badge(*state));
+                // One circle per state its agents are in: enough to see where to look.
+                let states = self.handle.read(|m| m.project_states(id));
+                let dots = div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .pl(px(8.0))
+                    .children(states.into_iter().map(status_dot));
                 entry(name, active_project == Some(id))
-                    .justify_between()
-                    .children(badge)
+                    .child(dots)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -1058,26 +1132,6 @@ fn status_dot(status: AgentStatus) -> Div {
         .bg(rgb(status_color(status)))
 }
 
-/// A dot and a word, for the sidebar.
-fn status_badge((agent, status): AgentState) -> Div {
-    let word = match status {
-        AgentStatus::WaitingApproval => "needs approval",
-        AgentStatus::Working => "working",
-        AgentStatus::Done => "done",
-        AgentStatus::Idle => "idle",
-    };
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0))
-        .text_color(rgb(status_color(status)))
-        .child(status_dot(status))
-        .child(format!("{} {word}", agent.name()))
-}
-
 /// A box at `rect`, positioned absolutely inside the pane area.
 fn absolute_box(rect: Rect) -> Div {
     div()
@@ -1158,7 +1212,8 @@ fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
     let term = &pane.term;
     let colors = term.colors();
     let grid = term.grid();
-    let cursor = term.renderable_content().cursor.point;
+    let content = term.renderable_content();
+    let (cursor, selection) = (content.cursor.point, content.selection);
     let show_cursor = focused && term.mode().contains(TermMode::SHOW_CURSOR);
     let (cols, rows) = (usize::from(pane.cols), usize::from(pane.rows));
 
@@ -1175,6 +1230,9 @@ fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
                 let mut background = palette::resolve(cell.bg, colors);
                 if cell.flags.intersects(Flags::INVERSE) != (show_cursor && point == cursor) {
                     std::mem::swap(&mut foreground, &mut background);
+                }
+                if selection.is_some_and(|range| range.contains(point)) {
+                    background = SELECTION_COLOR;
                 }
                 if cell.flags.contains(Flags::HIDDEN) {
                     foreground = background;
