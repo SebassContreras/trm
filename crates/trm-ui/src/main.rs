@@ -11,7 +11,6 @@ mod files;
 mod geometry;
 mod keymap;
 mod keys;
-mod notify;
 mod palette;
 mod transport;
 
@@ -28,7 +27,7 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
-use client::{Alert, Handle, PaneView, Status};
+use client::{Handle, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
 use dock::{DOCK_WIDTH, Dock};
 use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
@@ -188,14 +187,10 @@ impl TerminalView {
                     last_sync = std::time::Instant::now();
                 }
                 let dirty = watched.take_dirty();
-                let alerts = watched.take_alerts();
-                if !dirty && alerts.is_empty() {
+                if !dirty {
                     continue;
                 }
-                let updated = this.update_in(cx, |this, window, cx| {
-                    this.show_alerts(&alerts, window);
-                    cx.notify();
-                });
+                let updated = this.update(cx, |_, cx| cx.notify());
                 if updated.is_err() {
                     break;
                 }
@@ -272,21 +267,6 @@ impl TerminalView {
             cron_selected: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
-        }
-    }
-
-    /// Desktop notifications, except for a pane the user is already looking at.
-    fn show_alerts(&self, alerts: &[Alert], window: &Window) {
-        let focused = self.handle.read(|m| m.focused);
-        for alert in alerts {
-            let watching = window.is_window_active() && alert.session == focused;
-            if watching {
-                continue;
-            }
-            if let Err(e) = notify::show(&alert.title, &alert.body) {
-                self.handle
-                    .notice(format!("cannot show a notification: {e}"));
-            }
         }
     }
 

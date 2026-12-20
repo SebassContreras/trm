@@ -24,10 +24,9 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
-    CronRunInfo, CronRunStatus, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId,
-    ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
-    read_frame, write_frame,
+    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunInfo,
+    FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId, ProjectInfo, ProtocolError,
+    ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
@@ -132,9 +131,6 @@ pub struct Model {
     pub focused: Option<SessionId>,
     /// The agent running in each pane, if any, as last announced by the daemon.
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
-    /// Things the user should be told about even if trm is in the background; drained by the
-    /// view with `Handle::take_alerts`.
-    pub alerts: Vec<Alert>,
     pub cron_jobs: Vec<CronJobInfo>,
     /// The latest runs of all jobs, newest first.
     pub cron_runs: Vec<CronRunInfo>,
@@ -153,14 +149,6 @@ pub struct Model {
     pub git_wanted: Option<ProjectId>,
     pub git: Option<(ProjectId, GitView)>,
     pub git_diff: Option<DiffView>,
-}
-
-/// A desktop notification to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Alert {
-    pub session: Option<SessionId>,
-    pub title: String,
-    pub body: String,
 }
 
 /// The most urgent state among `states`: approval, then work, then finished, then idle.
@@ -288,7 +276,6 @@ impl Handle {
                 active_tab: None,
                 focused: None,
                 agents: HashMap::new(),
-                alerts: Vec::new(),
                 cron_jobs: Vec::new(),
                 cron_runs: Vec::new(),
                 previewing: false,
@@ -555,17 +542,6 @@ impl Handle {
 
     pub fn fs_close_preview(&self) {
         lock(&self.shared.model).fs_preview = None;
-        self.shared.touch();
-    }
-
-    /// Notifications raised since the last call.
-    pub fn take_alerts(&self) -> Vec<Alert> {
-        std::mem::take(&mut lock(&self.shared.model).alerts)
-    }
-
-    /// Shows `text` in the status bar.
-    pub fn notice(&self, text: String) {
-        lock(&self.shared.model).notice = Some(text);
         self.shared.touch();
     }
 
@@ -853,20 +829,7 @@ impl Shared {
                 status,
             } => {
                 let mut model = lock(&self.model);
-                let before = model.agents.insert(session, (agent, status));
-                let newly_waiting = status == AgentStatus::WaitingApproval
-                    && before.map(|(_, s)| s) != Some(AgentStatus::WaitingApproval);
-                if newly_waiting {
-                    let name = model
-                        .panes
-                        .get(&session)
-                        .map_or_else(String::new, |pane| pane.info.name.clone());
-                    model.alerts.push(Alert {
-                        session: Some(session),
-                        title: format!("{} needs approval", agent.name()),
-                        body: format!("Pane {name} is waiting for your decision."),
-                    });
-                }
+                model.agents.insert(session, (agent, status));
             }
             ServerMessage::FsListing {
                 project,
@@ -928,9 +891,7 @@ impl Shared {
                 model.cron_runs.retain(|r| r.job != job);
             }
             ServerMessage::CronRuns { runs } => {
-                let mut model = lock(&self.model);
-                alert_new_runs(&mut model, sync, &runs);
-                model.cron_runs = runs;
+                lock(&self.model).cron_runs = runs;
             }
             ServerMessage::Timezone { name } => {
                 lock(&self.model).timezone = Some(name);
@@ -1085,50 +1046,10 @@ impl Shared {
 /// What the reader thread tracks besides the shared model.
 #[derive(Default)]
 struct Sync {
-    /// Runs already known to be finished, so each is announced once. `None` until the first
-    /// list arrives: runs that finished before this client started are not news.
-    announced_runs: Option<HashSet<CronRunId>>,
     processors: HashMap<SessionId, Processor>,
     attached: HashSet<SessionId>,
     bootstrapped: bool,
     last_respawn: Option<Instant>,
-}
-
-/// Raises a notification for every job run that finished since the last list.
-fn alert_new_runs(model: &mut Model, sync: &mut Sync, runs: &[CronRunInfo]) {
-    let finished =
-        |run: &&CronRunInfo| matches!(run.status, CronRunStatus::Succeeded | CronRunStatus::Failed);
-    let Some(announced) = sync.announced_runs.as_mut() else {
-        sync.announced_runs = Some(runs.iter().filter(finished).map(|r| r.id).collect());
-        return;
-    };
-    for run in runs.iter().filter(finished) {
-        if !announced.insert(run.id) {
-            continue;
-        }
-        let name = model
-            .cron_jobs
-            .iter()
-            .find(|j| j.id == run.job)
-            .map_or_else(|| "a scheduled job".to_owned(), |j| j.name.clone());
-        let (verb, session) = match (run.status, run.pane) {
-            (CronRunStatus::Failed, pane) => ("failed", pane),
-            (_, Some(pane)) => ("opened a pane", Some(pane)),
-            (_, None) => ("finished", None),
-        };
-        let last = run
-            .summary
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        model.alerts.push(Alert {
-            session,
-            title: format!("{name} {verb}"),
-            body: last.chars().take(120).collect(),
-        });
-    }
 }
 
 fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, ClientError> {
