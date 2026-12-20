@@ -15,6 +15,7 @@
 
 - **`trm-proto`:** shared binary/framed protocol types (PTY byte streams, session/project/pane RPCs, `AgentStatus` events, cron RPCs, filesystem RPCs). **Allowed dependencies:** serialization/framing crates only (`serde`, `postcard`, `bytes`, `thiserror`). Zero OS, PTY, SQLite, SSH, or UI dependencies.
 - **`trm-daemon` (Linux/WSL2):** headless PTY manager (`openpty`), headless `alacritty_terminal` state per pane with 10k-line scrollback, 4–8 ms output batcher with bounded backpressure, Unix socket server, `connect` stdio bridge, SQLite persistence (workspaces + cron scheduler in `background` and `persistent_pane` modes), `claude`/`agy` state adapters, and project-scoped filesystem RPC/watcher. **Allowed dependencies:** `trm-proto` + `alacritty_terminal` + Linux/async/SQLite crates. Never depends on `trm-ui` or `gpui`.
+- **`trm-ctl` (Linux/WSL2, binary `trm`):** command-line control of running panes (`ls`, `send`, `read`, `wait`) for people, scripts and external agents, from a normal shell or from inside a pane. **Allowed dependencies:** `trm-proto` + CLI crates only. Never depends on `trm-daemon`, `trm-ui` or `gpui`.
 - **`trm-ui` (Windows native GPU):** `GPUI` + `gpui-component` dock layout (project sidebar, tabs, split panes, command palette, Cron Manager, File Manager) wrapping `alacritty_terminal` panes; connects over child-process stdio to the local WSL `trm-daemon` via `wsl.exe` (Epic 1) and to remote daemons via `ssh.exe` (Epic 2). **Allowed dependencies:** `trm-proto` + UI/transport crates. Never depends on `trm-daemon` or Linux `openpty`.
 
 ## Transport
@@ -67,3 +68,11 @@ trm-ui --stdio--> ssh.exe <host> trm-daemon connect  --> Unix socket (0600) --> 
 - **Decision:** SQLite embedded inside `trm-daemon` for workspace state and cron scheduler.
   - **Why:** Zero external DB ops, ACID persistence across daemon/UI restarts, single-file local storage.
   - **Revisit if:** Multi-daemon shared state requires external sync (not needed for per-node daemons).
+
+- **Decision (Slice 3b): pane control CLI.**
+  - *Who may control panes:* any process of the same user that can open the `0600` socket; no per-pane token. Risk accepted for the MVP: such a process can also answer an approval prompt of `claude`/`agy` in another pane. Slice 4 tracks which panes wait for approval, so a `--no-approve` guard can be added later.
+  - *Concurrent writers:* no lock. Each `PtyInput` message is written to the PTY while holding the pane's writer lock, so a message is never interleaved with another (tested with two `trm send` of 100 lines each). `trm send` splits large input into chunks of at most 64 KiB, so atomicity holds per chunk. Humans and agents may interleave between messages.
+  - *Crate placement:* a separate `trm-ctl` crate that only depends on `trm-proto`, keeping CLI code out of `trm-daemon`.
+  - *Pane identity:* every pane shell gets `TRM_SOCKET`, `TRM_PANE_ID`, `TRM_PANE_NAME` and `TRM_PROJECT`. `trm` finds the daemon through `TRM_SOCKET` and `@self` through `TRM_PANE_ID`.
+  - *Reading:* `ReadScreen` renders the pane's headless terminal (plus optional scrollback) as plain text without attaching. `wait --match` polls it every 100 ms; `wait --idle` and `--exit` follow the live stream.
+  - *Not done:* logging the origin (pid/pane) of input that did not come from the UI; creating or closing panes from the CLI.

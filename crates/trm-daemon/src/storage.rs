@@ -174,6 +174,19 @@ impl Store {
         .collect()
     }
 
+    /// The project that owns `tab`.
+    pub fn project_of_tab(&self, tab: TabId) -> Result<Option<ProjectInfo>, StoreError> {
+        let project = self
+            .tabs()?
+            .into_iter()
+            .find(|t| t.id == tab)
+            .map(|t| t.project);
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        Ok(self.projects()?.into_iter().find(|p| p.id == project))
+    }
+
     pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(

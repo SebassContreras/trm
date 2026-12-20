@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -27,7 +27,8 @@ use std::{
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::Dimensions,
-    term::{Config, Term},
+    index::{Column, Line},
+    term::{Config, Term, TermMode},
     vte::ansi::Processor,
 };
 use rustix::{
@@ -36,8 +37,8 @@ use rustix::{
     termios::{Winsize, tcsetwinsize},
 };
 use trm_proto::{
-    MAX_PTY_CHUNK, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, PaneInfo, ProtocolError,
-    ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
+    MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, PaneInfo,
+    ProtocolError, ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
 };
 
 use crate::{
@@ -153,6 +154,33 @@ impl Session {
         lock(&self.writer)
             .write_all(data)
             .map_err(|_| ProtocolError::SessionClosed { session: self.id })
+    }
+
+    /// The pane's screen as text, with up to `history` lines of scrollback before it.
+    pub fn screen_text(&self, history: u32) -> ServerMessage {
+        let emulator = lock(&self.emulator);
+        let term = &emulator.term;
+        let grid = term.grid();
+        let available = u32::try_from(grid.history_size()).unwrap_or(u32::MAX);
+        let history = history.min(MAX_SCREEN_HISTORY).min(available);
+        let first = -i32::try_from(history).unwrap_or(0);
+        let last = i32::try_from(term.screen_lines()).unwrap_or(i32::MAX);
+        let lines = (first..last)
+            .map(|line| {
+                let row = &grid[Line(line)];
+                let text: String = (0..term.columns()).map(|col| row[Column(col)].c).collect();
+                text.trim_end().to_owned()
+            })
+            .collect();
+        let cursor = grid.cursor.point;
+        ServerMessage::ScreenText {
+            session: self.id,
+            history,
+            lines,
+            cursor_col: u16::try_from(cursor.column.0).unwrap_or(u16::MAX),
+            cursor_row: u16::try_from(cursor.line.0).unwrap_or(0),
+            alt_screen: term.mode().contains(TermMode::ALT_SCREEN),
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), ProtocolError> {
@@ -285,13 +313,16 @@ impl Session {
 
 pub struct Sessions {
     store: Arc<Store>,
+    /// Exported to every shell as `TRM_SOCKET`, so tools inside a pane find the daemon.
+    socket: PathBuf,
     map: Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
 impl Sessions {
-    pub fn new(store: Arc<Store>) -> Arc<Self> {
+    pub fn new(store: Arc<Store>, socket: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             store,
+            socket,
             map: Mutex::new(HashMap::new()),
         })
     }
@@ -412,7 +443,18 @@ impl Sessions {
             reason: e.to_string(),
         };
         let winsize = winsize(cols, rows)?;
-        let (child, master) = spawn_shell(winsize, record).map_err(start_failed)?;
+        let project = self
+            .store
+            .project_of_tab(record.tab)?
+            .map(|project| project.name)
+            .unwrap_or_default();
+        let pane_env = PaneEnv {
+            socket: &self.socket,
+            id: record.id,
+            name: &record.name,
+            project: &project,
+        };
+        let (child, master) = spawn_shell(winsize, record, &pane_env).map_err(start_failed)?;
         let reader = master.try_clone().map_err(start_failed)?;
 
         let writer = Arc::new(Mutex::new(master));
@@ -586,15 +628,32 @@ fn winsize(cols: u16, rows: u16) -> Result<Winsize, ProtocolError> {
     })
 }
 
+/// What a pane's shell learns about itself, so tools running in it (like `trm`) can find the
+/// daemon and know which pane they are in.
+struct PaneEnv<'a> {
+    socket: &'a Path,
+    id: SessionId,
+    name: &'a str,
+    project: &'a str,
+}
+
 /// Starts `$SHELL -l` (or `/bin/sh -l`) as the leader of a new session whose controlling
 /// terminal is a fresh PTY. Returns the child and the PTY master.
-fn spawn_shell(winsize: Winsize, pane: &PaneRecord) -> io::Result<(Child, File)> {
+fn spawn_shell(
+    winsize: Winsize,
+    pane: &PaneRecord,
+    pane_env: &PaneEnv<'_>,
+) -> io::Result<(Child, File)> {
     let pty = rustix_openpty::openpty(None, Some(&winsize))?;
     let mut command = Command::new(login_shell());
     command
         .arg("-l")
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
+        .env("TRM_SOCKET", pane_env.socket)
+        .env("TRM_PANE_ID", pane_env.id.0.to_string())
+        .env("TRM_PANE_NAME", pane_env.name)
+        .env("TRM_PROJECT", pane_env.project)
         .stdin(Stdio::from(pty.user.try_clone()?))
         .stdout(Stdio::from(pty.user.try_clone()?))
         .stderr(Stdio::from(pty.user));

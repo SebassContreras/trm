@@ -39,7 +39,7 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
     }
     let listener = bind(socket)?;
     let store = Store::open(&workspace_path(socket))?;
-    let sessions = Sessions::new(Arc::new(store));
+    let sessions = Sessions::new(Arc::new(store), socket.to_path_buf());
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -300,6 +300,12 @@ fn serve_requests(
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
+            ClientMessage::ReadScreen { session, history } => reply(
+                queue,
+                sessions
+                    .ensure_running(session)
+                    .map(|found| found.screen_text(history)),
+            )?,
             ClientMessage::Resize {
                 session,
                 cols,

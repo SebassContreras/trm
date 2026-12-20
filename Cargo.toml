@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trm-proto", "crates/trm-daemon", "crates/trm-ui"]
+members = ["crates/trm-proto", "crates/trm-daemon", "crates/trm-ui", "crates/trm-ctl"]
 
 [workspace.package]
 version = "0.0.0"
@@ -18,6 +18,8 @@ clap = { version = "4", features = ["derive"] }
 alacritty_terminal = "0.26"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
+regex = "1"
+serde_json = "1"
 trm-proto = { path = "crates/trm-proto" }
 # gpui is pre-1.0: keep the pin exact and upgrade gpui-kit (which pins gpui + gpui-component) as one unit.
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component"] }

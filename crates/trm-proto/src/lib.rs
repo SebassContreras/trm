@@ -7,7 +7,10 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
+
+/// Most scrollback lines `ReadScreen` can return.
+pub const MAX_SCREEN_HISTORY: u32 = 10_000;
 
 /// Largest accepted payload; larger frames are rejected before allocating.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -254,6 +257,12 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
+    /// Asks for the pane's current screen as plain text, preceded by up to `history` lines of
+    /// scrollback. Needs no attach, and starts the pane's shell if it is not running.
+    ReadScreen {
+        session: SessionId,
+        history: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +329,16 @@ pub enum ServerMessage {
         cols: u16,
         rows: u16,
         data: Vec<u8>,
+    },
+    /// Answer to `ReadScreen`. `lines` holds `history` scrollback lines followed by one line
+    /// per screen row, each without trailing blanks. The cursor is relative to the screen.
+    ScreenText {
+        session: SessionId,
+        history: u32,
+        lines: Vec<String>,
+        cursor_col: u16,
+        cursor_row: u16,
+        alt_screen: bool,
     },
     /// The shell ended. `exit_code` is `None` when it was killed by a signal.
     SessionExited {

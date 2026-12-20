@@ -543,7 +543,9 @@ impl Shared {
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::Sessions { .. }
-            | ServerMessage::Attached { .. } => {}
+            | ServerMessage::Attached { .. }
+            // Only the `trm` CLI asks for screen text.
+            | ServerMessage::ScreenText { .. } => {}
         }
     }
 
