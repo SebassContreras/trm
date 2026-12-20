@@ -170,6 +170,12 @@ fn serve_requests(
                     ServerMessage::Error(ProtocolError::UnexpectedMessage),
                 )?;
             }
+            ClientMessage::ListSessions => send(
+                queue,
+                ServerMessage::Sessions {
+                    sessions: sessions.ids(),
+                },
+            )?,
             ClientMessage::CreateSession { cols, rows } => {
                 match sessions.create(cols, rows, connection, queue.clone()) {
                     Ok((session, pump)) => {
@@ -190,13 +196,24 @@ fn serve_requests(
             }
             ClientMessage::Attach { session } => match sessions.get(session) {
                 Ok(found) => {
-                    if !found.attach(connection, queue.clone()) {
-                        return Err(ConnectionError::ClientGone);
-                    }
+                    // `Attached` goes first; the session then queues the `Snapshot` after it.
+                    send(queue, ServerMessage::Attached { session })?;
+                    found.attach(connection, queue.clone());
+                    attached.retain(|s| s.id() != session);
                     attached.push(found);
                 }
                 Err(e) => send(queue, ServerMessage::Error(e))?,
             },
+            ClientMessage::Detach { session } => {
+                if let Some(index) = attached.iter().position(|s| s.id() == session) {
+                    attached.remove(index).detach(connection);
+                } else {
+                    send(
+                        queue,
+                        ServerMessage::Error(ProtocolError::UnknownSession { session }),
+                    )?;
+                }
+            }
             ClientMessage::PtyInput { session, data } => {
                 if let Err(e) = sessions.get(session).and_then(|s| s.write_input(&data)) {
                     send(queue, ServerMessage::Error(e))?;

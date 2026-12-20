@@ -1,23 +1,27 @@
 //! One shell session: a PTY, its child process, and a headless terminal emulator that is fed
 //! every output byte so the daemon always knows the real screen state.
 //!
-//! Output flows `PTY master -> pump thread -> (emulator, subscribers)`. Each subscriber has a
-//! bounded queue; a client that stops reading therefore throttles only this session's shell
-//! (the PTY fills up) and never grows daemon memory.
+//! Output flows `PTY master -> pump thread -> (emulator, subscribers)`. The pump coalesces
+//! output into 4-8 ms batches. Each subscriber has a bounded queue and the pump never waits on
+//! it: a client whose queue is full is marked lagging, gets no further output, and is sent a
+//! fresh `Snapshot` as soon as its queue has room. Daemon memory therefore stays bounded and a
+//! stalled client cannot slow the shell, the emulator or any other client.
 
 use std::{
     collections::HashMap,
     ffi::OsString,
     fs::File,
     io::{self, Read, Write},
+    os::fd::AsFd,
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc::SyncSender,
+        mpsc::{SyncSender, TrySendError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -26,15 +30,45 @@ use alacritty_terminal::{
     term::{Config, Term},
     vte::ansi::Processor,
 };
-use rustix::termios::{Winsize, tcsetwinsize};
-use trm_proto::{MAX_PTY_CHUNK, MAX_TERMINAL_DIMENSION, ProtocolError, ServerMessage, SessionId};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    termios::{Winsize, tcsetwinsize},
+};
+use trm_proto::{
+    MAX_PTY_CHUNK, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, ProtocolError, ServerMessage,
+    SessionId,
+};
+
+use crate::snapshot;
+
+/// Output arriving within this window of the first byte is sent as one batch.
+const BATCH_WINDOW: Duration = Duration::from_millis(6);
+
+/// How long the pump sleeps when the shell is silent before it retries lagging clients.
+const IDLE_TICK: Duration = Duration::from_millis(100);
+
+/// Scrollback kept by the daemon's emulator, and therefore restored on reattach.
+const SCROLLBACK_LINES: usize = 10_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panicking pump or handler must not make the whole daemon unusable.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Subscriber = (u64, SyncSender<ServerMessage>);
+struct Subscriber {
+    connection: u64,
+    queue: SyncSender<ServerMessage>,
+    /// Output was dropped for this client; it only receives a `Snapshot` until it catches up.
+    lagging: bool,
+}
+
+/// The emulator, the batch counter and the parser state, always changed together.
+struct Emulator {
+    term: Term<PtyReplies>,
+    processor: Processor,
+    /// Number of the last output batch applied to `term`.
+    seq: u64,
+}
 
 struct TermSize {
     cols: usize,
@@ -77,7 +111,7 @@ impl EventListener for PtyReplies {
 pub struct Session {
     id: SessionId,
     writer: Arc<Mutex<File>>,
-    term: Mutex<Term<PtyReplies>>,
+    emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
 }
 
@@ -101,44 +135,126 @@ impl Session {
         let winsize = winsize(cols, rows)?;
         tcsetwinsize(&*lock(&self.writer), winsize)
             .map_err(|_| ProtocolError::SessionClosed { session: self.id })?;
-        lock(&self.term).resize(TermSize {
+        lock(&self.emulator).term.resize(TermSize {
             cols: usize::from(cols),
             rows: usize::from(rows),
         });
         Ok(())
     }
 
-    /// Starts delivering live output to `queue`. `Attached` is queued before any later output
-    /// because the subscriber list is only extended after it is sent, under the same lock the
-    /// pump takes to read it. Returns `false` if the connection is already gone.
-    pub fn attach(&self, connection: u64, queue: SyncSender<ServerMessage>) -> bool {
+    /// Subscribes `queue` to this session. The caller has already queued `Attached`. The
+    /// subscriber starts lagging, so its first message is a `Snapshot` of the current state,
+    /// sent now if the queue has room and by the pump otherwise.
+    pub fn attach(&self, connection: u64, queue: SyncSender<ServerMessage>) {
+        let mut emulator = lock(&self.emulator);
         let mut subscribers = lock(&self.subscribers);
-        if queue
-            .send(ServerMessage::Attached { session: self.id })
-            .is_err()
-        {
-            return false;
-        }
-        subscribers.retain(|(id, _)| *id != connection);
-        subscribers.push((connection, queue));
-        true
+        subscribers.retain(|s| s.connection != connection);
+        subscribers.push(Subscriber {
+            connection,
+            queue,
+            lagging: true,
+        });
+        self.resync_lagging(&mut emulator, &mut subscribers);
     }
 
     pub fn detach(&self, connection: u64) {
-        lock(&self.subscribers).retain(|(id, _)| *id != connection);
+        lock(&self.subscribers).retain(|s| s.connection != connection);
     }
 
-    /// Only the pump thread calls this. Sending happens outside the lock so a stalled client
-    /// cannot block `attach`/`detach` from other connections.
-    fn broadcast(&self, message: &ServerMessage) {
-        let targets: Vec<Subscriber> = lock(&self.subscribers).clone();
-        let dead: Vec<u64> = targets
+    /// Sends a `Snapshot` to every lagging subscriber whose queue has room. Called with the
+    /// emulator locked, so the snapshot and the output that follows it never overlap or leave
+    /// a gap.
+    fn resync_lagging(&self, emulator: &mut Emulator, subscribers: &mut Vec<Subscriber>) {
+        if !subscribers.iter().any(|s| s.lagging) {
+            return;
+        }
+        let (cols, rows) = {
+            let term = &emulator.term;
+            (term.columns(), term.screen_lines())
+        };
+        let message = ServerMessage::Snapshot {
+            session: self.id,
+            seq: emulator.seq,
+            cols: u16::try_from(cols).unwrap_or(u16::MAX),
+            rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            data: snapshot::capture(
+                &mut emulator.term,
+                &mut emulator.processor,
+                MAX_SNAPSHOT_LEN,
+            ),
+        };
+        subscribers.retain_mut(|subscriber| {
+            if !subscriber.lagging {
+                return true;
+            }
+            match subscriber.queue.try_send(message.clone()) {
+                Ok(()) => {
+                    subscriber.lagging = false;
+                    true
+                }
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+
+    /// Never blocks: a subscriber with a full queue starts lagging instead.
+    fn broadcast(subscribers: &mut Vec<Subscriber>, message: &ServerMessage) {
+        subscribers.retain_mut(|subscriber| {
+            if subscriber.lagging {
+                return true;
+            }
+            match subscriber.queue.try_send(message.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    subscriber.lagging = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+
+    /// Applies one batch to the emulator and fans it out, atomically with respect to `attach`.
+    fn apply_output(&self, data: &[u8]) {
+        let mut emulator = lock(&self.emulator);
+        let Emulator {
+            term,
+            processor,
+            seq,
+        } = &mut *emulator;
+        processor.advance(term, data);
+        *seq += 1;
+        let message = ServerMessage::PtyOutput {
+            session: self.id,
+            seq: *seq,
+            data: data.to_vec(),
+        };
+        let mut subscribers = lock(&self.subscribers);
+        Self::broadcast(&mut subscribers, &message);
+        self.resync_lagging(&mut emulator, &mut subscribers);
+    }
+
+    /// Gives lagging clients their `Snapshot` while the shell is silent.
+    fn retry_lagging(&self) {
+        let mut emulator = lock(&self.emulator);
+        let mut subscribers = lock(&self.subscribers);
+        self.resync_lagging(&mut emulator, &mut subscribers);
+    }
+
+    /// Final message to every client, delivered even if it has to wait for queue room.
+    fn announce_exit(&self, exit_code: Option<i32>) {
+        let message = ServerMessage::SessionExited {
+            session: self.id,
+            exit_code,
+        };
+        let targets: Vec<SyncSender<ServerMessage>> = lock(&self.subscribers)
             .iter()
-            .filter(|(_, queue)| queue.send(message.clone()).is_err())
-            .map(|(id, _)| *id)
+            .map(|s| s.queue.clone())
             .collect();
-        if !dead.is_empty() {
-            lock(&self.subscribers).retain(|(id, _)| !dead.contains(id));
+        for queue in targets {
+            // A client that is gone just means nobody is left to tell.
+            let _ = queue.send(message.clone());
         }
     }
 }
@@ -161,6 +277,13 @@ impl Sessions {
             .get(&id)
             .cloned()
             .ok_or(ProtocolError::UnknownSession { session: id })
+    }
+
+    /// Ids of the live sessions, ascending.
+    pub fn ids(&self) -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = lock(&self.map).values().map(|s| s.id()).collect();
+        ids.sort_by_key(|id| id.0);
+        ids
     }
 
     /// Spawns the shell and subscribes the creating connection. The caller must queue
@@ -187,7 +310,10 @@ impl Sessions {
         let id = SessionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let writer = Arc::new(Mutex::new(master));
         let term = Term::new(
-            Config::default(),
+            Config {
+                scrolling_history: SCROLLBACK_LINES,
+                ..Config::default()
+            },
             &TermSize {
                 cols: usize::from(cols),
                 rows: usize::from(rows),
@@ -199,8 +325,16 @@ impl Sessions {
         let session = Arc::new(Session {
             id,
             writer,
-            term: Mutex::new(term),
-            subscribers: Mutex::new(vec![(connection, queue)]),
+            emulator: Mutex::new(Emulator {
+                term,
+                processor: Processor::default(),
+                seq: 0,
+            }),
+            subscribers: Mutex::new(vec![Subscriber {
+                connection,
+                queue,
+                lagging: false,
+            }]),
         });
         lock(&self.map).insert(id, Arc::clone(&session));
 
@@ -209,7 +343,6 @@ impl Sessions {
             sessions: Arc::clone(self),
             reader,
             child,
-            processor: Processor::default(),
         };
         Ok((session, pump))
     }
@@ -226,7 +359,6 @@ pub struct Pump {
     sessions: Arc<Sessions>,
     reader: File,
     child: Child,
-    processor: Processor,
 }
 
 impl Pump {
@@ -238,22 +370,15 @@ impl Pump {
         let id = self.session.id;
         let mut buf = vec![0u8; MAX_PTY_CHUNK];
         loop {
-            match self.reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    {
-                        let mut term = lock(&self.session.term);
-                        self.processor.advance(&mut *term, chunk);
+            match self.next_batch(&mut buf) {
+                Ok(Batch::Data(len)) => self.session.apply_output(&buf[..len]),
+                Ok(Batch::Idle) => self.session.retry_lagging(),
+                Ok(Batch::Closed(len)) => {
+                    if len > 0 {
+                        self.session.apply_output(&buf[..len]);
                     }
-                    self.session.broadcast(&ServerMessage::PtyOutput {
-                        session: id,
-                        data: chunk.to_vec(),
-                    });
+                    break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // Linux reports "all slave ends closed" (the shell exited) as EIO.
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => break,
                 Err(e) => {
                     eprintln!("trm-daemon: reading the PTY of session {id:?} failed: {e}");
                     break;
@@ -269,11 +394,59 @@ impl Pump {
             }
         };
         self.sessions.remove(id);
-        self.session.broadcast(&ServerMessage::SessionExited {
-            session: id,
-            exit_code,
-        });
+        self.session.announce_exit(exit_code);
     }
+
+    /// Waits for output, then keeps reading for [`BATCH_WINDOW`] or until `buf` is full.
+    fn next_batch(&mut self, buf: &mut [u8]) -> io::Result<Batch> {
+        if !self.wait_readable(IDLE_TICK)? {
+            return Ok(Batch::Idle);
+        }
+        let mut filled = 0;
+        let deadline = Instant::now() + BATCH_WINDOW;
+        loop {
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => return Ok(Batch::Closed(filled)),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // Linux reports "all slave ends closed" (the shell exited) as EIO.
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
+                    return Ok(Batch::Closed(filled));
+                }
+                Err(e) => return Err(e),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if filled == buf.len() || remaining.is_zero() || !self.wait_readable(remaining)? {
+                return Ok(Batch::Data(filled));
+            }
+        }
+    }
+
+    /// `true` if the PTY has data (or hung up) within `timeout`.
+    fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
+        let timeout = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        loop {
+            let fd = self.reader.as_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(ready) => return Ok(ready > 0),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+enum Batch {
+    /// Output of this many bytes is ready to apply.
+    Data(usize),
+    /// Nothing arrived within the idle tick.
+    Idle,
+    /// The shell is gone; the last `len` bytes were read before it hung up.
+    Closed(usize),
 }
 
 fn winsize(cols: u16, rows: u16) -> Result<Winsize, ProtocolError> {

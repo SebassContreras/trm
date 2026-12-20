@@ -7,13 +7,16 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Largest accepted payload; larger frames are rejected before allocating.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
 
 /// Largest `PtyOutput` / `PtyInput` payload, so one pane cannot monopolize a connection.
 pub const MAX_PTY_CHUNK: usize = 64 * 1024;
+
+/// Largest `Snapshot` payload. Older scrollback is dropped to fit, never the visible screen.
+pub const MAX_SNAPSHOT_LEN: usize = MAX_FRAME_LEN as usize - 4096;
 
 /// Accepted terminal size range, in cells.
 pub const MAX_TERMINAL_DIMENSION: u16 = 1000;
@@ -33,13 +36,20 @@ pub enum ClientMessage {
     Ping {
         seq: u64,
     },
+    /// Asks which sessions are alive, so a restarted client can reattach instead of creating.
+    ListSessions,
     /// Starts a shell on a new PTY of the given size and attaches this connection to it.
     CreateSession {
         cols: u16,
         rows: u16,
     },
-    /// Receives the live output of an existing session from now on (no replay yet).
+    /// Subscribes to an existing session. The daemon answers `Attached`, then a `Snapshot` of
+    /// the current terminal state, then live `PtyOutput` batches.
     Attach {
+        session: SessionId,
+    },
+    /// Stops this connection's output for `session`. The shell keeps running.
+    Detach {
         session: SessionId,
     },
     PtyInput {
@@ -62,14 +72,31 @@ pub enum ServerMessage {
     Pong {
         seq: u64,
     },
+    /// The live sessions, in ascending id order.
+    Sessions {
+        sessions: Vec<SessionId>,
+    },
     SessionCreated {
         session: SessionId,
     },
     Attached {
         session: SessionId,
     },
+    /// One coalesced batch of shell output. `seq` increases by one per batch of a session.
     PtyOutput {
         session: SessionId,
+        seq: u64,
+        data: Vec<u8>,
+    },
+    /// The complete terminal state as a self-contained VT byte stream. The receiver resizes its
+    /// emulator to `cols` x `rows`, resets it, feeds `data`, and then applies every following
+    /// `PtyOutput`. `seq` is the last output batch included. Sent on attach and whenever the
+    /// daemon dropped output because this client fell behind.
+    Snapshot {
+        session: SessionId,
+        seq: u64,
+        cols: u16,
+        rows: u16,
         data: Vec<u8>,
     },
     /// The shell ended. `exit_code` is `None` when it was killed by a signal.
@@ -198,7 +225,9 @@ mod tests {
                 cols: 120,
                 rows: 40,
             },
+            ClientMessage::ListSessions,
             ClientMessage::Attach { session },
+            ClientMessage::Detach { session },
             ClientMessage::PtyInput {
                 session,
                 data: b"ls\r".to_vec(),
@@ -218,16 +247,28 @@ mod tests {
             assert_eq!(read_frame::<ClientMessage, _>(&mut reader)?, Some(expected));
         }
 
-        let output = ServerMessage::PtyOutput {
-            session,
-            data: vec![0x1b, b'[', b'm', 0xff],
-        };
-        let mut wire = Vec::new();
-        write_frame(&mut wire, &output)?;
-        assert_eq!(
-            read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
-            Some(output)
-        );
+        let outputs = [
+            ServerMessage::PtyOutput {
+                session,
+                seq: 3,
+                data: vec![0x1b, b'[', b'm', 0xff],
+            },
+            ServerMessage::Snapshot {
+                session,
+                seq: 3,
+                cols: 80,
+                rows: 24,
+                data: b"\x1b[Hhi".to_vec(),
+            },
+        ];
+        for output in outputs {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &output)?;
+            assert_eq!(
+                read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
+                Some(output)
+            );
+        }
         Ok(())
     }
 

@@ -5,3 +5,4 @@ pub mod error;
 pub mod paths;
 pub mod serve;
 pub mod session;
+pub mod snapshot;
