@@ -1,13 +1,18 @@
-//! trm-ui: a native window showing one live shell of `trm-daemon` (running in WSL).
+//! trm-ui: a native window showing the live workspace of `trm-daemon` (running in WSL):
+//! tabs, split panes and one shell per pane.
 
 mod blocks;
 mod client;
+mod geometry;
+mod keymap;
 mod keys;
 mod palette;
 mod transport;
 
 use std::{
     env::{self, VarError},
+    fs, io,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -16,27 +21,41 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
-use client::{Handle, Model, Status};
+use client::{Handle, PaneView, Status};
+use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
 use gpui_kit::{
-    AppContext as _, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, Pixels, Render,
-    TaskExt as _, TitlebarOptions, Window, WindowOptions, div, font,
+    AppContext as _, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, TaskExt as _, TitlebarOptions,
+    Window, WindowOptions, div, font,
     prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
+use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::MAX_TERMINAL_DIMENSION;
+use trm_proto::{MAX_TERMINAL_DIMENSION, SplitAxis, TabId};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
+const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
 const FONT_FAMILY: &str = "Cascadia Mono";
 const FONT_SIZE: f32 = 15.0;
 const LINE_HEIGHT: f32 = 19.0;
-const PADDING: f32 = 8.0;
+/// Space between a pane's border and its text.
+const PANE_PADDING: f32 = 6.0;
+const PANE_BORDER: f32 = 1.0;
 const STATUS_HEIGHT: f32 = 24.0;
+const TAB_BAR_HEIGHT: f32 = 32.0;
 const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
 const MIN_COLS: u16 = 10;
 const MIN_ROWS: u16 = 3;
 const REFRESH: Duration = Duration::from_millis(8);
+
+const BAR_COLOR: u32 = 0x252526;
+const TAB_ACTIVE_COLOR: u32 = 0x1f1f1f;
+const FOCUS_COLOR: u32 = 0x3b82f6;
+const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
+const DIVIDER_COLOR: u32 = 0x2a2a2a;
+const TEXT_COLOR: u32 = 0x9d9d9d;
 
 fn main() {
     let daemon_path = match env::var(DAEMON_PATH_VAR) {
@@ -47,6 +66,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let (keymap, problems) = load_keymap();
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -58,20 +78,68 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| TerminalView::new(daemon_path, window, cx))
+            cx.new(|cx| TerminalView::new(daemon_path, keymap, problems, window, cx))
         })
         .detach_and_log_err(cx);
     });
+}
+
+/// `%APPDATA%\trm\keybindings.conf`, or the file named by `TRM_KEYBINDINGS`.
+fn keybindings_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os(KEYBINDINGS_PATH_VAR) {
+        return Some(PathBuf::from(path));
+    }
+    env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("trm").join("keybindings.conf"))
+}
+
+/// The shortcuts, with the user's overrides applied, and what was wrong with them.
+fn load_keymap() -> (Keymap, Vec<String>) {
+    let Some(path) = keybindings_path() else {
+        return (Keymap::defaults(), Vec::new());
+    };
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let (keymap, mut problems) = Keymap::with_overrides(&text);
+            for problem in &mut problems {
+                *problem = format!("{}: {problem}", path.display());
+            }
+            (keymap, problems)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Keymap::defaults(), Vec::new()),
+        Err(e) => (
+            Keymap::defaults(),
+            vec![format!("cannot read {}: {e}", path.display())],
+        ),
+    }
+}
+
+/// A divider being dragged.
+struct Drag {
+    tab: TabId,
+    divider: DividerPlace,
 }
 
 struct TerminalView {
     handle: Handle,
     focus: FocusHandle,
     cell_width: Pixels,
+    keymap: Keymap,
+    /// Problems found in the keybindings file, shown until the first successful action.
+    keymap_problems: Vec<String>,
+    drag: Option<Drag>,
+    /// Where the panes and dividers were drawn last frame, for focus moves and drags.
+    placed_panes: Vec<PanePlace>,
+    placed_dividers: Vec<DividerPlace>,
 }
 
 impl TerminalView {
-    fn new(daemon_path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        daemon_path: String,
+        keymap: Keymap,
+        keymap_problems: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let handle = Handle::start(daemon_path, INITIAL_COLS, INITIAL_ROWS);
 
         // The daemon threads cannot notify GPUI directly, so poll their dirty flag.
@@ -95,97 +163,133 @@ impl TerminalView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
-        // Tab never reaches `on_key_down`: GPUI consumes it for focus traversal before
-        // key listeners run. Interceptors run first, so Tab is forwarded to the shell here.
+        // Shortcuts are matched before GPUI sees the key: Tab never reaches `on_key_down`
+        // because GPUI consumes it for focus traversal. A plain Tab is forwarded to the shell.
+        let view = cx.entity();
         let tab_handle = handle.clone();
         let tab_focus = focus.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
-            let keystroke = &event.keystroke;
-            if keystroke.key != "tab"
-                || keystroke.modifiers.platform
-                || keystroke.modifiers.control
-                || !tab_focus.is_focused(window)
-            {
+            if !tab_focus.is_focused(window) {
                 return;
             }
-            let key = Key {
-                name: "tab",
-                text: None,
-                control: false,
-                alt: keystroke.modifiers.alt,
-                shift: keystroke.modifiers.shift,
-            };
-            if let Some(bytes) = key_bytes(&key, false) {
-                tab_handle.send_input(bytes);
+            let keystroke = &event.keystroke;
+            let modifiers = &keystroke.modifiers;
+            if modifiers.platform {
+                return;
+            }
+            let bound = view.read(cx).keymap.lookup(
+                &keystroke.key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.shift,
+            );
+            if let Some(action) = bound {
+                view.update(cx, |this, cx| this.run(action, cx));
                 cx.stop_propagation();
+                return;
+            }
+            if keystroke.key == "tab" && !modifiers.control {
+                let key = Key {
+                    name: "tab",
+                    text: None,
+                    control: false,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                };
+                if let (Some(bytes), Some(session)) =
+                    (key_bytes(&key, false), tab_handle.read(|m| m.focused))
+                {
+                    tab_handle.send_input(session, bytes);
+                    cx.stop_propagation();
+                }
             }
         })
         .detach();
+
         Self {
             handle,
             focus,
             cell_width,
+            keymap,
+            keymap_problems,
+            drag: None,
+            placed_panes: Vec::new(),
+            placed_dividers: Vec::new(),
         }
     }
 
-    /// Grid size that fits the window, so the shell sees the real terminal size.
-    fn fit(&self, window: &Window) -> (u16, u16) {
-        let viewport = window.viewport_size();
-        let width = viewport.width - px(2.0 * PADDING);
-        let height = viewport.height - px(2.0 * PADDING + STATUS_HEIGHT);
-        let cols = (width / self.cell_width).floor();
-        let rows = (height / px(LINE_HEIGHT)).floor();
+    /// Grid size that fits a pane of this pixel size.
+    fn fit(&self, rect: Rect) -> (u16, u16) {
+        let inner = 2.0 * (PANE_PADDING + PANE_BORDER);
+        let cols = ((rect.w - inner) / f32::from(self.cell_width)).floor();
+        let rows = ((rect.h - inner) / LINE_HEIGHT).floor();
         let clamp =
             |value: f32, min: u16| (value.max(0.0) as u16).clamp(min, MAX_TERMINAL_DIMENSION);
         (clamp(cols, MIN_COLS), clamp(rows, MIN_ROWS))
     }
-}
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (cols, rows) = self.fit(window);
-        self.handle.resize(cols, rows);
-
-        let (lines, status) = self
-            .handle
-            .read(|model| (grid_lines(model, self.cell_width), model.status.clone()));
-        let background = to_color(palette::BACKGROUND);
-
-        div()
-            .id("terminal")
-            .key_context("Terminal")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.on_key(event, cx);
-            }))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(background)
-            .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .p(px(PADDING))
-                    .flex()
-                    .flex_col()
-                    .children(lines),
-            )
-            .child(status_bar(&status))
+    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.keymap_problems.clear();
+        match action {
+            Action::SplitRight => self.handle.split_focused(SplitAxis::Horizontal),
+            Action::SplitDown => self.handle.split_focused(SplitAxis::Vertical),
+            Action::ClosePane => self.handle.close_focused(),
+            Action::NewTab => self.handle.new_tab(),
+            Action::NextTab => self.cycle_tab(1),
+            Action::PreviousTab => self.cycle_tab(-1),
+            Action::FocusLeft => self.move_focus(Direction::Left),
+            Action::FocusRight => self.move_focus(Direction::Right),
+            Action::FocusUp => self.move_focus(Direction::Up),
+            Action::FocusDown => self.move_focus(Direction::Down),
+            Action::Palette => self
+                .keymap_problems
+                .push("the command palette is not available yet".to_owned()),
+        }
+        cx.notify();
     }
-}
 
-impl TerminalView {
+    fn cycle_tab(&self, step: isize) {
+        let (tabs, active) = self.handle.read(|m| {
+            let ids: Vec<TabId> = m.visible_tabs().iter().map(|t| t.id).collect();
+            (ids, m.active_tab)
+        });
+        let Some(current) = active.and_then(|id| tabs.iter().position(|t| *t == id)) else {
+            return;
+        };
+        let count = tabs.len() as isize;
+        let next = (current as isize + step).rem_euclid(count);
+        if let Some(tab) = tabs.get(next as usize) {
+            self.handle.select_tab(*tab);
+        }
+    }
+
+    fn move_focus(&self, direction: Direction) {
+        let Some(from) = self.handle.read(|m| m.focused) else {
+            return;
+        };
+        if let Some(target) = neighbor(&self.placed_panes, from, direction) {
+            self.handle.focus(target);
+        }
+    }
+
     fn paste(&self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let bracketed = self
-            .handle
-            .read(|model| model.term.mode().contains(TermMode::BRACKETED_PASTE));
-        self.handle.send_paste(&paste_bytes(&text, bracketed));
+        let target = self.handle.read(|m| {
+            let id = m.focused?;
+            let bracketed = m
+                .panes
+                .get(&id)?
+                .term
+                .mode()
+                .contains(TermMode::BRACKETED_PASTE);
+            Some((id, bracketed))
+        });
+        if let Some((session, bracketed)) = target {
+            self.handle
+                .send_paste(session, &paste_bytes(&text, bracketed));
+        }
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -207,38 +311,278 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        let app_cursor = self
-            .handle
-            .read(|model| model.term.mode().contains(TermMode::APP_CURSOR));
+        let target = self.handle.read(|m| {
+            let id = m.focused?;
+            let app_cursor = m.panes.get(&id)?.term.mode().contains(TermMode::APP_CURSOR);
+            Some((id, app_cursor))
+        });
+        let Some((session, app_cursor)) = target else {
+            return;
+        };
         if let Some(bytes) = key_bytes(&key, app_cursor) {
-            self.handle.send_input(bytes);
+            self.handle.send_input(session, bytes);
             cx.stop_propagation();
+        }
+    }
+
+    fn on_divider_press(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(divider), Some(tab)) = (
+            self.placed_dividers.get(index).cloned(),
+            self.handle.read(|m| m.active_tab),
+        ) else {
+            return;
+        };
+        self.drag = Some(Drag { tab, divider });
+        cx.notify();
+    }
+
+    fn on_drag(&mut self, event: &MouseMoveEvent) {
+        let Some(drag) = &self.drag else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return self.end_drag();
+        }
+        // The pane area starts right below the tab bar, at the window's left edge.
+        let pointer = (
+            f32::from(event.position.x),
+            f32::from(event.position.y) - TAB_BAR_HEIGHT,
+        );
+        let ratio = ratio_for(&drag.divider, pointer);
+        let tab = drag.tab;
+        let path = drag.divider.path.clone();
+        if let Some(layout) = self.handle.read(|m| m.active_layout().cloned()) {
+            self.handle
+                .preview_layout(tab, with_ratio(&layout, &path, ratio));
+        }
+    }
+
+    fn end_drag(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            self.handle.commit_layout(drag.tab);
         }
     }
 }
 
-fn to_color(color: Rgb) -> Hsla {
-    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let area = Rect::new(
+            0.0,
+            0.0,
+            f32::from(viewport.width),
+            (f32::from(viewport.height) - TAB_BAR_HEIGHT - STATUS_HEIGHT).max(0.0),
+        );
+
+        let layout = self.handle.read(|m| m.active_layout().cloned());
+        let (panes, dividers) = layout
+            .as_ref()
+            .map(|layout| geometry::place(layout, area))
+            .unwrap_or_default();
+        self.placed_panes = panes.clone();
+        self.placed_dividers = dividers.clone();
+
+        // The shells must see the size they are really drawn at.
+        for place in &panes {
+            let (cols, rows) = self.fit(place.rect);
+            self.handle.resize(place.id, cols, rows);
+        }
+
+        let focused = self.handle.read(|m| m.focused);
+        let pane_elements: Vec<Div> = panes
+            .iter()
+            .map(|place| {
+                let is_focused = focused == Some(place.id);
+                let id = place.id;
+                let lines = self.handle.read(|m| {
+                    m.panes
+                        .get(&id)
+                        .map(|pane| grid_lines(pane, is_focused, self.cell_width))
+                        .unwrap_or_default()
+                });
+                pane_box(place.rect, is_focused)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.focus(id);
+                            cx.notify();
+                        }),
+                    )
+                    .children(lines)
+            })
+            .collect();
+
+        let divider_elements: Vec<Div> = dividers
+            .iter()
+            .enumerate()
+            .map(|(index, place)| {
+                let element = absolute_box(place.rect).bg(rgb(DIVIDER_COLOR));
+                let element = match place.axis {
+                    SplitAxis::Horizontal => element.cursor_col_resize(),
+                    SplitAxis::Vertical => element.cursor_row_resize(),
+                };
+                element.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        this.on_divider_press(index, cx);
+                    }),
+                )
+            })
+            .collect();
+
+        let (tabs, active_tab, status, notice) = self.handle.read(|m| {
+            let tabs: Vec<(TabId, String)> = m
+                .visible_tabs()
+                .iter()
+                .map(|t| (t.id, t.title.clone()))
+                .collect();
+            (tabs, m.active_tab, m.status.clone(), m.notice.clone())
+        });
+        let tab_buttons: Vec<Div> = tabs
+            .into_iter()
+            .map(|(id, title)| {
+                let active = active_tab == Some(id);
+                div()
+                    .flex_none()
+                    .px(px(12.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
+                    .bg(rgb(if active { TAB_ACTIVE_COLOR } else { BAR_COLOR }))
+                    .cursor_pointer()
+                    .child(title)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.select_tab(id);
+                            cx.notify();
+                        }),
+                    )
+            })
+            .collect();
+
+        let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
+
+        div()
+            .id("terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.on_key(event, cx);
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(to_color(palette::BACKGROUND))
+            .font_family(FONT_FAMILY)
+            .text_size(px(FONT_SIZE))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(TAB_BAR_HEIGHT))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .bg(rgb(BAR_COLOR))
+                    .children(tab_buttons)
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(12.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .text_size(px(16.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .cursor_pointer()
+                            .child("+")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.handle.new_tab();
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .overflow_hidden()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                        this.on_drag(event);
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                            this.end_drag();
+                            cx.notify();
+                        }),
+                    )
+                    .children(pane_elements)
+                    .children(divider_elements),
+            )
+            .child(status_bar(&message))
+    }
 }
 
-fn status_bar(status: &Status) -> Div {
-    let (text, color) = match status {
-        Status::Connecting => ("connecting to trm-daemon…".to_owned(), 0x9d9d9d),
-        Status::Running(session) => (format!("session {} · connected", session.0), 0x9d9d9d),
-        Status::Exited(Some(code)) => (format!("the shell exited with code {code}"), 0xe5e510),
-        Status::Exited(None) => ("the shell was terminated by a signal".to_owned(), 0xe5e510),
+/// A box at `rect`, positioned absolutely inside the pane area.
+fn absolute_box(rect: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+}
+
+fn pane_box(rect: Rect, focused: bool) -> Div {
+    absolute_box(rect)
+        .overflow_hidden()
+        .border(px(PANE_BORDER))
+        .border_color(rgb(if focused {
+            FOCUS_COLOR
+        } else {
+            UNFOCUSED_BORDER
+        }))
+        .p(px(PANE_PADDING))
+        .flex()
+        .flex_col()
+}
+
+fn status_text(status: &Status, notice: Option<&str>, keymap_problems: &[String]) -> (String, u32) {
+    match status {
+        Status::Connecting => ("connecting to trm-daemon…".to_owned(), TEXT_COLOR),
         Status::Failed(message) => (message.clone(), 0xf14c4c),
-    };
+        Status::Connected => {
+            if let Some(problem) = keymap_problems.first() {
+                (format!("keybindings: {problem}"), 0xe5e510)
+            } else if let Some(notice) = notice {
+                (notice.to_owned(), 0xe5e510)
+            } else {
+                ("connected".to_owned(), TEXT_COLOR)
+            }
+        }
+    }
+}
+
+fn status_bar((text, color): &(String, u32)) -> Div {
     div()
         .flex_none()
         .h(px(STATUS_HEIGHT))
-        .px(px(PADDING))
+        .px(px(PANE_PADDING + 2.0))
         .flex()
         .items_center()
-        .bg(rgb(0x252526))
-        .text_color(rgb(color))
+        .bg(rgb(BAR_COLOR))
+        .text_color(rgb(*color))
         .text_size(px(12.0))
-        .child(text)
+        .child(text.clone())
+}
+
+fn to_color(color: Rgb) -> Hsla {
+    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
 
 /// Attributes that change how a run of cells is drawn.
@@ -260,13 +604,13 @@ struct Run {
     block: Option<blocks::Block>,
 }
 
-fn grid_lines(model: &Model, cell_width: Pixels) -> Vec<Div> {
-    let term = &model.term;
+fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
+    let term = &pane.term;
     let colors = term.colors();
     let grid = term.grid();
     let cursor = term.renderable_content().cursor.point;
-    let show_cursor = term.mode().contains(TermMode::SHOW_CURSOR);
-    let (cols, rows) = (usize::from(model.cols), usize::from(model.rows));
+    let show_cursor = focused && term.mode().contains(TermMode::SHOW_CURSOR);
+    let (cols, rows) = (usize::from(pane.cols), usize::from(pane.rows));
 
     (0..rows)
         .map(|row| {

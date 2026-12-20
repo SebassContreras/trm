@@ -1,9 +1,11 @@
-//! Connection to `trm-daemon` and the UI-side terminal model.
+//! Connection to `trm-daemon` and the UI-side workspace model.
 //!
-//! One thread reads daemon frames and feeds them into a local `alacritty_terminal`; another
-//! writes the user's input. The view only ever reads the shared model.
+//! One thread reads daemon frames and keeps the model current: the projects, tabs and layout
+//! trees, and one local `alacritty_terminal` per pane. Another thread writes the requests the
+//! view makes. The view only ever reads the shared model and posts requests through [`Handle`].
 
 use std::{
+    collections::{HashMap, HashSet},
     io::BufReader,
     process::{ChildStdin, ChildStdout},
     sync::{
@@ -12,6 +14,7 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -21,21 +24,24 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    ClientMessage, FrameError, PROTOCOL_VERSION, ServerMessage, SessionId, read_frame, write_frame,
+    ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectInfo, ServerMessage,
+    SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
 };
 
 use crate::transport::{StdioTransport, TransportError};
 
-const INPUT_QUEUE: usize = 1024;
+const REQUEST_QUEUE: usize = 1024;
 
 /// Well under the daemon's per-message limit, so a large paste is never rejected.
 const PASTE_CHUNK: usize = 16 * 1024;
 
+/// A shell that keeps dying right away must not be restarted in a tight loop.
+const MIN_RESPAWN_GAP: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Connecting,
-    Running(SessionId),
-    Exited(Option<i32>),
+    Connected,
     Failed(String),
 }
 
@@ -65,16 +71,93 @@ impl Dimensions for GridSize {
     }
 }
 
-pub struct Model {
+pub struct PaneView {
+    pub info: PaneInfo,
     pub term: Term<Silent>,
-    pub status: Status,
     pub cols: u16,
     pub rows: u16,
+    /// The daemon has been asked to attach us, so resizes are accepted.
+    ready: bool,
 }
 
-enum Command {
-    Input(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+impl PaneView {
+    fn new(info: PaneInfo, cols: u16, rows: u16) -> Self {
+        let term = Term::new(
+            Config::default(),
+            &GridSize {
+                cols: usize::from(cols),
+                rows: usize::from(rows),
+            },
+            Silent,
+        );
+        Self {
+            info,
+            term,
+            cols,
+            rows,
+            ready: false,
+        }
+    }
+
+    fn resize_local(&mut self, cols: u16, rows: u16) {
+        self.cols = cols;
+        self.rows = rows;
+        self.term.resize(GridSize {
+            cols: usize::from(cols),
+            rows: usize::from(rows),
+        });
+    }
+}
+
+pub struct Model {
+    pub status: Status,
+    /// The last non-fatal problem the daemon reported.
+    pub notice: Option<String>,
+    pub projects: Vec<ProjectInfo>,
+    pub tabs: Vec<TabInfo>,
+    pub panes: HashMap<SessionId, PaneView>,
+    pub active_tab: Option<TabId>,
+    pub focused: Option<SessionId>,
+}
+
+impl Model {
+    pub fn active_tab_info(&self) -> Option<&TabInfo> {
+        let id = self.active_tab?;
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    pub fn active_layout(&self) -> Option<&Layout> {
+        self.active_tab_info()?.layout.as_ref()
+    }
+
+    /// The tabs of the active tab's project, in creation order.
+    pub fn visible_tabs(&self) -> Vec<&TabInfo> {
+        let Some(project) = self.active_tab_info().map(|tab| tab.project) else {
+            return Vec::new();
+        };
+        self.tabs
+            .iter()
+            .filter(|tab| tab.project == project)
+            .collect()
+    }
+
+    /// Keeps the active tab and the focused pane pointing at something that exists.
+    fn repair_selection(&mut self) {
+        if self.active_tab_info().is_none() {
+            self.active_tab = self.tabs.first().map(|tab| tab.id);
+        }
+        let shown = self.active_layout().map(Layout::panes).unwrap_or_default();
+        if !self.focused.is_some_and(|id| shown.contains(&id)) {
+            self.focused = shown.first().copied();
+        }
+    }
+
+    fn replace_tab(&mut self, tab: TabInfo) {
+        match self.tabs.iter_mut().find(|t| t.id == tab.id) {
+            Some(slot) => *slot = tab,
+            None => self.tabs.push(tab),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,11 +174,17 @@ enum ClientError {
     Unexpected(ServerMessage),
 }
 
+struct Shared {
+    model: Mutex<Model>,
+    dirty: AtomicBool,
+    requests: SyncSender<ClientMessage>,
+    /// Size given to panes created before the view has measured them.
+    default_size: (u16, u16),
+}
+
 #[derive(Clone)]
 pub struct Handle {
-    model: Arc<Mutex<Model>>,
-    dirty: Arc<AtomicBool>,
-    commands: SyncSender<Command>,
+    shared: Arc<Shared>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -105,76 +194,166 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Handle {
     /// Connects through `wsl.exe` on a background thread and returns immediately.
     pub fn start(daemon_path: String, cols: u16, rows: u16) -> Self {
-        let term = Term::new(
-            Config::default(),
-            &GridSize {
-                cols: usize::from(cols),
-                rows: usize::from(rows),
-            },
-            Silent,
-        );
-        let model = Arc::new(Mutex::new(Model {
-            term,
-            status: Status::Connecting,
-            cols,
-            rows,
-        }));
-        let dirty = Arc::new(AtomicBool::new(true));
-        let (commands, inbox) = sync_channel(INPUT_QUEUE);
-        let handle = Self {
-            model,
-            dirty,
-            commands,
-        };
-
-        let worker = handle.clone();
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let shared = Arc::new(Shared {
+            model: Mutex::new(Model {
+                status: Status::Connecting,
+                notice: None,
+                projects: Vec::new(),
+                tabs: Vec::new(),
+                panes: HashMap::new(),
+                active_tab: None,
+                focused: None,
+            }),
+            dirty: AtomicBool::new(true),
+            requests,
+            default_size: (cols, rows),
+        });
+        let worker = Arc::clone(&shared);
         thread::spawn(move || worker.run(&daemon_path, inbox));
-        handle
+        Self { shared }
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&Model) -> R) -> R {
-        f(&lock(&self.model))
+        f(&lock(&self.shared.model))
     }
 
     /// True once per batch of changes; the view repaints only when it is.
     pub fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
+        self.shared.dirty.swap(false, Ordering::AcqRel)
     }
 
-    pub fn send_input(&self, bytes: Vec<u8>) {
-        self.enqueue(Command::Input(bytes));
+    pub fn send_input(&self, session: SessionId, data: Vec<u8>) {
+        self.shared.post(ClientMessage::PtyInput { session, data });
     }
 
     /// Sends pasted bytes in chunks the daemon accepts in one `PtyInput`.
-    pub fn send_paste(&self, bytes: &[u8]) {
+    pub fn send_paste(&self, session: SessionId, bytes: &[u8]) {
         for chunk in bytes.chunks(PASTE_CHUNK) {
-            self.send_input(chunk.to_vec());
+            self.send_input(session, chunk.to_vec());
         }
     }
 
-    /// Resizes the local terminal and tells the daemon. No-op if the size is unchanged.
-    pub fn resize(&self, cols: u16, rows: u16) {
+    /// Resizes a pane locally and tells the daemon. No-op if the size is unchanged or the
+    /// pane is not attached yet.
+    pub fn resize(&self, session: SessionId, cols: u16, rows: u16) {
         {
-            let mut model = lock(&self.model);
-            if (model.cols, model.rows) == (cols, rows) {
+            let mut model = lock(&self.shared.model);
+            let Some(pane) = model.panes.get_mut(&session) else {
+                return;
+            };
+            if !pane.ready || (pane.cols, pane.rows) == (cols, rows) {
                 return;
             }
-            model.cols = cols;
-            model.rows = rows;
-            model.term.resize(GridSize {
-                cols: usize::from(cols),
-                rows: usize::from(rows),
-            });
+            pane.resize_local(cols, rows);
         }
-        self.dirty.store(true, Ordering::Release);
-        self.enqueue(Command::Resize { cols, rows });
+        self.shared.touch();
+        self.shared.post(ClientMessage::Resize {
+            session,
+            cols,
+            rows,
+        });
     }
 
-    fn enqueue(&self, command: Command) {
-        match self.commands.try_send(command) {
+    pub fn focus(&self, session: SessionId) {
+        let mut model = lock(&self.shared.model);
+        let shown = model.active_layout().map(Layout::panes).unwrap_or_default();
+        if shown.contains(&session) && model.focused != Some(session) {
+            model.focused = Some(session);
+            drop(model);
+            self.shared.touch();
+        }
+    }
+
+    pub fn select_tab(&self, tab: TabId) {
+        let mut model = lock(&self.shared.model);
+        if model.tabs.iter().any(|t| t.id == tab) && model.active_tab != Some(tab) {
+            model.active_tab = Some(tab);
+            model.focused = None;
+            model.repair_selection();
+            drop(model);
+            self.shared.touch();
+        }
+    }
+
+    /// Splits the focused pane; the daemon answers with the new pane and layout.
+    pub fn split_focused(&self, axis: SplitAxis) {
+        let request = {
+            let model = lock(&self.shared.model);
+            let (Some(tab), Some(target)) = (model.active_tab, model.focused) else {
+                return;
+            };
+            let (cols, rows) = model
+                .panes
+                .get(&target)
+                .map_or(self.shared.default_size, |p| (p.cols, p.rows));
+            ClientMessage::CreatePane {
+                tab,
+                name: None,
+                cols,
+                rows,
+                split: Some(SplitRequest { target, axis }),
+            }
+        };
+        self.shared.post(request);
+    }
+
+    pub fn close_focused(&self) {
+        let focused = lock(&self.shared.model).focused;
+        if let Some(session) = focused {
+            self.shared.post(ClientMessage::ClosePane { session });
+        }
+    }
+
+    /// A new tab in the active project; it gets its first pane as soon as it exists.
+    pub fn new_tab(&self) {
+        let request = {
+            let model = lock(&self.shared.model);
+            let Some(project) = model.active_tab_info().map(|t| t.project) else {
+                return;
+            };
+            let number = model.tabs.iter().filter(|t| t.project == project).count() + 1;
+            ClientMessage::CreateTab {
+                project,
+                title: format!("tab {number}"),
+            }
+        };
+        self.shared.post(request);
+    }
+
+    /// Shows a layout while a divider is being dragged, without telling the daemon yet.
+    pub fn preview_layout(&self, tab: TabId, layout: Layout) {
+        let mut model = lock(&self.shared.model);
+        if let Some(slot) = model.tabs.iter_mut().find(|t| t.id == tab) {
+            slot.layout = Some(layout);
+        }
+        drop(model);
+        self.shared.touch();
+    }
+
+    /// Persists the layout currently shown for `tab`.
+    pub fn commit_layout(&self, tab: TabId) {
+        let layout = lock(&self.shared.model)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.layout.clone());
+        if let Some(layout) = layout {
+            self.shared.post(ClientMessage::SetLayout { tab, layout });
+        }
+    }
+}
+
+impl Shared {
+    fn touch(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn post(&self, message: ClientMessage) {
+        match self.requests.try_send(message) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                self.fail("input queue is full: the daemon is not reading".to_owned());
+                self.fail("request queue is full: the daemon is not reading".to_owned());
             }
             // The worker already ended and recorded why in the status.
             Err(TrySendError::Disconnected(_)) => {}
@@ -183,10 +362,10 @@ impl Handle {
 
     fn fail(&self, message: String) {
         lock(&self.model).status = Status::Failed(message);
-        self.dirty.store(true, Ordering::Release);
+        self.touch();
     }
 
-    fn run(&self, daemon_path: &str, inbox: Receiver<Command>) {
+    fn run(self: &Arc<Self>, daemon_path: &str, inbox: Receiver<ClientMessage>) {
         let transport = match StdioTransport::spawn_wsl(daemon_path) {
             Ok(transport) => transport,
             Err(e) => return self.fail(e.to_string()),
@@ -208,13 +387,12 @@ impl Handle {
     }
 
     fn drive(
-        &self,
+        self: &Arc<Self>,
         mut stdin: ChildStdin,
         stdout: &mut ChildStdout,
-        inbox: Receiver<Command>,
+        inbox: Receiver<ClientMessage>,
     ) -> Result<(), ClientError> {
         let mut reader = BufReader::new(stdout);
-        let (cols, rows) = self.read(|m| (m.cols, m.rows));
 
         write_frame(
             &mut stdin,
@@ -227,89 +405,224 @@ impl Handle {
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
         }
-        // Reattach to a session that outlived the previous window; otherwise start a shell.
-        write_frame(&mut stdin, &ClientMessage::ListSessions)?;
-        let existing = match read_message(&mut reader)? {
-            ServerMessage::Sessions { sessions } => sessions.first().copied(),
-            ServerMessage::Error(e) => return Err(e.into()),
-            other => return Err(ClientError::Unexpected(other)),
-        };
-        let session = if let Some(session) = existing {
-            // Resize first so the `Snapshot` that answers `Attach` already has this window's size.
-            write_frame(
-                &mut stdin,
-                &ClientMessage::Resize {
-                    session,
-                    cols,
-                    rows,
-                },
-            )?;
-            write_frame(&mut stdin, &ClientMessage::Attach { session })?;
-            match read_message(&mut reader)? {
-                ServerMessage::Attached { session } => session,
-                ServerMessage::Error(e) => return Err(e.into()),
-                other => return Err(ClientError::Unexpected(other)),
-            }
-        } else {
-            write_frame(&mut stdin, &ClientMessage::CreateSession { cols, rows })?;
-            match read_message(&mut reader)? {
-                ServerMessage::SessionCreated { session } => session,
-                ServerMessage::Error(e) => return Err(e.into()),
-                other => return Err(ClientError::Unexpected(other)),
-            }
-        };
-        lock(&self.model).status = Status::Running(session);
-        self.dirty.store(true, Ordering::Release);
+        thread::spawn(move || write_requests(stdin, &inbox));
 
-        thread::spawn(move || write_commands(stdin, session, &inbox));
+        lock(&self.model).status = Status::Connected;
+        self.touch();
+        // The answers rebuild the workspace; panes found there are attached one by one.
+        self.post(ClientMessage::ListProjects);
+        self.post(ClientMessage::ListTabs);
+        self.post(ClientMessage::ListPanes);
 
-        let mut processor: Processor = Processor::default();
+        let mut sync = Sync::default();
         loop {
-            match read_message(&mut reader)? {
-                ServerMessage::PtyOutput { data, .. } => {
-                    processor.advance(&mut lock(&self.model).term, &data);
-                    self.dirty.store(true, Ordering::Release);
-                }
-                // A full state transfer: the data starts with a terminal reset.
-                ServerMessage::Snapshot {
-                    cols, rows, data, ..
-                } => {
-                    let mut model = lock(&self.model);
-                    model.term.resize(GridSize {
-                        cols: usize::from(cols),
-                        rows: usize::from(rows),
-                    });
-                    processor.advance(&mut model.term, &data);
-                    self.dirty.store(true, Ordering::Release);
-                }
-                ServerMessage::SessionExited { exit_code, .. } => {
-                    lock(&self.model).status = Status::Exited(exit_code);
-                    self.dirty.store(true, Ordering::Release);
-                    return Ok(());
-                }
-                ServerMessage::Error(e) => return Err(e.into()),
-                _ => {}
-            }
+            let message = read_message(&mut reader)?;
+            self.handle(&mut sync, message);
+            self.touch();
         }
     }
+
+    fn handle(&self, sync: &mut Sync, message: ServerMessage) {
+        let (cols, rows) = self.default_size;
+        match message {
+            ServerMessage::Projects { projects } => lock(&self.model).projects = projects,
+            ServerMessage::ProjectCreated { project } => lock(&self.model).projects.push(project),
+            ServerMessage::Tabs { tabs } => {
+                let mut model = lock(&self.model);
+                model.tabs = tabs;
+                model.repair_selection();
+            }
+            ServerMessage::Panes { panes } => self.adopt_panes(sync, panes),
+            ServerMessage::SessionCreated { session } => {
+                // The bootstrap pane: output may follow before the lists come back.
+                let info = PaneInfo {
+                    id: session,
+                    tab: TabId(0),
+                    name: String::new(),
+                    running: true,
+                };
+                self.add_pane(sync, info, cols, rows);
+                self.post(ClientMessage::ListProjects);
+                self.post(ClientMessage::ListTabs);
+                self.post(ClientMessage::ListPanes);
+            }
+            ServerMessage::PaneCreated { pane, tab } => {
+                let id = pane.id;
+                self.add_pane(sync, pane, cols, rows);
+                let mut model = lock(&self.model);
+                let tab_id = tab.id;
+                model.replace_tab(tab);
+                model.active_tab = Some(tab_id);
+                model.focused = Some(id);
+            }
+            ServerMessage::PaneClosed { session, tab } => {
+                self.drop_pane(sync, session);
+                let mut model = lock(&self.model);
+                model.replace_tab(tab);
+                model.repair_selection();
+            }
+            ServerMessage::TabCreated { tab } => {
+                let id = tab.id;
+                {
+                    let mut model = lock(&self.model);
+                    model.replace_tab(tab);
+                    model.active_tab = Some(id);
+                    model.focused = None;
+                }
+                self.post(ClientMessage::CreatePane {
+                    tab: id,
+                    name: None,
+                    cols,
+                    rows,
+                    split: None,
+                });
+            }
+            ServerMessage::TabUpdated { tab } => {
+                let mut model = lock(&self.model);
+                model.replace_tab(tab);
+                model.repair_selection();
+            }
+            ServerMessage::PtyOutput { session, data, .. } => {
+                if let (Some(pane), Some(processor)) = (
+                    lock(&self.model).panes.get_mut(&session),
+                    sync.processors.get_mut(&session),
+                ) {
+                    processor.advance(&mut pane.term, &data);
+                }
+            }
+            // A full state transfer: the data starts with a terminal reset.
+            ServerMessage::Snapshot {
+                session,
+                cols,
+                rows,
+                data,
+                ..
+            } => {
+                if let (Some(pane), Some(processor)) = (
+                    lock(&self.model).panes.get_mut(&session),
+                    sync.processors.get_mut(&session),
+                ) {
+                    pane.resize_local(cols, rows);
+                    processor.advance(&mut pane.term, &data);
+                }
+            }
+            ServerMessage::SessionExited { session, .. } => {
+                // The daemon already removed the pane from its tab: learn the new layouts.
+                self.drop_pane(sync, session);
+                self.post(ClientMessage::ListTabs);
+                self.respawn_if_empty(sync);
+            }
+            ServerMessage::Error(e) => lock(&self.model).notice = Some(e.to_string()),
+            ServerMessage::Hello { .. }
+            | ServerMessage::Pong { .. }
+            | ServerMessage::Sessions { .. }
+            | ServerMessage::Attached { .. } => {}
+        }
+    }
+
+    /// Creates the local terminal of a pane the daemon has attached us to.
+    fn add_pane(&self, sync: &mut Sync, info: PaneInfo, cols: u16, rows: u16) {
+        let id = info.id;
+        let mut model = lock(&self.model);
+        match model.panes.get_mut(&id) {
+            Some(pane) => pane.info = info,
+            None => {
+                let mut pane = PaneView::new(info, cols, rows);
+                pane.ready = true;
+                model.panes.insert(id, pane);
+            }
+        }
+        sync.processors.entry(id).or_default();
+        sync.attached.insert(id);
+    }
+
+    fn drop_pane(&self, sync: &mut Sync, session: SessionId) {
+        lock(&self.model).panes.remove(&session);
+        sync.processors.remove(&session);
+        sync.attached.remove(&session);
+    }
+
+    /// Mirrors the daemon's pane list; panes this connection is not attached to yet are
+    /// attached now.
+    fn adopt_panes(&self, sync: &mut Sync, panes: Vec<PaneInfo>) {
+        let (cols, rows) = self.default_size;
+        let known: HashSet<SessionId> = panes.iter().map(|p| p.id).collect();
+        {
+            let mut model = lock(&self.model);
+            model.panes.retain(|id, _| known.contains(id));
+            for info in &panes {
+                if let Some(pane) = model.panes.get_mut(&info.id) {
+                    pane.info = info.clone();
+                }
+            }
+        }
+        sync.processors.retain(|id, _| known.contains(id));
+        sync.attached.retain(|id| known.contains(id));
+
+        for info in panes {
+            if sync.attached.contains(&info.id) {
+                continue;
+            }
+            let id = info.id;
+            self.add_pane(sync, info, cols, rows);
+            // No resize here: the snapshot brings the pane's real size, and a needless
+            // resize would make the shell redraw its prompt.
+            self.post(ClientMessage::Attach { session: id });
+        }
+
+        if known.is_empty() && !sync.bootstrapped {
+            sync.bootstrapped = true;
+            self.post(ClientMessage::CreateSession { cols, rows });
+        } else if !known.is_empty() {
+            sync.bootstrapped = true;
+        }
+        lock(&self.model).repair_selection();
+    }
+
+    /// A tab is never left without a shell: if its last pane ended, start a new one.
+    fn respawn_if_empty(&self, sync: &mut Sync) {
+        let (cols, rows) = self.default_size;
+        let tab = {
+            let model = lock(&self.model);
+            model.panes.is_empty().then_some(model.active_tab).flatten()
+        };
+        let Some(tab) = tab else { return };
+        if sync
+            .last_respawn
+            .is_some_and(|at| at.elapsed() < MIN_RESPAWN_GAP)
+        {
+            lock(&self.model).notice =
+                Some("the shell exits as soon as it starts; not restarting it".to_owned());
+            return;
+        }
+        sync.last_respawn = Some(Instant::now());
+        self.post(ClientMessage::CreatePane {
+            tab,
+            name: None,
+            cols,
+            rows,
+            split: None,
+        });
+    }
+}
+
+/// What the reader thread tracks besides the shared model.
+#[derive(Default)]
+struct Sync {
+    processors: HashMap<SessionId, Processor>,
+    attached: HashSet<SessionId>,
+    bootstrapped: bool,
+    last_respawn: Option<Instant>,
 }
 
 fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, ClientError> {
     read_frame::<ServerMessage, _>(reader)?.ok_or(ClientError::Closed)
 }
 
-/// Sole writer of input frames. Ends when the UI drops its handle or the pipe breaks; the
+/// Sole writer of request frames. Ends when the UI drops its handle or the pipe breaks; the
 /// reader thread notices a broken pipe on its own and reports it.
-fn write_commands(mut stdin: impl std::io::Write, session: SessionId, inbox: &Receiver<Command>) {
-    for command in inbox {
-        let message = match command {
-            Command::Input(data) => ClientMessage::PtyInput { session, data },
-            Command::Resize { cols, rows } => ClientMessage::Resize {
-                session,
-                cols,
-                rows,
-            },
-        };
+fn write_requests(mut stdin: impl std::io::Write, inbox: &Receiver<ClientMessage>) {
+    for message in inbox {
         if write_frame(&mut stdin, &message).is_err() {
             return;
         }
