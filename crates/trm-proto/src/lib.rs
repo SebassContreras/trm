@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Largest accepted payload; larger frames are rejected before allocating.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -18,6 +18,9 @@ pub const MAX_PTY_CHUNK: usize = 64 * 1024;
 /// Largest `Snapshot` payload. Older scrollback is dropped to fit, never the visible screen.
 pub const MAX_SNAPSHOT_LEN: usize = MAX_FRAME_LEN as usize - 4096;
 
+/// Longest accepted project, tab or pane name, in characters.
+pub const MAX_NAME_LEN: usize = 64;
+
 /// Accepted terminal size range, in cells.
 pub const MAX_TERMINAL_DIMENSION: u16 = 1000;
 
@@ -26,6 +29,165 @@ const HEADER_LEN: usize = 4;
 /// Identifies one daemon-owned shell session; stable across client connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
+
+/// A project: a named working directory that groups tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProjectId(pub u64);
+
+/// A tab of one project; holds a tree of split panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub id: ProjectId,
+    pub name: String,
+    /// Working directory of the project's panes.
+    pub root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: TabId,
+    pub project: ProjectId,
+    pub title: String,
+    /// `None` while the tab has no panes.
+    pub layout: Option<Layout>,
+}
+
+/// A pane is a session with a persistent identity: its id is the id of its `SessionId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub id: SessionId,
+    pub tab: TabId,
+    pub name: String,
+    /// `false` after a daemon restart, until a client attaches and the shell is started again.
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitAxis {
+    /// Children side by side.
+    Horizontal,
+    /// Children one above the other.
+    Vertical,
+}
+
+/// Where a new pane goes: it splits `target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRequest {
+    pub target: SessionId,
+    pub axis: SplitAxis,
+}
+
+/// Deepest accepted layout tree, so a client cannot make the daemon recurse without bound.
+pub const MAX_LAYOUT_DEPTH: usize = 16;
+
+/// Size of the first child of a split, in thousandths of the whole.
+pub const MAX_SPLIT_RATIO: u16 = 999;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    Pane(SessionId),
+    Split {
+        axis: SplitAxis,
+        /// Share of the first child, `1..=MAX_SPLIT_RATIO` thousandths.
+        ratio: u16,
+        first: Box<Layout>,
+        second: Box<Layout>,
+    },
+}
+
+impl Layout {
+    /// Pane ids in reading order.
+    pub fn panes(&self) -> Vec<SessionId> {
+        match self {
+            Layout::Pane(id) => vec![*id],
+            Layout::Split { first, second, .. } => {
+                let mut ids = first.panes();
+                ids.extend(second.panes());
+                ids
+            }
+        }
+    }
+
+    /// Replaces the leaf `target` with a split holding it and `new`, half and half.
+    /// Returns `false` if `target` is not in the tree.
+    pub fn split(&mut self, target: SessionId, axis: SplitAxis, new: SessionId) -> bool {
+        match self {
+            Layout::Pane(id) if *id == target => {
+                *self = Layout::Split {
+                    axis,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(target)),
+                    second: Box::new(Layout::Pane(new)),
+                };
+                true
+            }
+            Layout::Pane(_) => false,
+            Layout::Split { first, second, .. } => {
+                first.split(target, axis, new) || second.split(target, axis, new)
+            }
+        }
+    }
+
+    /// Removes the leaf `target`; its sibling takes the place of their parent.
+    /// `None` means the tree is now empty.
+    pub fn without(self, target: SessionId) -> Option<Layout> {
+        match self {
+            Layout::Pane(id) if id == target => None,
+            leaf @ Layout::Pane(_) => Some(leaf),
+            Layout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.without(target), second.without(target)) {
+                (Some(first), Some(second)) => Some(Layout::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (only, None) | (None, only) => only,
+            },
+        }
+    }
+
+    /// Checks that this tree shows exactly `expected` (each pane once), is shallow enough and
+    /// has sane ratios.
+    pub fn validate(&self, expected: &[SessionId]) -> Result<(), String> {
+        fn depth_and_ratios(layout: &Layout, depth: usize) -> Result<(), String> {
+            if depth > MAX_LAYOUT_DEPTH {
+                return Err(format!("deeper than {MAX_LAYOUT_DEPTH} levels"));
+            }
+            if let Layout::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = layout
+            {
+                if !(1..=MAX_SPLIT_RATIO).contains(ratio) {
+                    return Err(format!("split ratio {ratio} is out of range"));
+                }
+                depth_and_ratios(first, depth + 1)?;
+                depth_and_ratios(second, depth + 1)?;
+            }
+            Ok(())
+        }
+        depth_and_ratios(self, 0)?;
+        let mut shown = self.panes();
+        shown.sort_by_key(|id| id.0);
+        let mut wanted = expected.to_vec();
+        wanted.sort_by_key(|id| id.0);
+        if shown == wanted {
+            Ok(())
+        } else {
+            Err("it must show every pane of the tab exactly once".to_owned())
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
@@ -38,10 +200,41 @@ pub enum ClientMessage {
     },
     /// Asks which sessions are alive, so a restarted client can reattach instead of creating.
     ListSessions,
-    /// Starts a shell on a new PTY of the given size and attaches this connection to it.
+    /// Starts a shell in a new pane of the `default` project and attaches this connection to
+    /// it. Meant for simple clients; workspace-aware ones use `CreatePane`.
     CreateSession {
         cols: u16,
         rows: u16,
+    },
+    CreateProject {
+        name: String,
+        root: String,
+    },
+    ListProjects,
+    CreateTab {
+        project: ProjectId,
+        title: String,
+    },
+    ListTabs,
+    /// Starts a shell in `root` of the tab's project, shows it in the tab's layout (splitting
+    /// `split.target`, or the whole layout side by side when `None`) and attaches this
+    /// connection to it. `name` defaults to `pane-<id>`.
+    CreatePane {
+        tab: TabId,
+        name: Option<String>,
+        cols: u16,
+        rows: u16,
+        split: Option<SplitRequest>,
+    },
+    /// Ends the pane's shell and removes it from its tab.
+    ClosePane {
+        session: SessionId,
+    },
+    ListPanes,
+    /// Replaces a tab's layout, e.g. after the user drags a divider.
+    SetLayout {
+        tab: TabId,
+        layout: Layout,
     },
     /// Subscribes to an existing session. The daemon answers `Attached`, then a `Snapshot` of
     /// the current terminal state, then live `PtyOutput` batches.
@@ -75,6 +268,35 @@ pub enum ServerMessage {
     /// The live sessions, in ascending id order.
     Sessions {
         sessions: Vec<SessionId>,
+    },
+    ProjectCreated {
+        project: ProjectInfo,
+    },
+    Projects {
+        projects: Vec<ProjectInfo>,
+    },
+    TabCreated {
+        tab: TabInfo,
+    },
+    Tabs {
+        tabs: Vec<TabInfo>,
+    },
+    /// Answer to `CreatePane`; the connection is already attached and gets live output.
+    PaneCreated {
+        pane: PaneInfo,
+        tab: TabInfo,
+    },
+    /// The pane is gone; `tab` is its tab with the pane removed from the layout.
+    PaneClosed {
+        session: SessionId,
+        tab: TabInfo,
+    },
+    Panes {
+        panes: Vec<PaneInfo>,
+    },
+    /// Answer to `SetLayout`.
+    TabUpdated {
+        tab: TabInfo,
     },
     SessionCreated {
         session: SessionId,
@@ -123,6 +345,18 @@ pub enum ProtocolError {
     SessionStartFailed { reason: String },
     #[error("session {session:?} is no longer running")]
     SessionClosed { session: SessionId },
+    #[error("no such project: {project:?}")]
+    UnknownProject { project: ProjectId },
+    #[error("no such tab: {tab:?}")]
+    UnknownTab { tab: TabId },
+    #[error("invalid layout: {reason}")]
+    InvalidLayout { reason: String },
+    #[error("invalid name: it must be 1 to {MAX_NAME_LEN} characters without control characters")]
+    InvalidName,
+    #[error("project root {root:?} must be an existing absolute directory")]
+    InvalidRoot { root: String },
+    #[error("the workspace database failed: {reason}")]
+    Storage { reason: String },
     #[error("PTY payload of {len} bytes exceeds the {MAX_PTY_CHUNK} byte limit")]
     PayloadTooLarge { len: u64 },
 }
@@ -267,6 +501,100 @@ mod tests {
             assert_eq!(
                 read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
                 Some(output)
+            );
+        }
+        Ok(())
+    }
+
+    fn leaf(id: u64) -> Layout {
+        Layout::Pane(SessionId(id))
+    }
+
+    #[test]
+    fn splitting_and_removing_panes_keeps_the_tree_consistent() {
+        let mut layout = leaf(1);
+        assert!(layout.split(SessionId(1), SplitAxis::Horizontal, SessionId(2)));
+        assert!(layout.split(SessionId(2), SplitAxis::Vertical, SessionId(3)));
+        assert!(!layout.split(SessionId(9), SplitAxis::Vertical, SessionId(4)));
+        assert_eq!(layout.panes(), [SessionId(1), SessionId(2), SessionId(3)]);
+        assert_eq!(
+            layout.validate(&[SessionId(3), SessionId(1), SessionId(2)]),
+            Ok(())
+        );
+
+        // Closing 2 leaves 1 beside 3: the parent split of 2 collapses into its sibling.
+        let layout = layout.without(SessionId(2));
+        assert_eq!(
+            layout.as_ref().map(Layout::panes),
+            Some(vec![SessionId(1), SessionId(3)])
+        );
+        let layout = layout.and_then(|l| l.without(SessionId(1)));
+        assert_eq!(layout, Some(leaf(3)));
+        assert_eq!(layout.and_then(|l| l.without(SessionId(3))), None);
+    }
+
+    #[test]
+    fn invalid_layouts_are_rejected() {
+        let split = |ratio, first, second| Layout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let both = [SessionId(1), SessionId(2)];
+        assert!(split(500, leaf(1), leaf(2)).validate(&both).is_ok());
+        assert!(split(0, leaf(1), leaf(2)).validate(&both).is_err());
+        assert!(split(1000, leaf(1), leaf(2)).validate(&both).is_err());
+        assert!(
+            split(500, leaf(1), leaf(1)).validate(&both).is_err(),
+            "duplicate pane"
+        );
+        assert!(leaf(1).validate(&both).is_err(), "missing pane");
+        assert!(
+            split(500, leaf(1), leaf(3)).validate(&both).is_err(),
+            "foreign pane"
+        );
+
+        let mut deep = leaf(1);
+        for _ in 0..=MAX_LAYOUT_DEPTH {
+            deep = split(500, deep, leaf(1));
+        }
+        assert!(deep.validate(&[SessionId(1)]).is_err());
+    }
+
+    #[test]
+    fn workspace_messages_round_trip() -> Result<(), FrameError> {
+        let tab = TabInfo {
+            id: TabId(2),
+            project: ProjectId(1),
+            title: "build".to_owned(),
+            layout: Some(leaf(5)),
+        };
+        let messages = [
+            ServerMessage::PaneCreated {
+                pane: PaneInfo {
+                    id: SessionId(5),
+                    tab: TabId(2),
+                    name: "pane-5".to_owned(),
+                    running: true,
+                },
+                tab: tab.clone(),
+            },
+            ServerMessage::Tabs { tabs: vec![tab] },
+            ServerMessage::Projects {
+                projects: vec![ProjectInfo {
+                    id: ProjectId(1),
+                    name: "trm".to_owned(),
+                    root: "/home/u/trm".to_owned(),
+                }],
+            },
+        ];
+        for message in messages {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &message)?;
+            assert_eq!(
+                read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
+                Some(message)
             );
         }
         Ok(())

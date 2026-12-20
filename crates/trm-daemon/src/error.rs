@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, process::ExitStatus};
 
-use trm_proto::FrameError;
+use trm_proto::{FrameError, ProjectId, TabId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
@@ -15,7 +15,29 @@ pub enum PathError {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("workspace database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("cannot encode or decode a stored layout: {0}")]
+    Codec(#[from] postcard::Error),
+    #[error("cannot set permissions on {path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error(
+        "the workspace database has schema version {found}, this daemon supports up to {supported}"
+    )]
+    NewerSchema { found: i64, supported: i64 },
+    #[error("no such project: {0:?}")]
+    UnknownProject(ProjectId),
+    #[error("no such tab: {0:?}")]
+    UnknownTab(TabId),
+    #[error("{0}")]
+    InvalidLayout(String),
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
     #[error(transparent)]
     Path(#[from] PathError),
     #[error("a daemon is already listening on {0}")]

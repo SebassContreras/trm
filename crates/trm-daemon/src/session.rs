@@ -14,10 +14,10 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
     os::unix::process::CommandExt,
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
     thread,
@@ -32,14 +32,18 @@ use alacritty_terminal::{
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, Signal, kill_process_group},
     termios::{Winsize, tcsetwinsize},
 };
 use trm_proto::{
-    MAX_PTY_CHUNK, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, ProtocolError, ServerMessage,
-    SessionId,
+    MAX_PTY_CHUNK, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION, PaneInfo, ProtocolError,
+    ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
 };
 
-use crate::snapshot;
+use crate::{
+    snapshot,
+    storage::{PaneRecord, Store},
+};
 
 /// Output arriving within this window of the first byte is sent as one batch.
 const BATCH_WINDOW: Duration = Duration::from_millis(6);
@@ -49,6 +53,10 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 
 /// Scrollback kept by the daemon's emulator, and therefore restored on reattach.
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// Size of a shell restarted for a pane before any client has told its real size.
+const DEFAULT_COLS: u16 = 80;
+const DEFAULT_ROWS: u16 = 24;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panicking pump or handler must not make the whole daemon unusable.
@@ -110,6 +118,7 @@ impl EventListener for PtyReplies {
 
 pub struct Session {
     id: SessionId,
+    shell_pid: u32,
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -118,6 +127,21 @@ pub struct Session {
 impl Session {
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Sends SIGHUP to the shell's process group, like a terminal closing. The pump then
+    /// sees the PTY end and finishes the session.
+    fn hang_up(&self) {
+        let Some(pid) = i32::try_from(self.shell_pid).ok().and_then(Pid::from_raw) else {
+            return;
+        };
+        // The shell leads its own session and process group (`setsid` before exec). It may
+        // already be gone, which is exactly the state we want.
+        if let Err(e) = kill_process_group(pid, Signal::HUP)
+            && e != rustix::io::Errno::SRCH
+        {
+            eprintln!("trm-daemon: cannot hang up session {:?}: {e}", self.id);
+        }
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), ProtocolError> {
@@ -260,16 +284,20 @@ impl Session {
 }
 
 pub struct Sessions {
-    next_id: AtomicU64,
+    store: Arc<Store>,
     map: Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
 impl Sessions {
-    pub fn new() -> Arc<Self> {
+    pub fn new(store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
-            next_id: AtomicU64::new(1),
+            store,
             map: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     pub fn get(&self, id: SessionId) -> Result<Arc<Session>, ProtocolError> {
@@ -279,6 +307,23 @@ impl Sessions {
             .ok_or(ProtocolError::UnknownSession { session: id })
     }
 
+    /// Like [`Self::get`], but a pane that exists in the workspace without a running shell
+    /// (the daemon restarted since) gets its shell started now, at the default size.
+    pub fn ensure_running(self: &Arc<Self>, id: SessionId) -> Result<Arc<Session>, ProtocolError> {
+        let mut map = lock(&self.map);
+        if let Some(session) = map.get(&id) {
+            return Ok(Arc::clone(session));
+        }
+        let record = self
+            .store
+            .pane(id)?
+            .ok_or(ProtocolError::UnknownSession { session: id })?;
+        let (session, pump) = self.start(&record, DEFAULT_COLS, DEFAULT_ROWS, None)?;
+        map.insert(id, Arc::clone(&session));
+        pump.spawn();
+        Ok(session)
+    }
+
     /// Ids of the live sessions, ascending.
     pub fn ids(&self) -> Vec<SessionId> {
         let mut ids: Vec<SessionId> = lock(&self.map).values().map(|s| s.id()).collect();
@@ -286,28 +331,90 @@ impl Sessions {
         ids
     }
 
-    /// Spawns the shell and subscribes the creating connection. The caller must queue
-    /// `SessionCreated` and then call [`Pump::spawn`], so the client sees that reply before
-    /// any output and misses none of it.
-    pub fn create(
+    /// Every pane of the workspace, running or not.
+    pub fn panes(&self) -> Result<Vec<PaneInfo>, ProtocolError> {
+        let running = lock(&self.map);
+        Ok(self
+            .store
+            .panes()?
+            .into_iter()
+            .map(|pane| PaneInfo {
+                running: running.contains_key(&pane.id),
+                id: pane.id,
+                tab: pane.tab,
+                name: pane.name,
+            })
+            .collect())
+    }
+
+    /// Records a new pane in `tab`, starts its shell and subscribes the creating connection.
+    /// The caller must queue the reply and then call [`Pump::spawn`], so the client sees
+    /// that reply before any output and misses none of it.
+    pub fn create_pane(
         self: &Arc<Self>,
-        cols: u16,
-        rows: u16,
+        request: NewPane<'_>,
         connection: u64,
         queue: SyncSender<ServerMessage>,
-    ) -> Result<(Arc<Session>, Pump), ProtocolError> {
-        let winsize = winsize(cols, rows)?;
-        let (child, master) =
-            spawn_shell(winsize).map_err(|e| ProtocolError::SessionStartFailed {
-                reason: e.to_string(),
-            })?;
-        let reader = master
-            .try_clone()
-            .map_err(|e| ProtocolError::SessionStartFailed {
-                reason: e.to_string(),
-            })?;
+    ) -> Result<(Arc<Session>, Pump, PaneInfo, TabInfo), ProtocolError> {
+        // Checked first so an invalid size leaves nothing behind in the workspace.
+        winsize(request.cols, request.rows)?;
+        let (record, tab) = self
+            .store
+            .create_pane(request.tab, request.name, request.split)?;
+        let started = self.start(
+            &record,
+            request.cols,
+            request.rows,
+            Some((connection, queue)),
+        );
+        let (session, pump) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                if let Err(rollback) = self.store.delete_pane(record.id) {
+                    eprintln!(
+                        "trm-daemon: cannot roll back pane {:?} after a failed start: {rollback}",
+                        record.id
+                    );
+                }
+                return Err(e);
+            }
+        };
+        lock(&self.map).insert(record.id, Arc::clone(&session));
+        let pane = PaneInfo {
+            id: record.id,
+            tab: record.tab,
+            name: record.name,
+            running: true,
+        };
+        Ok((session, pump, pane, tab))
+    }
 
-        let id = SessionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+    /// Ends the pane's shell, if one is running, and removes the pane from its tab.
+    pub fn close_pane(&self, id: SessionId) -> Result<TabInfo, ProtocolError> {
+        let tab = self
+            .store
+            .delete_pane(id)?
+            .ok_or(ProtocolError::UnknownSession { session: id })?;
+        if let Some(session) = lock(&self.map).remove(&id) {
+            session.hang_up();
+        }
+        Ok(tab)
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        record: &PaneRecord,
+        cols: u16,
+        rows: u16,
+        subscriber: Option<(u64, SyncSender<ServerMessage>)>,
+    ) -> Result<(Arc<Session>, Pump), ProtocolError> {
+        let start_failed = |e: io::Error| ProtocolError::SessionStartFailed {
+            reason: e.to_string(),
+        };
+        let winsize = winsize(cols, rows)?;
+        let (child, master) = spawn_shell(winsize, record).map_err(start_failed)?;
+        let reader = master.try_clone().map_err(start_failed)?;
+
         let writer = Arc::new(Mutex::new(master));
         let term = Term::new(
             Config {
@@ -323,21 +430,25 @@ impl Sessions {
             },
         );
         let session = Arc::new(Session {
-            id,
+            id: record.id,
             writer,
+            shell_pid: child.id(),
             emulator: Mutex::new(Emulator {
                 term,
                 processor: Processor::default(),
                 seq: 0,
             }),
-            subscribers: Mutex::new(vec![Subscriber {
-                connection,
-                queue,
-                lagging: false,
-            }]),
+            subscribers: Mutex::new(
+                subscriber
+                    .map(|(connection, queue)| Subscriber {
+                        connection,
+                        queue,
+                        lagging: false,
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
         });
-        lock(&self.map).insert(id, Arc::clone(&session));
-
         let pump = Pump {
             session: Arc::clone(&session),
             sessions: Arc::clone(self),
@@ -347,9 +458,22 @@ impl Sessions {
         Ok((session, pump))
     }
 
-    fn remove(&self, id: SessionId) {
+    /// The shell ended by itself or was closed: the pane is gone.
+    fn finished(&self, id: SessionId) {
         lock(&self.map).remove(&id);
+        if let Err(e) = self.store.delete_pane(id) {
+            eprintln!("trm-daemon: cannot remove the ended pane {id:?} from the workspace: {e}");
+        }
     }
+}
+
+/// The parameters of [`Sessions::create_pane`].
+pub struct NewPane<'a> {
+    pub tab: TabId,
+    pub name: Option<&'a str>,
+    pub cols: u16,
+    pub rows: u16,
+    pub split: Option<SplitRequest>,
 }
 
 /// Reads the PTY until the shell is gone, mirroring every byte into the emulator and the
@@ -393,7 +517,7 @@ impl Pump {
                 None
             }
         };
-        self.sessions.remove(id);
+        self.sessions.finished(id);
         self.session.announce_exit(exit_code);
     }
 
@@ -464,7 +588,7 @@ fn winsize(cols: u16, rows: u16) -> Result<Winsize, ProtocolError> {
 
 /// Starts `$SHELL -l` (or `/bin/sh -l`) as the leader of a new session whose controlling
 /// terminal is a fresh PTY. Returns the child and the PTY master.
-fn spawn_shell(winsize: Winsize) -> io::Result<(Child, File)> {
+fn spawn_shell(winsize: Winsize, pane: &PaneRecord) -> io::Result<(Child, File)> {
     let pty = rustix_openpty::openpty(None, Some(&winsize))?;
     let mut command = Command::new(login_shell());
     command
@@ -478,7 +602,10 @@ fn spawn_shell(winsize: Winsize) -> io::Result<(Child, File)> {
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
         command.env("LANG", "C.UTF-8");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    // The project's root, or the home directory if it no longer exists.
+    if Path::new(&pane.root).is_dir() {
+        command.current_dir(&pane.root);
+    } else if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
     // SAFETY: the closure only makes the async-signal-safe `setsid` and `ioctl` syscalls

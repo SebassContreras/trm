@@ -16,6 +16,7 @@ rustix = { version = "1", features = ["process", "termios", "stdio", "pty", "eve
 rustix-openpty = "0.2"
 clap = { version = "4", features = ["derive"] }
 alacritty_terminal = "0.26"
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 trm-proto = { path = "crates/trm-proto" }
 # gpui is pre-1.0: keep the pin exact and upgrade gpui-kit (which pins gpui + gpui-component) as one unit.

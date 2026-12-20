@@ -5,7 +5,7 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -15,14 +15,15 @@ use std::{
 };
 
 use trm_proto::{
-    ClientMessage, FrameError, PROTOCOL_VERSION, ProtocolError, ServerMessage, read_frame,
-    write_frame,
+    ClientMessage, FrameError, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, ProtocolError,
+    ServerMessage, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
     error::{ConnectionError, ServeError},
     paths::ensure_private_parent,
-    session::{Session, Sessions},
+    session::{NewPane, Session, Sessions},
+    storage::Store,
 };
 
 /// Messages queued per connection before producers (PTY pumps) must wait for the client.
@@ -37,7 +38,8 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
         rustix::process::setsid().map_err(ServeError::Detach)?;
     }
     let listener = bind(socket)?;
-    let sessions = Sessions::new();
+    let store = Store::open(&workspace_path(socket))?;
+    let sessions = Sessions::new(Arc::new(store));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -52,6 +54,11 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
         }
     }
     Ok(())
+}
+
+/// The workspace database lives next to the socket, in the same private directory.
+fn workspace_path(socket: &Path) -> PathBuf {
+    socket.with_file_name("workspace.db")
 }
 
 fn bind(socket: &Path) -> Result<UnixListener, ServeError> {
@@ -177,24 +184,98 @@ fn serve_requests(
                 },
             )?,
             ClientMessage::CreateSession { cols, rows } => {
-                match sessions.create(cols, rows, connection, queue.clone()) {
-                    Ok((session, pump)) => {
-                        let created = send(
-                            queue,
-                            ServerMessage::SessionCreated {
-                                session: session.id(),
-                            },
-                        );
-                        // Start pumping even if the client just vanished: the session is
-                        // daemon-owned and stays alive for the next client to attach.
-                        pump.spawn();
-                        attached.push(session);
-                        created?;
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+                match sessions.store().default_tab(&home) {
+                    Ok(tab) => {
+                        let request = NewPane {
+                            tab,
+                            name: None,
+                            cols,
+                            rows,
+                            split: None,
+                        };
+                        start_pane(sessions, request, connection, queue, attached, |pane, _| {
+                            ServerMessage::SessionCreated { session: pane.id }
+                        })?;
                     }
-                    Err(e) => send(queue, ServerMessage::Error(e))?,
+                    Err(e) => send(queue, ServerMessage::Error(e.into()))?,
                 }
             }
-            ClientMessage::Attach { session } => match sessions.get(session) {
+            ClientMessage::CreatePane {
+                tab,
+                name,
+                cols,
+                rows,
+                split,
+            } => match check_name(name.as_deref()) {
+                Ok(()) => {
+                    let request = NewPane {
+                        tab,
+                        name: name.as_deref(),
+                        cols,
+                        rows,
+                        split,
+                    };
+                    start_pane(
+                        sessions,
+                        request,
+                        connection,
+                        queue,
+                        attached,
+                        |pane, tab| ServerMessage::PaneCreated { pane, tab },
+                    )?;
+                }
+                Err(e) => send(queue, ServerMessage::Error(e))?,
+            },
+            ClientMessage::ClosePane { session } => {
+                let closed = sessions
+                    .close_pane(session)
+                    .map(|tab| ServerMessage::PaneClosed { session, tab });
+                attached.retain(|s| s.id() != session);
+                reply(queue, closed)?;
+            }
+            ClientMessage::CreateProject { name, root } => {
+                let created = check_name(Some(&name))
+                    .and_then(|()| check_root(&root))
+                    .and_then(|()| Ok(sessions.store().create_project(&name, &root)?))
+                    .map(|project| ServerMessage::ProjectCreated { project });
+                reply(queue, created)?;
+            }
+            ClientMessage::ListProjects => reply(
+                queue,
+                sessions
+                    .store()
+                    .projects()
+                    .map(|projects| ServerMessage::Projects { projects })
+                    .map_err(Into::into),
+            )?,
+            ClientMessage::CreateTab { project, title } => {
+                let created = check_name(Some(&title))
+                    .and_then(|()| Ok(sessions.store().create_tab(project, &title)?))
+                    .map(|tab| ServerMessage::TabCreated { tab });
+                reply(queue, created)?;
+            }
+            ClientMessage::ListTabs => reply(
+                queue,
+                sessions
+                    .store()
+                    .tabs()
+                    .map(|tabs| ServerMessage::Tabs { tabs })
+                    .map_err(Into::into),
+            )?,
+            ClientMessage::ListPanes => reply(
+                queue,
+                sessions.panes().map(|panes| ServerMessage::Panes { panes }),
+            )?,
+            ClientMessage::SetLayout { tab, layout } => reply(
+                queue,
+                sessions
+                    .store()
+                    .set_layout(tab, layout)
+                    .map(|tab| ServerMessage::TabUpdated { tab })
+                    .map_err(Into::into),
+            )?,
+            ClientMessage::Attach { session } => match sessions.ensure_running(session) {
                 Ok(found) => {
                     // `Attached` goes first; the session then queues the `Snapshot` after it.
                     send(queue, ServerMessage::Attached { session })?;
@@ -231,4 +312,57 @@ fn serve_requests(
         }
     }
     Ok(())
+}
+
+fn reply(
+    queue: &SyncSender<ServerMessage>,
+    result: Result<ServerMessage, ProtocolError>,
+) -> Result<(), ConnectionError> {
+    send(queue, result.unwrap_or_else(ServerMessage::Error))
+}
+
+/// Starts a pane for this connection and sends `answer(pane, tab)` before any of its output.
+fn start_pane(
+    sessions: &Arc<Sessions>,
+    request: NewPane<'_>,
+    connection: u64,
+    queue: &SyncSender<ServerMessage>,
+    attached: &mut Vec<Arc<Session>>,
+    answer: impl FnOnce(PaneInfo, TabInfo) -> ServerMessage,
+) -> Result<(), ConnectionError> {
+    match sessions.create_pane(request, connection, queue.clone()) {
+        Ok((session, pump, pane, tab)) => {
+            let created = send(queue, answer(pane, tab));
+            // Start pumping even if the client just vanished: the session is daemon-owned
+            // and stays alive for the next client to attach.
+            pump.spawn();
+            attached.push(session);
+            created
+        }
+        Err(e) => send(queue, ServerMessage::Error(e)),
+    }
+}
+
+fn check_name(name: Option<&str>) -> Result<(), ProtocolError> {
+    match name {
+        Some(name)
+            if name.is_empty()
+                || name.chars().count() > MAX_NAME_LEN
+                || name.chars().any(char::is_control) =>
+        {
+            Err(ProtocolError::InvalidName)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_root(root: &str) -> Result<(), ProtocolError> {
+    let path = Path::new(root);
+    if path.is_absolute() && path.is_dir() {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidRoot {
+            root: root.to_owned(),
+        })
+    }
 }

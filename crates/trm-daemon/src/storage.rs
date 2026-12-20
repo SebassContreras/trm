@@ -1,0 +1,532 @@
+//! SQLite persistence of the workspace: projects, tabs, panes and each tab's layout tree.
+//!
+//! Live PTYs are not stored; only the identity and arrangement that let a restarted daemon
+//! rebuild the workspace. A pane's id is its `SessionId`.
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use trm_proto::{
+    Layout, ProjectId, ProjectInfo, ProtocolError, SessionId, SplitAxis, SplitRequest, TabId,
+    TabInfo,
+};
+
+use crate::error::StoreError;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const MIGRATION_1: &str = "
+    CREATE TABLE projects (
+        id   INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        root TEXT NOT NULL
+    );
+    CREATE TABLE tabs (
+        id         INTEGER PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title      TEXT NOT NULL,
+        layout     BLOB
+    );
+    CREATE TABLE panes (
+        id     INTEGER PRIMARY KEY,
+        tab_id INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
+        name   TEXT NOT NULL
+    );
+";
+
+const DEFAULT_PROJECT: &str = "default";
+const DEFAULT_TAB: &str = "main";
+
+/// What the daemon needs to start a pane's shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneRecord {
+    pub id: SessionId,
+    pub tab: TabId,
+    pub name: String,
+    /// Working directory: the root of the pane's project.
+    pub root: String,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    /// Opens or creates the database at `path`, readable only by the current user.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        // Cascading deletes rely on this; SQLite leaves it off by default.
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema {
+                found: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if version < 1 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"
+            ))?;
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    #[cfg(test)]
+    fn in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        // A panic in another request must not make the whole workspace unusable.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn create_project(&self, name: &str, root: &str) -> Result<ProjectInfo, StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO projects (name, root) VALUES (?1, ?2)",
+            params![name, root],
+        )?;
+        Ok(ProjectInfo {
+            id: ProjectId(row_id(conn.last_insert_rowid())),
+            name: name.to_owned(),
+            root: root.to_owned(),
+        })
+    }
+
+    pub fn projects(&self) -> Result<Vec<ProjectInfo>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT id, name, root FROM projects ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok(ProjectInfo {
+                id: ProjectId(uid(row, 0)?),
+                name: row.get(1)?,
+                root: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn create_tab(&self, project: ProjectId, title: &str) -> Result<TabInfo, StoreError> {
+        let conn = self.conn();
+        let known: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [sql(project.0)],
+            |row| row.get(0),
+        )?;
+        if !known {
+            return Err(StoreError::UnknownProject(project));
+        }
+        conn.execute(
+            "INSERT INTO tabs (project_id, title) VALUES (?1, ?2)",
+            params![sql(project.0), title],
+        )?;
+        Ok(TabInfo {
+            id: TabId(row_id(conn.last_insert_rowid())),
+            project,
+            title: title.to_owned(),
+            layout: None,
+        })
+    }
+
+    pub fn tabs(&self) -> Result<Vec<TabInfo>, StoreError> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT id, project_id, title, layout FROM tabs ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                uid(row, 0)?,
+                uid(row, 1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, project, title, layout) = row?;
+            Ok(TabInfo {
+                id: TabId(id),
+                project: ProjectId(project),
+                title,
+                layout: layout
+                    .map(|bytes| postcard::from_bytes(&bytes))
+                    .transpose()?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT panes.id, panes.tab_id, panes.name, projects.root
+             FROM panes
+             JOIN tabs ON tabs.id = panes.tab_id
+             JOIN projects ON projects.id = tabs.project_id
+             ORDER BY panes.id",
+        )?;
+        let rows = statement.query_map([], pane_record)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn pane(&self, id: SessionId) -> Result<Option<PaneRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT panes.id, panes.tab_id, panes.name, projects.root
+                 FROM panes
+                 JOIN tabs ON tabs.id = panes.tab_id
+                 JOIN projects ON projects.id = tabs.project_id
+                 WHERE panes.id = ?1",
+                [sql(id.0)],
+                pane_record,
+            )
+            .optional()?)
+    }
+
+    /// Adds a pane to `tab` and to its layout, atomically.
+    pub fn create_pane(
+        &self,
+        tab: TabId,
+        name: Option<&str>,
+        split: Option<SplitRequest>,
+    ) -> Result<(PaneRecord, TabInfo), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let (info, root) = load_tab(&tx, tab)?;
+        tx.execute(
+            "INSERT INTO panes (tab_id, name) VALUES (?1, ?2)",
+            params![sql(tab.0), name.unwrap_or("")],
+        )?;
+        let id = SessionId(row_id(tx.last_insert_rowid()));
+        let name = name.map_or_else(|| format!("pane-{}", id.0), str::to_owned);
+        tx.execute(
+            "UPDATE panes SET name = ?1 WHERE id = ?2",
+            params![name, sql(id.0)],
+        )?;
+
+        let layout = match (info.layout, split) {
+            (None, _) => Layout::Pane(id),
+            (Some(mut layout), Some(request)) => {
+                if !layout.split(request.target, request.axis, id) {
+                    return Err(StoreError::InvalidLayout(format!(
+                        "pane {} is not in this tab",
+                        request.target.0
+                    )));
+                }
+                layout
+            }
+            // No target: the new pane goes beside everything else.
+            (Some(layout), None) => Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 500,
+                first: Box::new(layout),
+                second: Box::new(Layout::Pane(id)),
+            },
+        };
+        store_layout(&tx, tab, Some(&layout))?;
+        tx.commit()?;
+        Ok((
+            PaneRecord {
+                id,
+                tab,
+                name,
+                root,
+            },
+            TabInfo {
+                layout: Some(layout),
+                ..info
+            },
+        ))
+    }
+
+    /// Removes a pane and drops it from its tab's layout. `None` if there was no such pane.
+    pub fn delete_pane(&self, id: SessionId) -> Result<Option<TabInfo>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let tab: Option<u64> = tx
+            .query_row(
+                "SELECT tab_id FROM panes WHERE id = ?1",
+                [sql(id.0)],
+                |row| uid(row, 0),
+            )
+            .optional()?;
+        let Some(tab) = tab.map(TabId) else {
+            return Ok(None);
+        };
+        let (mut info, _) = load_tab(&tx, tab)?;
+        tx.execute("DELETE FROM panes WHERE id = ?1", [sql(id.0)])?;
+        info.layout = info.layout.and_then(|layout| layout.without(id));
+        store_layout(&tx, tab, info.layout.as_ref())?;
+        tx.commit()?;
+        Ok(Some(info))
+    }
+
+    pub fn set_layout(&self, tab: TabId, layout: Layout) -> Result<TabInfo, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let (mut info, _) = load_tab(&tx, tab)?;
+        let panes = tab_panes(&tx, tab)?;
+        layout.validate(&panes).map_err(StoreError::InvalidLayout)?;
+        store_layout(&tx, tab, Some(&layout))?;
+        tx.commit()?;
+        info.layout = Some(layout);
+        Ok(info)
+    }
+
+    /// The tab that `CreateSession` puts panes in, creating the `default` project (rooted at
+    /// `home`) and its first tab on first use.
+    pub fn default_tab(&self, home: &str) -> Result<TabId, StoreError> {
+        let project = match self
+            .projects()?
+            .into_iter()
+            .find(|project| project.name == DEFAULT_PROJECT)
+        {
+            Some(project) => project,
+            None => self.create_project(DEFAULT_PROJECT, home)?,
+        };
+        match self
+            .tabs()?
+            .into_iter()
+            .find(|tab| tab.project == project.id)
+        {
+            Some(tab) => Ok(tab.id),
+            None => Ok(self.create_tab(project.id, DEFAULT_TAB)?.id),
+        }
+    }
+}
+
+/// SQLite integers are signed; ids here are always small and positive.
+fn sql(id: u64) -> i64 {
+    i64::try_from(id).unwrap_or(i64::MAX)
+}
+
+fn uid(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    row.get::<_, i64>(index).map(row_id)
+}
+
+fn row_id(id: i64) -> u64 {
+    // SQLite row ids of an AUTOINCREMENT-free INTEGER PRIMARY KEY are positive.
+    u64::try_from(id).unwrap_or(0)
+}
+
+fn pane_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaneRecord> {
+    Ok(PaneRecord {
+        id: SessionId(uid(row, 0)?),
+        tab: TabId(uid(row, 1)?),
+        name: row.get(2)?,
+        root: row.get(3)?,
+    })
+}
+
+/// The tab and the root of its project.
+fn load_tab(tx: &Transaction<'_>, tab: TabId) -> Result<(TabInfo, String), StoreError> {
+    let row = tx
+        .query_row(
+            "SELECT tabs.project_id, tabs.title, tabs.layout, projects.root
+             FROM tabs JOIN projects ON projects.id = tabs.project_id
+             WHERE tabs.id = ?1",
+            [sql(tab.0)],
+            |row| {
+                Ok((
+                    uid(row, 0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((project, title, layout, root)) = row else {
+        return Err(StoreError::UnknownTab(tab));
+    };
+    let layout = layout
+        .map(|bytes| postcard::from_bytes(&bytes))
+        .transpose()?;
+    Ok((
+        TabInfo {
+            id: tab,
+            project: ProjectId(project),
+            title,
+            layout,
+        },
+        root,
+    ))
+}
+
+fn tab_panes(tx: &Transaction<'_>, tab: TabId) -> Result<Vec<SessionId>, StoreError> {
+    let mut statement = tx.prepare("SELECT id FROM panes WHERE tab_id = ?1")?;
+    let rows = statement.query_map([sql(tab.0)], |row| Ok(SessionId(uid(row, 0)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn store_layout(
+    tx: &Transaction<'_>,
+    tab: TabId,
+    layout: Option<&Layout>,
+) -> Result<(), StoreError> {
+    let bytes = layout.map(postcard::to_allocvec).transpose()?;
+    tx.execute(
+        "UPDATE tabs SET layout = ?1 WHERE id = ?2",
+        params![bytes, sql(tab.0)],
+    )?;
+    Ok(())
+}
+
+impl From<StoreError> for ProtocolError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::UnknownProject(project) => ProtocolError::UnknownProject { project },
+            StoreError::UnknownTab(tab) => ProtocolError::UnknownTab { tab },
+            StoreError::InvalidLayout(reason) => ProtocolError::InvalidLayout { reason },
+            other => ProtocolError::Storage {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn tab_with_project(store: &Store) -> Result<TabId, StoreError> {
+        let project = store.create_project("p", "/tmp")?;
+        Ok(store.create_tab(project.id, "t")?.id)
+    }
+
+    #[test]
+    fn panes_build_and_collapse_the_layout() -> TestResult {
+        let store = Store::in_memory()?;
+        let tab = tab_with_project(&store)?;
+
+        let (first, info) = store.create_pane(tab, None, None)?;
+        assert_eq!(info.layout, Some(Layout::Pane(first.id)));
+        assert_eq!(first.name, format!("pane-{}", first.id.0));
+        assert_eq!(first.root, "/tmp");
+
+        let split = SplitRequest {
+            target: first.id,
+            axis: SplitAxis::Vertical,
+        };
+        let (second, info) = store.create_pane(tab, Some("logs"), Some(split))?;
+        assert_eq!(second.name, "logs");
+        assert_eq!(
+            info.layout.map(|l| l.panes()),
+            Some(vec![first.id, second.id])
+        );
+
+        let (third, _) = store.create_pane(tab, None, None)?;
+        let info = store.delete_pane(second.id)?.ok_or("pane vanished")?;
+        assert_eq!(
+            info.layout.map(|l| l.panes()),
+            Some(vec![first.id, third.id])
+        );
+        assert_eq!(
+            store.delete_pane(second.id)?,
+            None,
+            "deleting twice is a no-op"
+        );
+
+        store.delete_pane(first.id)?;
+        let info = store.delete_pane(third.id)?.ok_or("pane vanished")?;
+        assert_eq!(info.layout, None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_requests_are_typed_errors() -> TestResult {
+        let store = Store::in_memory()?;
+        assert!(matches!(
+            store.create_tab(ProjectId(9), "t"),
+            Err(StoreError::UnknownProject(ProjectId(9)))
+        ));
+        assert!(matches!(
+            store.create_pane(TabId(9), None, None),
+            Err(StoreError::UnknownTab(TabId(9)))
+        ));
+
+        let tab = tab_with_project(&store)?;
+        let (pane, _) = store.create_pane(tab, None, None)?;
+        let foreign = SplitRequest {
+            target: SessionId(99),
+            axis: SplitAxis::Horizontal,
+        };
+        assert!(matches!(
+            store.create_pane(tab, None, Some(foreign)),
+            Err(StoreError::InvalidLayout(_))
+        ));
+        // The failed attempt must not leave a half-created pane behind.
+        assert_eq!(store.panes()?.len(), 1);
+
+        let bad = Layout::Pane(SessionId(99));
+        assert!(matches!(
+            store.set_layout(tab, bad),
+            Err(StoreError::InvalidLayout(_))
+        ));
+        assert_eq!(store.set_layout(tab, Layout::Pane(pane.id))?.id, tab);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_project_tab_removes_its_panes() -> TestResult {
+        let store = Store::in_memory()?;
+        let tab = tab_with_project(&store)?;
+        store.create_pane(tab, None, None)?;
+        store
+            .conn()
+            .execute("DELETE FROM tabs WHERE id = ?1", [sql(tab.0)])?;
+        assert!(store.panes()?.is_empty(), "foreign keys must cascade");
+        Ok(())
+    }
+
+    #[test]
+    fn default_tab_is_created_once() -> TestResult {
+        let store = Store::in_memory()?;
+        let first = store.default_tab("/home/u")?;
+        assert_eq!(store.default_tab("/home/u")?, first);
+        assert_eq!(store.projects()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn data_survives_reopening_the_file() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let (pane, tab) = {
+            let store = Store::open(&path)?;
+            let tab = tab_with_project(&store)?;
+            let (pane, _) = store.create_pane(tab, Some("keep"), None)?;
+            (pane, tab)
+        };
+        let store = Store::open(&path)?;
+        assert_eq!(store.pane(pane.id)?, Some(pane.clone()));
+        let tabs = store.tabs()?;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, tab);
+        assert_eq!(tabs[0].layout, Some(Layout::Pane(pane.id)));
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+}

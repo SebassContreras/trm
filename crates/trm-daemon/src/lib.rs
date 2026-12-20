@@ -6,3 +6,4 @@ pub mod paths;
 pub mod serve;
 pub mod session;
 pub mod snapshot;
+pub mod storage;
