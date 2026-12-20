@@ -15,13 +15,14 @@ use std::{
 };
 
 use trm_proto::{
-    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo,
+    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, ProjectId,
     ProtocolError, ServerMessage, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
     cron::{self, NewJob, schedule},
     error::{ConnectionError, ServeError},
+    files,
     paths::ensure_private_parent,
     session::{NewPane, Session, Sessions},
     storage::Store,
@@ -95,12 +96,15 @@ fn handle_connection(stream: UnixStream, sessions: &Arc<Sessions>) -> Result<(),
     let writer = thread::spawn(move || write_loop(write_half, &outbound));
 
     let mut attached: Vec<Arc<Session>> = Vec::new();
+    // Dropped with the connection, which stops every watcher it started.
+    let mut watches = files::Watches::default();
     let served = serve_requests(
         BufReader::new(stream),
         sessions,
         connection,
         &queue,
         &mut attached,
+        &mut watches,
     );
 
     // Sessions outlive their clients: just stop delivering to this connection.
@@ -148,6 +152,7 @@ fn serve_requests(
     connection: u64,
     queue: &SyncSender<ServerMessage>,
     attached: &mut Vec<Arc<Session>>,
+    watches: &mut files::Watches,
 ) -> Result<(), ConnectionError> {
     match read_frame::<ClientMessage, _>(&mut reader)? {
         None => return Ok(()),
@@ -358,6 +363,44 @@ fn serve_requests(
                     .map(|runs| ServerMessage::CronRuns { runs })
                     .map_err(Into::into),
             )?,
+            ClientMessage::FsList { project, path } => {
+                let listing = project_root(sessions, project)
+                    .and_then(|root| files::list(&root, &path))
+                    .map(|(entries, truncated)| ServerMessage::FsListing {
+                        project,
+                        path,
+                        entries,
+                        truncated,
+                    });
+                reply(queue, listing)?;
+            }
+            ClientMessage::FsRead {
+                project,
+                path,
+                max_bytes,
+            } => {
+                let file = project_root(sessions, project)
+                    .and_then(|root| files::read(&root, &path, max_bytes))
+                    .map(|file| ServerMessage::FsFile {
+                        project,
+                        path,
+                        size: file.size,
+                        truncated: file.truncated,
+                        binary: file.binary,
+                        text: file.text,
+                    });
+                reply(queue, file)?;
+            }
+            ClientMessage::FsWatch { project, path } => {
+                let watching = project_root(sessions, project)
+                    .and_then(|root| watches.add(project, &root, &path, queue))
+                    .map(|()| ServerMessage::FsWatching { project, path });
+                reply(queue, watching)?;
+            }
+            ClientMessage::FsUnwatch { project, path } => {
+                watches.remove(project, &path);
+                send(queue, ServerMessage::FsUnwatched { project, path })?;
+            }
             ClientMessage::ReadScreen { session, history } => reply(
                 queue,
                 sessions
@@ -418,6 +461,16 @@ fn check_name(name: Option<&str>) -> Result<(), ProtocolError> {
         }
         _ => Ok(()),
     }
+}
+
+fn project_root(sessions: &Sessions, project: ProjectId) -> Result<String, ProtocolError> {
+    sessions
+        .store()
+        .projects()?
+        .into_iter()
+        .find(|p| p.id == project)
+        .map(|p| p.root)
+        .ok_or(ProtocolError::UnknownProject { project })
 }
 
 fn check_command(command: &str) -> Result<(), ProtocolError> {

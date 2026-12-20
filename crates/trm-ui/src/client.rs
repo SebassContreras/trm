@@ -30,9 +30,15 @@ use trm_proto::{
     write_frame,
 };
 
-use crate::transport::{StdioTransport, TransportError};
+use crate::{
+    files::{Listing, Preview, parent_of},
+    transport::{StdioTransport, TransportError},
+};
 
 const REQUEST_QUEUE: usize = 1024;
+
+/// Bytes of a file read for the preview.
+const PREVIEW_BYTES: u32 = 64 * 1024;
 
 /// Runs of all jobs kept in the model.
 const CRON_RUNS_SHOWN: u32 = 100;
@@ -133,6 +139,13 @@ pub struct Model {
     pub cron_runs: Vec<CronRunInfo>,
     /// A divider is being dragged: the shown layout is ahead of the daemon's.
     pub previewing: bool,
+    /// Directories of the projects as last listed, by (project, path relative to its root).
+    pub fs_listings: HashMap<(ProjectId, String), Listing>,
+    /// Directories the file manager shows open.
+    pub fs_expanded: HashSet<(ProjectId, String)>,
+    /// Projects whose root is already listed and watched.
+    pub fs_opened: HashSet<ProjectId>,
+    pub fs_preview: Option<Preview>,
 }
 
 /// A desktop notification to show.
@@ -272,6 +285,10 @@ impl Handle {
                 cron_jobs: Vec::new(),
                 cron_runs: Vec::new(),
                 previewing: false,
+                fs_listings: HashMap::new(),
+                fs_expanded: HashSet::new(),
+                fs_opened: HashSet::new(),
+                fs_preview: None,
             }),
             dirty: AtomicBool::new(true),
             requests,
@@ -419,6 +436,56 @@ impl Handle {
             self.select_tab(tab);
             self.focus(pane);
         }
+    }
+
+    /// Starts showing a project's files: its root is listed and watched, once.
+    pub fn fs_open(&self, project: ProjectId) {
+        if lock(&self.shared.model).fs_opened.insert(project) {
+            self.shared.post(ClientMessage::FsList {
+                project,
+                path: String::new(),
+            });
+            self.shared.post(ClientMessage::FsWatch {
+                project,
+                path: String::new(),
+            });
+        }
+    }
+
+    /// Opens or closes a directory of the tree. Open directories are listed and watched.
+    pub fn fs_toggle(&self, project: ProjectId, path: String) {
+        let opened = {
+            let mut model = lock(&self.shared.model);
+            let key = (project, path.clone());
+            let was_open = model.fs_expanded.remove(&key);
+            if !was_open {
+                model.fs_expanded.insert(key);
+            }
+            !was_open
+        };
+        if opened {
+            self.shared.post(ClientMessage::FsList {
+                project,
+                path: path.clone(),
+            });
+            self.shared.post(ClientMessage::FsWatch { project, path });
+        } else {
+            self.shared.post(ClientMessage::FsUnwatch { project, path });
+        }
+        self.shared.touch();
+    }
+
+    pub fn fs_preview(&self, project: ProjectId, path: String) {
+        self.shared.post(ClientMessage::FsRead {
+            project,
+            path,
+            max_bytes: PREVIEW_BYTES,
+        });
+    }
+
+    pub fn fs_close_preview(&self) {
+        lock(&self.shared.model).fs_preview = None;
+        self.shared.touch();
     }
 
     /// Notifications raised since the last call.
@@ -730,6 +797,51 @@ impl Shared {
                     });
                 }
             }
+            ServerMessage::FsListing {
+                project,
+                path,
+                entries,
+                truncated,
+            } => {
+                lock(&self.model)
+                    .fs_listings
+                    .insert((project, path), Listing { entries, truncated });
+            }
+            ServerMessage::FsFile {
+                project,
+                path,
+                size,
+                truncated,
+                binary,
+                text,
+            } => {
+                lock(&self.model).fs_preview = Some(Preview {
+                    project,
+                    path,
+                    size,
+                    truncated,
+                    binary,
+                    text,
+                });
+            }
+            ServerMessage::FsChanged { project, path } => {
+                // Something in this directory changed: list it again, and re-read the
+                // previewed file if it lives there.
+                let reread = lock(&self.model)
+                    .fs_preview
+                    .as_ref()
+                    .filter(|p| p.project == project && parent_of(&p.path) == path)
+                    .map(|p| p.path.clone());
+                self.post(ClientMessage::FsList { project, path });
+                if let Some(path) = reread {
+                    self.post(ClientMessage::FsRead {
+                        project,
+                        path,
+                        max_bytes: PREVIEW_BYTES,
+                    });
+                }
+            }
+            ServerMessage::FsWatching { .. } | ServerMessage::FsUnwatched { .. } => {}
             ServerMessage::CronJobs { jobs } => lock(&self.model).cron_jobs = jobs,
             ServerMessage::CronJobCreated { job } => lock(&self.model).cron_jobs.push(job),
             ServerMessage::CronJobUpdated { job } => {

@@ -4,6 +4,7 @@ pub mod agents;
 pub mod connect;
 pub mod cron;
 pub mod error;
+pub mod files;
 pub mod paths;
 pub mod serve;
 pub mod session;

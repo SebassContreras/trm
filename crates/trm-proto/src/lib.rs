@@ -7,7 +7,16 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
+
+/// Most bytes `FsRead` returns.
+pub const MAX_FS_READ: u32 = 256 * 1024;
+
+/// Most entries `FsList` returns for one directory.
+pub const MAX_FS_ENTRIES: usize = 5000;
+
+/// Most directories one connection may watch.
+pub const MAX_FS_WATCHES: usize = 64;
 
 /// Most runs a `ListCronRuns` answer carries.
 pub const MAX_CRON_RUNS: u32 = 200;
@@ -98,6 +107,25 @@ pub struct CronRunInfo {
     pub summary: String,
     /// The pane a `PersistentPane` run opened.
     pub pane: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FsKind {
+    File,
+    Dir,
+    /// Listed but never followed by the listing itself; asking for its path resolves it and is
+    /// refused if it leads outside the project.
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub kind: FsKind,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +364,28 @@ pub enum ClientMessage {
         job: Option<CronJobId>,
         limit: u32,
     },
+    /// Lists one directory of a project. `path` is relative to the project root (empty for the
+    /// root itself); `..`, absolute paths and symlinks leading outside the root are refused.
+    FsList {
+        project: ProjectId,
+        path: String,
+    },
+    /// Reads up to `max_bytes` (at most `MAX_FS_READ`) of a file of the project.
+    FsRead {
+        project: ProjectId,
+        path: String,
+        max_bytes: u32,
+    },
+    /// Tells this connection whenever the entries of a directory change (`FsChanged`).
+    /// Not recursive: the client watches the directories it is showing.
+    FsWatch {
+        project: ProjectId,
+        path: String,
+    },
+    FsUnwatch {
+        project: ProjectId,
+        path: String,
+    },
     /// Asks for the pane's current screen as plain text, preceded by up to `history` lines of
     /// scrollback. Needs no attach, and starts the pane's shell if it is not running.
     ReadScreen {
@@ -455,6 +505,39 @@ pub enum ServerMessage {
     CronRuns {
         runs: Vec<CronRunInfo>,
     },
+    FsListing {
+        project: ProjectId,
+        path: String,
+        /// Directories first, then files, each group by name.
+        entries: Vec<FsEntry>,
+        /// More than `MAX_FS_ENTRIES` entries exist; the rest are not listed.
+        truncated: bool,
+    },
+    FsFile {
+        project: ProjectId,
+        path: String,
+        /// Full size of the file on disk.
+        size: u64,
+        /// The file is longer than what was read.
+        truncated: bool,
+        /// The content has NUL bytes or is not UTF-8, so `text` is empty.
+        binary: bool,
+        text: String,
+    },
+    FsWatching {
+        project: ProjectId,
+        path: String,
+    },
+    FsUnwatched {
+        project: ProjectId,
+        path: String,
+    },
+    /// The entries of a watched directory changed. Coalesced; a client that misses one still
+    /// converges the next time it lists the directory.
+    FsChanged {
+        project: ProjectId,
+        path: String,
+    },
     /// Answer to `ReadScreen`. `lines` holds `history` scrollback lines followed by one line
     /// per screen row, each without trailing blanks. The cursor is relative to the screen.
     ScreenText {
@@ -510,6 +593,14 @@ pub enum ProtocolError {
     UnknownCronJob { job: CronJobId },
     #[error("invalid schedule: {reason}")]
     InvalidSchedule { reason: String },
+    #[error("{path:?} is outside the project")]
+    PathOutsideProject { path: String },
+    #[error("{path:?} does not exist")]
+    FsNotFound { path: String },
+    #[error("cannot access {path:?}: {reason}")]
+    FsFailed { path: String, reason: String },
+    #[error("too many watched directories (at most {MAX_FS_WATCHES} per connection)")]
+    TooManyWatches,
     #[error("the workspace database failed: {reason}")]
     Storage { reason: String },
     #[error("PTY payload of {len} bytes exceeds the {MAX_PTY_CHUNK} byte limit")]

@@ -6,6 +6,7 @@ mod client;
 mod commands;
 mod cron;
 mod dock;
+mod files;
 mod geometry;
 mod keymap;
 mod keys;
