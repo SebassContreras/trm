@@ -24,8 +24,8 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectInfo, ServerMessage,
-    SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
+    ClientMessage, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId, ProjectInfo,
+    ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
 };
 
 use crate::transport::{StdioTransport, TransportError};
@@ -255,6 +255,25 @@ impl Handle {
         });
     }
 
+    /// Shows the first tab of `project`.
+    pub fn select_project(&self, project: ProjectId) {
+        let first = lock(&self.shared.model)
+            .tabs
+            .iter()
+            .find(|tab| tab.project == project)
+            .map(|tab| tab.id);
+        if let Some(tab) = first {
+            self.select_tab(tab);
+        }
+    }
+
+    /// Creates a project rooted at the WSL directory `root`, named after its last component.
+    /// The daemon validates the path; the new project gets a first tab and shell.
+    pub fn new_project(&self, name: String, root: String) {
+        self.shared
+            .post(ClientMessage::CreateProject { name, root });
+    }
+
     pub fn focus(&self, session: SessionId) {
         let mut model = lock(&self.shared.model);
         let shown = model.active_layout().map(Layout::panes).unwrap_or_default();
@@ -426,7 +445,15 @@ impl Shared {
         let (cols, rows) = self.default_size;
         match message {
             ServerMessage::Projects { projects } => lock(&self.model).projects = projects,
-            ServerMessage::ProjectCreated { project } => lock(&self.model).projects.push(project),
+            ServerMessage::ProjectCreated { project } => {
+                let id = project.id;
+                lock(&self.model).projects.push(project);
+                // A project is useless without a tab; its first pane follows `TabCreated`.
+                self.post(ClientMessage::CreateTab {
+                    project: id,
+                    title: "main".to_owned(),
+                });
+            }
             ServerMessage::Tabs { tabs } => {
                 let mut model = lock(&self.model);
                 model.tabs = tabs;

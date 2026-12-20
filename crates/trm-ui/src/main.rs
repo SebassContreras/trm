@@ -3,6 +3,7 @@
 
 mod blocks;
 mod client;
+mod commands;
 mod geometry;
 mod keymap;
 mod keys;
@@ -22,6 +23,7 @@ use alacritty_terminal::{
     vte::ansi::Rgb,
 };
 use client::{Handle, PaneView, Status};
+use commands::{Entry, Mode, Palette, items, project_name};
 use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
 use gpui_kit::{
     AppContext as _, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton,
@@ -32,7 +34,7 @@ use gpui_kit::{
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{MAX_TERMINAL_DIMENSION, SplitAxis, TabId};
+use trm_proto::{MAX_TERMINAL_DIMENSION, ProjectId, SplitAxis, TabId};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
@@ -44,6 +46,10 @@ const PANE_PADDING: f32 = 6.0;
 const PANE_BORDER: f32 = 1.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const TAB_BAR_HEIGHT: f32 = 32.0;
+const SIDEBAR_WIDTH: f32 = 190.0;
+const PALETTE_WIDTH: f32 = 560.0;
+const PALETTE_ROW_HEIGHT: f32 = 28.0;
+const PALETTE_MAX_ROWS: usize = 10;
 const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
 const MIN_COLS: u16 = 10;
@@ -51,6 +57,8 @@ const MIN_ROWS: u16 = 3;
 const REFRESH: Duration = Duration::from_millis(8);
 
 const BAR_COLOR: u32 = 0x252526;
+const SIDEBAR_COLOR: u32 = 0x1b1b1c;
+const PALETTE_COLOR: u32 = 0x2b2b2d;
 const TAB_ACTIVE_COLOR: u32 = 0x1f1f1f;
 const FOCUS_COLOR: u32 = 0x3b82f6;
 const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
@@ -127,6 +135,8 @@ struct TerminalView {
     /// Problems found in the keybindings file, shown until the first successful action.
     keymap_problems: Vec<String>,
     drag: Option<Drag>,
+    /// The command palette, while it is open.
+    palette: Option<Palette>,
     /// Where the panes and dividers were drawn last frame, for focus moves and drags.
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
@@ -183,9 +193,14 @@ impl TerminalView {
                 modifiers.alt,
                 modifiers.shift,
             );
-            if let Some(action) = bound {
+            // While the palette is open it owns the keyboard; only its own shortcut works.
+            let palette_open = view.read(cx).palette.is_some();
+            if let Some(action) = bound.filter(|a| !palette_open || *a == Action::Palette) {
                 view.update(cx, |this, cx| this.run(action, cx));
                 cx.stop_propagation();
+                return;
+            }
+            if palette_open {
                 return;
             }
             if keystroke.key == "tab" && !modifiers.control {
@@ -213,6 +228,7 @@ impl TerminalView {
             keymap,
             keymap_problems,
             drag: None,
+            palette: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
         }
@@ -241,11 +257,77 @@ impl TerminalView {
             Action::FocusRight => self.move_focus(Direction::Right),
             Action::FocusUp => self.move_focus(Direction::Up),
             Action::FocusDown => self.move_focus(Direction::Down),
-            Action::Palette => self
-                .keymap_problems
-                .push("the command palette is not available yet".to_owned()),
+            Action::Palette => {
+                self.palette = if self.palette.is_some() {
+                    None
+                } else {
+                    Some(Palette::new())
+                };
+            }
         }
         cx.notify();
+    }
+
+    /// The projects as the palette lists them.
+    fn project_choices(&self) -> Vec<(ProjectId, String)> {
+        self.handle
+            .read(|m| m.projects.iter().map(|p| (p.id, p.name.clone())).collect())
+    }
+
+    /// Handles a key while the palette is open. Returns `true` if the key was consumed.
+    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(mut palette) = self.palette.take() else {
+            return false;
+        };
+        let keystroke = &event.keystroke;
+        let list = items(&self.keymap, &self.project_choices(), &palette.query);
+        let mut keep = true;
+        match (keystroke.key.as_str(), palette.mode) {
+            ("escape", _) => keep = false,
+            ("up", _) => palette.step(-1, list.len()),
+            ("down", _) => palette.step(1, list.len()),
+            ("backspace", _) => palette.backspace(),
+            ("enter", Mode::Commands) => {
+                if let Some(item) = list.get(palette.selected) {
+                    match item.entry {
+                        Entry::NewProject => palette.ask_for_project_folder(),
+                        entry => {
+                            keep = false;
+                            self.run_entry(entry, cx);
+                        }
+                    }
+                }
+            }
+            ("enter", Mode::NewProject) => {
+                keep = false;
+                let root = palette.query.trim().to_owned();
+                match project_name(&root) {
+                    Some(name) => self.handle.new_project(name, root),
+                    None => self
+                        .keymap_problems
+                        .push("a project needs a folder, like /home/you/code/app".to_owned()),
+                }
+            }
+            _ => {
+                let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
+                if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
+                    palette.type_text(text);
+                }
+            }
+        }
+        if keep {
+            self.palette = Some(palette);
+        }
+        cx.notify();
+        true
+    }
+
+    fn run_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        match entry {
+            Entry::Action(action) => self.run(action, cx),
+            Entry::SwitchProject(project) => self.handle.select_project(project),
+            Entry::NewProject => {}
+        }
     }
 
     fn cycle_tab(&self, step: isize) {
@@ -297,6 +379,10 @@ impl TerminalView {
         if keystroke.modifiers.platform {
             return;
         }
+        if self.on_palette_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // AltGr arrives as Ctrl+Alt on Windows; when the key produces text, that text wins.
         let text_wins = event.prefer_character_input && keystroke.key_char.is_some();
         let key = Key {
@@ -341,9 +427,9 @@ impl TerminalView {
         if event.pressed_button != Some(MouseButton::Left) {
             return self.end_drag();
         }
-        // The pane area starts right below the tab bar, at the window's left edge.
+        // The pane area starts right of the sidebar and right below the tab bar.
         let pointer = (
-            f32::from(event.position.x),
+            f32::from(event.position.x) - SIDEBAR_WIDTH,
             f32::from(event.position.y) - TAB_BAR_HEIGHT,
         );
         let ratio = ratio_for(&drag.divider, pointer);
@@ -368,7 +454,7 @@ impl Render for TerminalView {
         let area = Rect::new(
             0.0,
             0.0,
-            f32::from(viewport.width),
+            (f32::from(viewport.width) - SIDEBAR_WIDTH).max(0.0),
             (f32::from(viewport.height) - TAB_BAR_HEIGHT - STATUS_HEIGHT).max(0.0),
         );
 
@@ -428,13 +514,19 @@ impl Render for TerminalView {
             })
             .collect();
 
-        let (tabs, active_tab, status, notice) = self.handle.read(|m| {
+        let (tabs, active_tab, active_project, status, notice) = self.handle.read(|m| {
             let tabs: Vec<(TabId, String)> = m
                 .visible_tabs()
                 .iter()
                 .map(|t| (t.id, t.title.clone()))
                 .collect();
-            (tabs, m.active_tab, m.status.clone(), m.notice.clone())
+            (
+                tabs,
+                m.active_tab,
+                m.active_tab_info().map(|t| t.project),
+                m.status.clone(),
+                m.notice.clone(),
+            )
         });
         let tab_buttons: Vec<Div> = tabs
             .into_iter()
@@ -463,6 +555,55 @@ impl Render for TerminalView {
 
         let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
 
+        let tab_bar = div()
+            .flex_none()
+            .h(px(TAB_BAR_HEIGHT))
+            .flex()
+            .flex_row()
+            .items_center()
+            .bg(rgb(BAR_COLOR))
+            .children(tab_buttons)
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(12.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(16.0))
+                    .text_color(rgb(TEXT_COLOR))
+                    .cursor_pointer()
+                    .child("+")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.new_tab();
+                            cx.notify();
+                        }),
+                    ),
+            );
+
+        let pane_area = div()
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.on_drag(event);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.end_drag();
+                    cx.notify();
+                }),
+            )
+            .children(pane_elements)
+            .children(divider_elements);
+
+        let sidebar = self.sidebar(active_project, cx);
+        let overlay = self.palette_overlay();
+
         div()
             .id("terminal")
             .key_context("Terminal")
@@ -471,6 +612,7 @@ impl Render for TerminalView {
                 this.on_key(event, cx);
             }))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(to_color(palette::BACKGROUND))
@@ -478,53 +620,158 @@ impl Render for TerminalView {
             .text_size(px(FONT_SIZE))
             .child(
                 div()
-                    .flex_none()
-                    .h(px(TAB_BAR_HEIGHT))
+                    .flex_1()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .bg(rgb(BAR_COLOR))
-                    .children(tab_buttons)
+                    .overflow_hidden()
+                    .child(sidebar)
                     .child(
                         div()
-                            .flex_none()
-                            .px(px(12.0))
-                            .h_full()
+                            .flex_1()
                             .flex()
-                            .items_center()
-                            .text_size(px(16.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .cursor_pointer()
-                            .child("+")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                                    this.handle.new_tab();
-                                    cx.notify();
-                                }),
-                            ),
+                            .flex_col()
+                            .child(tab_bar)
+                            .child(pane_area),
                     ),
             )
+            .child(status_bar(&message))
+            .children(overlay)
+    }
+}
+
+impl TerminalView {
+    /// The project list on the left edge.
+    fn sidebar(&self, active_project: Option<ProjectId>, cx: &mut Context<Self>) -> Div {
+        let entry = |label: String, active: bool| {
+            div()
+                .flex_none()
+                .h(px(28.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(13.0))
+                .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
+                .bg(rgb(if active {
+                    TAB_ACTIVE_COLOR
+                } else {
+                    SIDEBAR_COLOR
+                }))
+                .cursor_pointer()
+                .child(label)
+        };
+        let projects: Vec<Div> = self
+            .project_choices()
+            .into_iter()
+            .map(|(id, name)| {
+                entry(name, active_project == Some(id)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        this.handle.select_project(id);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        div()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(SIDEBAR_COLOR))
             .child(
                 div()
-                    .flex_1()
-                    .relative()
-                    .overflow_hidden()
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                        this.on_drag(event);
-                        cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                            this.end_drag();
-                            cx.notify();
-                        }),
-                    )
-                    .children(pane_elements)
-                    .children(divider_elements),
+                    .flex_none()
+                    .h(px(TAB_BAR_HEIGHT))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_COLOR))
+                    .child("PROJECTS"),
             )
-            .child(status_bar(&message))
+            .children(projects)
+            .child(entry("+ New project".to_owned(), false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    let mut palette = Palette::new();
+                    palette.ask_for_project_folder();
+                    this.palette = Some(palette);
+                    cx.notify();
+                }),
+            ))
+    }
+
+    /// The palette box, when it is open.
+    fn palette_overlay(&self) -> Option<Div> {
+        let palette = self.palette.as_ref()?;
+        let (prompt, rows): (String, Vec<(String, Option<String>, bool)>) = match palette.mode {
+            Mode::NewProject => (
+                format!("Project folder (a WSL path): {}", palette.query),
+                Vec::new(),
+            ),
+            Mode::Commands => {
+                let list = items(&self.keymap, &self.project_choices(), &palette.query);
+                let rows = list
+                    .into_iter()
+                    .take(PALETTE_MAX_ROWS)
+                    .enumerate()
+                    .map(|(index, item)| (item.label, item.shortcut, index == palette.selected))
+                    .collect();
+                (format!("> {}", palette.query), rows)
+            }
+        };
+        let row = |label: String, shortcut: Option<String>, selected: bool| {
+            div()
+                .flex_none()
+                .h(px(PALETTE_ROW_HEIGHT))
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(13.0))
+                .text_color(rgb(if selected { 0xffffff } else { TEXT_COLOR }))
+                .bg(rgb(if selected { FOCUS_COLOR } else { PALETTE_COLOR }))
+                .child(label)
+                .child(shortcut.unwrap_or_default())
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(70.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(PALETTE_WIDTH))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(PALETTE_COLOR))
+                        .border(px(1.0))
+                        .border_color(rgb(FOCUS_COLOR))
+                        .child(
+                            div()
+                                .flex_none()
+                                .h(px(34.0))
+                                .px(px(12.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(14.0))
+                                .text_color(rgb(0xffffff))
+                                .child(prompt),
+                        )
+                        .children(
+                            rows.into_iter()
+                                .map(|(label, shortcut, selected)| row(label, shortcut, selected)),
+                        ),
+                ),
+        )
     }
 }
 
