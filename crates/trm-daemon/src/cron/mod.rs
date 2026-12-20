@@ -31,7 +31,7 @@ pub use store::NewJob;
 
 use crate::{
     error::StoreError,
-    session::{NewPane, Sessions, login_shell},
+    session::{NewPane, Sessions, leave_pane, login_shell},
     storage::Store,
 };
 
@@ -46,6 +46,10 @@ const SUMMARY_BYTES: usize = 4096;
 
 /// A background run that takes longer than this is killed.
 const RUN_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Tabs a `persistent_pane` job may have open at once. The oldest finished one is closed to
+/// make room; if all are still busy, the run is skipped.
+const MAX_JOB_TABS: usize = 5;
 
 const PANE_COLS: u16 = 120;
 const PANE_ROWS: u16 = 30;
@@ -183,6 +187,15 @@ impl Scheduler {
                 });
             }
             CronMode::PersistentPane => {
+                if !self.make_room(job)? {
+                    store.start_cron_run(
+                        job.id,
+                        now,
+                        CronRunStatus::Skipped,
+                        &format!("skipped: {MAX_JOB_TABS} tabs of this job are still busy"),
+                    )?;
+                    return Ok(());
+                }
                 let run = store.start_cron_run(job.id, now, CronRunStatus::Running, "")?;
                 let outcome = self.open_pane(job);
                 let (status, summary, pane) = match outcome {
@@ -201,6 +214,31 @@ impl Scheduler {
             }
         }
         Ok(())
+    }
+
+    /// Closes the job's oldest finished tabs until a new one fits. `false` if too many are
+    /// still running something.
+    fn make_room(&self, job: &CronJobInfo) -> Result<bool, StoreError> {
+        let tabs = self.sessions.store().cron_job_tabs(job.id)?;
+        let mut open = tabs.len();
+        for (tab, pane) in tabs {
+            if open < MAX_JOB_TABS {
+                break;
+            }
+            let closed = self.sessions.is_idle(pane).and_then(|idle| {
+                if idle {
+                    // Survivors are already in the daemon's log; there is no client to tell.
+                    self.sessions.close_tab(tab, |_| {})?;
+                }
+                Ok(idle)
+            });
+            match closed {
+                Ok(true) => open -= 1,
+                Ok(false) => {}
+                Err(e) => eprintln!("trm-daemon: cannot close an old tab of a cron job: {e}"),
+            }
+        }
+        Ok(open < MAX_JOB_TABS)
     }
 
     /// A new tab named after the job, with one pane that is typed the command.
@@ -264,6 +302,7 @@ struct Finished {
 /// Runs `command` through the login shell with stderr merged into stdout, and waits for it.
 fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
     let mut shell = Command::new(login_shell());
+    leave_pane(&mut shell);
     shell
         .args(["-lc", &format!("exec 2>&1\n{command}")])
         .stdin(Stdio::null())

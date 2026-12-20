@@ -31,6 +31,7 @@ use trm_proto::{
 
 use crate::{
     changes::{DiffView, GitView},
+    closing::{self, Closing},
     files::{Listing, Preview, parent_of},
     transport::{StdioTransport, TransportError},
 };
@@ -128,6 +129,10 @@ pub struct Model {
     pub tabs: Vec<TabInfo>,
     pub panes: HashMap<SessionId, PaneView>,
     pub active_tab: Option<TabId>,
+    /// The project shown while it has no tab to be active.
+    empty_project: Option<ProjectId>,
+    /// The tab being closed, while the daemon or the user is asked about it.
+    pub closing: Option<Closing>,
     pub focused: Option<SessionId>,
     /// The agent running in each pane, if any, as last announced by the daemon.
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
@@ -165,6 +170,32 @@ pub fn most_urgent(
 }
 
 impl Model {
+    fn new() -> Self {
+        Self {
+            status: Status::Connecting,
+            notice: None,
+            projects: Vec::new(),
+            tabs: Vec::new(),
+            panes: HashMap::new(),
+            active_tab: None,
+            empty_project: None,
+            closing: None,
+            focused: None,
+            agents: HashMap::new(),
+            cron_jobs: Vec::new(),
+            cron_runs: Vec::new(),
+            previewing: false,
+            fs_listings: HashMap::new(),
+            fs_expanded: HashSet::new(),
+            fs_opened: HashSet::new(),
+            fs_preview: None,
+            timezone: None,
+            git_wanted: None,
+            git: None,
+            git_diff: None,
+        }
+    }
+
     pub fn active_tab_info(&self) -> Option<&TabInfo> {
         let id = self.active_tab?;
         self.tabs.iter().find(|tab| tab.id == id)
@@ -195,9 +226,16 @@ impl Model {
         )
     }
 
-    /// The tabs of the active tab's project, in creation order.
+    /// The project being shown: the one of the active tab, or one without tabs.
+    pub fn active_project(&self) -> Option<ProjectId> {
+        self.active_tab_info()
+            .map(|tab| tab.project)
+            .or(self.empty_project)
+    }
+
+    /// The tabs of the active project, in creation order.
     pub fn visible_tabs(&self) -> Vec<&TabInfo> {
-        let Some(project) = self.active_tab_info().map(|tab| tab.project) else {
+        let Some(project) = self.active_project() else {
             return Vec::new();
         };
         self.tabs
@@ -208,19 +246,59 @@ impl Model {
 
     /// Keeps the active tab and the focused pane pointing at something that exists.
     fn repair_selection(&mut self) {
-        if self.active_tab_info().is_none() {
+        if self.active_tab_info().is_some() {
+            self.empty_project = None;
+        } else {
+            // A project left without tabs stays selected; it must not jump to another one.
+            let pinned = self.empty_project;
+            let candidates = || {
+                self.tabs
+                    .iter()
+                    .filter(move |tab| pinned.is_none_or(|project| tab.project == project))
+            };
             // Prefer a tab that has something to show over an emptied one.
-            self.active_tab = self
-                .tabs
-                .iter()
+            self.active_tab = candidates()
                 .find(|tab| tab.layout.is_some())
-                .or_else(|| self.tabs.first())
+                .or_else(|| candidates().next())
                 .map(|tab| tab.id);
         }
         let shown = self.active_layout().map(Layout::panes).unwrap_or_default();
         if !self.focused.is_some_and(|id| shown.contains(&id)) {
             self.focused = shown.first().copied();
         }
+    }
+
+    /// Forgets a closed tab and returns its panes. If it was active, its neighbour in the same
+    /// project takes over, or the project stays selected without tabs.
+    fn remove_tab(&mut self, tab: TabId) -> Vec<SessionId> {
+        if self.closing.as_ref().is_some_and(|c| c.tab == tab) {
+            self.closing = None;
+        }
+        let project = self.tabs.iter().find(|t| t.id == tab).map(|t| t.project);
+        if self.active_tab == Some(tab) {
+            let siblings: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|t| Some(t.project) == project)
+                .map(|t| t.id)
+                .collect();
+            let at = siblings.iter().position(|id| *id == tab).unwrap_or(0);
+            let next = siblings
+                .get(at + 1)
+                .or_else(|| siblings.get(at.checked_sub(1)?));
+            self.active_tab = next.copied();
+            self.focused = None;
+            if next.is_none() {
+                self.empty_project = project;
+            }
+        }
+        self.tabs.retain(|t| t.id != tab);
+        self.repair_selection();
+        self.panes
+            .iter()
+            .filter(|(_, pane)| pane.info.tab == tab)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn replace_tab(&mut self, tab: TabInfo) {
@@ -264,36 +342,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Handle {
     /// Connects through `wsl.exe` on a background thread and returns immediately.
-    pub fn start(daemon_path: String, cols: u16, rows: u16) -> Self {
+    pub fn start(daemon_path: String, socket: Option<String>, cols: u16, rows: u16) -> Self {
         let (requests, inbox) = sync_channel(REQUEST_QUEUE);
         let shared = Arc::new(Shared {
-            model: Mutex::new(Model {
-                status: Status::Connecting,
-                notice: None,
-                projects: Vec::new(),
-                tabs: Vec::new(),
-                panes: HashMap::new(),
-                active_tab: None,
-                focused: None,
-                agents: HashMap::new(),
-                cron_jobs: Vec::new(),
-                cron_runs: Vec::new(),
-                previewing: false,
-                fs_listings: HashMap::new(),
-                fs_expanded: HashSet::new(),
-                fs_opened: HashSet::new(),
-                fs_preview: None,
-                timezone: None,
-                git_wanted: None,
-                git: None,
-                git_diff: None,
-            }),
+            model: Mutex::new(Model::new()),
             dirty: AtomicBool::new(true),
             requests,
             default_size: (cols, rows),
         });
         let worker = Arc::clone(&shared);
-        thread::spawn(move || worker.run(&daemon_path, inbox));
+        thread::spawn(move || worker.run(&daemon_path, socket.as_deref(), inbox));
         Self { shared }
     }
 
@@ -338,7 +396,7 @@ impl Handle {
         });
     }
 
-    /// Shows the first tab of `project`.
+    /// Shows the first tab of `project`, or the project itself if it has none.
     pub fn select_project(&self, project: ProjectId) {
         let first = lock(&self.shared.model)
             .tabs
@@ -346,8 +404,14 @@ impl Handle {
             .find(|tab| tab.project == project)
             .map(|tab| tab.id);
         if let Some(tab) = first {
-            self.select_tab(tab);
+            return self.select_tab(tab);
         }
+        let mut model = lock(&self.shared.model);
+        model.active_tab = None;
+        model.focused = None;
+        model.empty_project = Some(project);
+        drop(model);
+        self.shared.touch();
     }
 
     /// Creates a project rooted at the WSL directory `root`, named after its last component.
@@ -551,19 +615,8 @@ impl Handle {
             model.active_tab = Some(tab);
             model.focused = None;
             model.repair_selection();
-            let empty = model.active_layout().is_none();
             drop(model);
-            // A tab whose panes were all closed gets a fresh shell instead of staying blank.
-            if empty {
-                let (cols, rows) = self.shared.default_size;
-                self.shared.post(ClientMessage::CreatePane {
-                    tab,
-                    name: None,
-                    cols,
-                    rows,
-                    split: None,
-                });
-            }
+            self.shared.fill_active_tab();
             self.shared.touch();
         }
     }
@@ -601,7 +654,7 @@ impl Handle {
     pub fn new_tab(&self) {
         let request = {
             let model = lock(&self.shared.model);
-            let Some(project) = model.active_tab_info().map(|t| t.project) else {
+            let Some(project) = model.active_project() else {
                 return;
             };
             let number = model.tabs.iter().filter(|t| t.project == project).count() + 1;
@@ -611,6 +664,23 @@ impl Handle {
             }
         };
         self.shared.post(request);
+    }
+
+    /// Closes a tab with everything running in it. The user is asked first if that is more
+    /// than idle shells.
+    pub fn close_tab(&self, tab: TabId) {
+        lock(&self.shared.model).closing = Some(Closing { tab, losses: None });
+        self.shared.post(ClientMessage::InspectTab { tab });
+    }
+
+    /// The user's answer to the question `close_tab` raised.
+    pub fn answer_closing(&self, close: bool) {
+        let closing = lock(&self.shared.model).closing.take();
+        if let (true, Some(closing)) = (close, closing) {
+            self.shared
+                .post(ClientMessage::CloseTab { tab: closing.tab });
+        }
+        self.shared.touch();
     }
 
     /// Shows a layout while a divider is being dragged, without telling the daemon yet.
@@ -662,8 +732,13 @@ impl Shared {
         self.touch();
     }
 
-    fn run(self: &Arc<Self>, daemon_path: &str, inbox: Receiver<ClientMessage>) {
-        let transport = match StdioTransport::spawn_wsl(daemon_path) {
+    fn run(
+        self: &Arc<Self>,
+        daemon_path: &str,
+        socket: Option<&str>,
+        inbox: Receiver<ClientMessage>,
+    ) {
+        let transport = match StdioTransport::spawn_wsl(daemon_path, socket) {
             Ok(transport) => transport,
             Err(e) => return self.fail(e.to_string()),
         };
@@ -817,6 +892,34 @@ impl Shared {
                     processor.advance(&mut pane.term, &data);
                 }
             }
+            ServerMessage::TabActivity {
+                tab,
+                terminals,
+                processes,
+            } => {
+                let mut model = lock(&self.model);
+                // A late answer about a tab the user no longer wants to close is dropped.
+                if let Some(closing) = model.closing.as_mut().filter(|c| c.tab == tab) {
+                    closing.losses = closing::losses(terminals, &processes);
+                    if closing.losses.is_none() {
+                        model.closing = None;
+                        self.post(ClientMessage::CloseTab { tab });
+                    }
+                }
+            }
+            ServerMessage::TabClosed { tab } => {
+                let panes = lock(&self.model).remove_tab(tab);
+                for session in panes {
+                    self.drop_pane(sync, session);
+                    sync.closed.insert(session);
+                }
+                self.fill_active_tab();
+            }
+            ServerMessage::ProcessesSurvived { processes } => {
+                lock(&self.model).notice = Some(closing::survivors(&processes));
+            }
+            // The shell of a closed tab ended, as it should: nothing to replace.
+            ServerMessage::SessionExited { session, .. } if sync.closed.remove(&session) => {}
             ServerMessage::SessionExited { session, .. } => {
                 // The daemon already removed the pane from its tab: learn the new layouts.
                 self.drop_pane(sync, session);
@@ -943,7 +1046,14 @@ impl Shared {
                     model.git = Some((project, GitView::NotARepository));
                 }
             }
-            ServerMessage::Error(e) => lock(&self.model).notice = Some(e.to_string()),
+            ServerMessage::Error(e) => {
+                let mut model = lock(&self.model);
+                // The tab was closed by someone else while the user was being asked.
+                if let ProtocolError::UnknownTab { tab } = e {
+                    model.closing.take_if(|c| c.tab == tab);
+                }
+                model.notice = Some(e.to_string());
+            }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::Sessions { .. }
@@ -1009,11 +1119,39 @@ impl Shared {
 
         if known.is_empty() && !sync.bootstrapped {
             sync.bootstrapped = true;
-            self.post(ClientMessage::CreateSession { cols, rows });
+            let mut model = lock(&self.model);
+            // Projects whose tabs were all closed stay that way; a new workspace gets a shell.
+            let emptied = model.projects.first().map(|p| p.id);
+            match emptied.filter(|_| model.tabs.is_empty()) {
+                Some(project) => model.empty_project = Some(project),
+                None => self.post(ClientMessage::CreateSession { cols, rows }),
+            }
         } else if !known.is_empty() {
             sync.bootstrapped = true;
         }
         lock(&self.model).repair_selection();
+    }
+
+    /// A tab whose panes were all closed gets a fresh shell when shown, instead of staying
+    /// blank.
+    fn fill_active_tab(&self) {
+        let (cols, rows) = self.default_size;
+        let empty = {
+            let model = lock(&self.model);
+            model
+                .active_tab_info()
+                .filter(|tab| tab.layout.is_none())
+                .map(|tab| tab.id)
+        };
+        if let Some(tab) = empty {
+            self.post(ClientMessage::CreatePane {
+                tab,
+                name: None,
+                cols,
+                rows,
+                split: None,
+            });
+        }
     }
 
     /// A tab is never left without a shell: if its last pane ended, start a new one.
@@ -1048,6 +1186,8 @@ impl Shared {
 struct Sync {
     processors: HashMap<SessionId, Processor>,
     attached: HashSet<SessionId>,
+    /// Panes of closed tabs whose shells have not reported their end yet.
+    closed: HashSet<SessionId>,
     bootstrapped: bool,
     last_respawn: Option<Instant>,
 }
@@ -1089,5 +1229,78 @@ mod agent_tests {
             most_urgent(calm.into_iter()),
             Some((CLAUDE, AgentStatus::Done))
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    const P: ProjectId = ProjectId(1);
+    const Q: ProjectId = ProjectId(2);
+
+    /// Tabs 1, 2 and 3 of project P and tab 9 of project Q, each with one pane.
+    fn model(active: u64) -> Model {
+        let tabs = [(1, P), (9, Q), (2, P), (3, P)].map(|(id, project)| TabInfo {
+            id: TabId(id),
+            project,
+            title: format!("tab {id}"),
+            layout: Some(Layout::Pane(SessionId(id * 10))),
+        });
+        let panes = tabs.iter().map(|tab| {
+            let id = SessionId(tab.id.0 * 10);
+            let info = PaneInfo {
+                id,
+                tab: tab.id,
+                name: String::new(),
+                running: true,
+            };
+            (id, PaneView::new(info, 80, 24))
+        });
+        Model {
+            panes: panes.collect(),
+            tabs: tabs.to_vec(),
+            active_tab: Some(TabId(active)),
+            ..Model::new()
+        }
+    }
+
+    #[test]
+    fn closing_the_active_tab_shows_its_neighbour_in_the_same_project() {
+        let mut m = model(2);
+        assert_eq!(m.remove_tab(TabId(2)), [SessionId(20)]);
+        assert_eq!(m.active_tab, Some(TabId(3)));
+        assert_eq!(m.focused, Some(SessionId(30)));
+        m.remove_tab(TabId(3));
+        assert_eq!(m.active_tab, Some(TabId(1)), "the last tab falls back");
+    }
+
+    #[test]
+    fn closing_another_tab_keeps_the_active_one() {
+        let mut m = model(2);
+        m.remove_tab(TabId(1));
+        assert_eq!(m.active_tab, Some(TabId(2)));
+    }
+
+    #[test]
+    fn a_project_without_tabs_stays_selected() {
+        let mut m = model(9);
+        m.remove_tab(TabId(9));
+        assert_eq!((m.active_tab, m.active_project()), (None, Some(Q)));
+        assert!(m.visible_tabs().is_empty());
+
+        // The periodic refresh must not jump to another project either.
+        m.repair_selection();
+        assert_eq!((m.active_tab, m.active_project()), (None, Some(Q)));
+
+        // A tab opened in it by a job or by `+` is shown.
+        m.tabs.push(TabInfo {
+            id: TabId(10),
+            project: Q,
+            title: "new".to_owned(),
+            layout: None,
+        });
+        m.repair_selection();
+        assert_eq!(m.active_tab, Some(TabId(10)));
     }
 }

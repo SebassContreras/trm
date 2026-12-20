@@ -12,6 +12,7 @@ use std::{
 use crate::{
     error::ConnectError,
     paths::{ensure_private_parent, lock_path, log_path},
+    session::leave_pane,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,7 +75,9 @@ fn try_connect(socket: &Path) -> Result<Option<UnixStream>, ConnectError> {
 
 fn start_daemon(socket: &Path, daemon_exe: &Path) -> Result<UnixStream, ConnectError> {
     let log = open_log(socket)?;
-    let mut child = Command::new(daemon_exe)
+    let mut command = Command::new(daemon_exe);
+    leave_pane(&mut command);
+    let mut child = command
         .arg("serve")
         .arg("--socket")
         .arg(socket)

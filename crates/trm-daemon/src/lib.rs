@@ -7,6 +7,7 @@ pub mod error;
 pub mod files;
 pub mod git;
 pub mod paths;
+pub mod reaper;
 pub mod serve;
 pub mod session;
 pub mod snapshot;

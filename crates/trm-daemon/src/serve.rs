@@ -24,6 +24,7 @@ use crate::{
     error::{ConnectionError, ServeError},
     files, git,
     paths::ensure_private_parent,
+    reaper::Process,
     session::{NewPane, Session, Sessions},
     storage::Store,
 };
@@ -239,10 +240,27 @@ fn serve_requests(
             },
             ClientMessage::ClosePane { session } => {
                 let closed = sessions
-                    .close_pane(session)
+                    .close_pane(session, report_survivors(queue))
                     .map(|tab| ServerMessage::PaneClosed { session, tab });
                 attached.retain(|s| s.id() != session);
                 reply(queue, closed)?;
+            }
+            ClientMessage::InspectTab { tab } => reply(
+                queue,
+                sessions.tab_activity(tab).map(|(terminals, processes)| {
+                    ServerMessage::TabActivity {
+                        tab,
+                        terminals,
+                        processes,
+                    }
+                }),
+            )?,
+            ClientMessage::CloseTab { tab } => {
+                let closed = sessions.close_tab(tab, report_survivors(queue));
+                if let Ok(panes) = &closed {
+                    attached.retain(|s| !panes.contains(&s.id()));
+                }
+                reply(queue, closed.map(|_| ServerMessage::TabClosed { tab }))?;
             }
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
@@ -475,6 +493,18 @@ fn reply(
     result: Result<ServerMessage, ProtocolError>,
 ) -> Result<(), ConnectionError> {
     send(queue, result.unwrap_or_else(ServerMessage::Error))
+}
+
+/// Tells this client which processes outlived the pane or tab it closed.
+fn report_survivors(
+    queue: &SyncSender<ServerMessage>,
+) -> impl FnOnce(Vec<Process>) + Send + 'static {
+    let queue = queue.clone();
+    move |left| {
+        let processes = left.into_iter().map(|p| (p.pid, p.name)).collect();
+        // A client that is gone cannot be told; the daemon's log has it too.
+        let _ = queue.send(ServerMessage::ProcessesSurvived { processes });
+    }
 }
 
 /// Starts a pane for this connection and sends `answer(pane, tab)` before any of its output.

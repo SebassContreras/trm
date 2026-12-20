@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -350,7 +350,7 @@ pub enum ClientMessage {
         rows: u16,
         split: Option<SplitRequest>,
     },
-    /// Ends the pane's shell and removes it from its tab.
+    /// Removes the pane from its tab and ends every process it started.
     ClosePane {
         session: SessionId,
     },
@@ -444,6 +444,14 @@ pub enum ClientMessage {
     ReadScreen {
         session: SessionId,
         history: u32,
+    },
+    /// Asks what is running in a tab, to say what closing it would end.
+    InspectTab {
+        tab: TabId,
+    },
+    /// Removes a tab with its panes and ends every process they started.
+    CloseTab {
+        tab: TabId,
     },
 }
 
@@ -633,6 +641,23 @@ pub enum ServerMessage {
         session: SessionId,
         exit_code: Option<i32>,
     },
+    /// Answer to `InspectTab`.
+    TabActivity {
+        tab: TabId,
+        /// Panes with a running shell.
+        terminals: u32,
+        /// Names of the other processes started from those panes, background ones included.
+        processes: Vec<String>,
+    },
+    /// The tab and its panes are gone. Their processes may take a few seconds to end.
+    TabClosed {
+        tab: TabId,
+    },
+    /// Closing a pane or tab could not end these processes (pid and name). Sent to the
+    /// connection that closed it, some seconds after the answer.
+    ProcessesSurvived {
+        processes: Vec<(u32, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -683,6 +708,8 @@ pub enum ProtocolError {
     Storage { reason: String },
     #[error("PTY payload of {len} bytes exceeds the {MAX_PTY_CHUNK} byte limit")]
     PayloadTooLarge { len: u64 },
+    #[error("cannot look up running processes: {reason}")]
+    ProcessLookupFailed { reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]

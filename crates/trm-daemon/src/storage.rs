@@ -7,7 +7,10 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -85,6 +88,9 @@ pub struct PaneRecord {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The highest pane id given out since the daemon started. SQLite reuses the id of a
+    /// deleted last row, and late news about a closed pane must never hit a new one.
+    last_pane: AtomicU64,
 }
 
 impl Store {
@@ -126,8 +132,10 @@ impl Store {
                 "BEGIN; {MIGRATION_3} PRAGMA user_version = 3; COMMIT;"
             ))?;
         }
+        forget_closed_panes(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            last_pane: AtomicU64::new(0),
         })
     }
 
@@ -285,15 +293,14 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let (info, root) = load_tab(&tx, tab)?;
-        tx.execute(
-            "INSERT INTO panes (tab_id, name) VALUES (?1, ?2)",
-            params![sql(tab.0), name.unwrap_or("")],
-        )?;
-        let id = SessionId(row_id(tx.last_insert_rowid()));
+        let highest = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM panes", [], |row| {
+            uid(row, 0)
+        })?;
+        let id = SessionId(highest.max(self.last_pane.load(Ordering::Relaxed)) + 1);
         let name = name.map_or_else(|| format!("pane-{}", id.0), str::to_owned);
         tx.execute(
-            "UPDATE panes SET name = ?1 WHERE id = ?2",
-            params![name, sql(id.0)],
+            "INSERT INTO panes (id, tab_id, name) VALUES (?1, ?2, ?3)",
+            params![sql(id.0), sql(tab.0), name],
         )?;
 
         let layout = match (info.layout, split) {
@@ -317,6 +324,7 @@ impl Store {
         };
         store_layout(&tx, tab, Some(&layout))?;
         tx.commit()?;
+        self.last_pane.store(id.0, Ordering::Relaxed);
         Ok((
             PaneRecord {
                 id,
@@ -349,8 +357,28 @@ impl Store {
         tx.execute("DELETE FROM panes WHERE id = ?1", [sql(id.0)])?;
         info.layout = info.layout.and_then(|layout| layout.without(id));
         store_layout(&tx, tab, info.layout.as_ref())?;
+        forget_closed_panes(&tx)?;
         tx.commit()?;
         Ok(Some(info))
+    }
+
+    /// Removes a tab and its panes, and returns the ids of those panes.
+    pub fn delete_tab(&self, tab: TabId) -> Result<Vec<SessionId>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        load_tab(&tx, tab)?;
+        let panes = tab_panes(&tx, tab)?;
+        tx.execute("DELETE FROM tabs WHERE id = ?1", [sql(tab.0)])?;
+        forget_closed_panes(&tx)?;
+        tx.commit()?;
+        Ok(panes)
+    }
+
+    pub fn panes_of_tab(&self, tab: TabId) -> Result<Vec<SessionId>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        load_tab(&tx, tab)?;
+        tab_panes(&tx, tab)
     }
 
     pub fn set_layout(&self, tab: TabId, layout: Layout) -> Result<TabInfo, StoreError> {
@@ -443,6 +471,17 @@ fn load_tab(tx: &Transaction<'_>, tab: TabId) -> Result<(TabInfo, String), Store
         },
         root,
     ))
+}
+
+/// Job runs stop pointing at panes that no longer exist: after a restart their ids may be
+/// given to other panes.
+fn forget_closed_panes(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE cron_runs SET pane_id = NULL
+         WHERE pane_id IS NOT NULL AND pane_id NOT IN (SELECT id FROM panes)",
+        [],
+    )?;
+    Ok(())
 }
 
 fn tab_panes(tx: &Transaction<'_>, tab: TabId) -> Result<Vec<SessionId>, StoreError> {
@@ -567,10 +606,18 @@ mod tests {
         let store = Store::in_memory()?;
         let tab = tab_with_project(&store)?;
         store.create_pane(tab, None, None)?;
-        store
-            .conn()
-            .execute("DELETE FROM tabs WHERE id = ?1", [sql(tab.0)])?;
+        let (last, _) = store.create_pane(tab, None, None)?;
+        assert_eq!(store.panes_of_tab(tab)?.len(), 2);
+        assert_eq!(store.delete_tab(tab)?.len(), 2);
         assert!(store.panes()?.is_empty(), "foreign keys must cascade");
+        assert!(matches!(
+            store.delete_tab(tab),
+            Err(StoreError::UnknownTab(_))
+        ));
+
+        // Late news about the closed panes must not reach new ones.
+        let other = tab_with_project(&store)?;
+        assert!(store.create_pane(other, None, None)?.0.id.0 > last.id.0);
         Ok(())
     }
 

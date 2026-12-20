@@ -4,6 +4,7 @@
 mod blocks;
 mod changes;
 mod client;
+mod closing;
 mod commands;
 mod cron;
 mod dock;
@@ -27,7 +28,7 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
-use client::{Handle, PaneView, Status};
+use client::{Handle, Model, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
 use dock::{DOCK_WIDTH, Dock};
 use geometry::{Direction, DividerPlace, PanePlace, Rect, neighbor, ratio_for, with_ratio};
@@ -45,6 +46,8 @@ use trm_proto::{
 };
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
+/// A socket other than the default one, to run a development daemon beside the daily one.
+const SOCKET_VAR: &str = "TRM_WSL_SOCKET";
 const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
 const FONT_FAMILY: &str = "Cascadia Mono";
 const FONT_SIZE: f32 = 15.0;
@@ -74,6 +77,7 @@ const FOCUS_COLOR: u32 = 0x3b82f6;
 const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
 const DIVIDER_COLOR: u32 = 0x2a2a2a;
 const TEXT_COLOR: u32 = 0x9d9d9d;
+const DANGER_COLOR: u32 = 0xb91c1c;
 
 /// `TRM_OPEN_DOCK=cron|files` starts with that panel open.
 fn initial_dock() -> Option<Dock> {
@@ -86,14 +90,8 @@ fn initial_dock() -> Option<Dock> {
 }
 
 fn main() {
-    let daemon_path = match env::var(DAEMON_PATH_VAR) {
-        Ok(path) => path,
-        Err(VarError::NotPresent) => "trm-daemon".to_owned(),
-        Err(VarError::NotUnicode(_)) => {
-            eprintln!("trm-ui: {DAEMON_PATH_VAR} is not valid unicode");
-            std::process::exit(2);
-        }
-    };
+    let daemon_path = variable(DAEMON_PATH_VAR).unwrap_or_else(|| "trm-daemon".to_owned());
+    let socket = variable(SOCKET_VAR);
     let (keymap, problems) = load_keymap();
 
     gpui_kit::application().run(move |cx| {
@@ -106,10 +104,23 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| TerminalView::new(daemon_path, keymap, problems, window, cx))
+            cx.new(|cx| TerminalView::new(daemon_path, socket, keymap, problems, window, cx))
         })
         .detach_and_log_err(cx);
     });
+}
+
+/// The value of an environment variable. One that is not text ends the program: ignoring it
+/// could connect to the wrong daemon.
+fn variable(name: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(value) => Some(value),
+        Err(VarError::NotPresent) => None,
+        Err(VarError::NotUnicode(_)) => {
+            eprintln!("trm-ui: {name} is not valid unicode");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// `%APPDATA%\trm\keybindings.conf`, or the file named by `TRM_KEYBINDINGS`.
@@ -169,12 +180,13 @@ struct TerminalView {
 impl TerminalView {
     fn new(
         daemon_path: String,
+        socket: Option<String>,
         keymap: Keymap,
         keymap_problems: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let handle = Handle::start(daemon_path, INITIAL_COLS, INITIAL_ROWS);
+        let handle = Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS);
 
         // The daemon threads cannot notify GPUI directly, so poll their dirty flag.
         let watched = handle.clone();
@@ -229,6 +241,10 @@ impl TerminalView {
             );
             // While the palette is open it owns the keyboard; only its own shortcut works.
             let palette_open = view.read(cx).palette.is_some();
+            // So does the question before closing a tab, which no shortcut may skip.
+            if tab_handle.read(asks_to_close) {
+                return;
+            }
             if let Some(action) = bound.filter(|a| !palette_open || *a == Action::Palette) {
                 view.update(cx, |this, cx| this.run(action, cx));
                 cx.stop_propagation();
@@ -287,6 +303,11 @@ impl TerminalView {
             Action::SplitDown => self.handle.split_focused(SplitAxis::Vertical),
             Action::ClosePane => self.handle.close_focused(),
             Action::NewTab => self.handle.new_tab(),
+            Action::CloseTab => {
+                if let Some(tab) = self.handle.read(|m| m.active_tab) {
+                    self.handle.close_tab(tab);
+                }
+            }
             Action::NextTab => self.cycle_tab(1),
             Action::PreviousTab => self.cycle_tab(-1),
             Action::FocusLeft => self.move_focus(Direction::Left),
@@ -377,7 +398,7 @@ impl TerminalView {
             }
             ("enter", Mode::NewCronJob) => {
                 keep = false;
-                let project = self.handle.read(|m| m.active_tab_info().map(|t| t.project));
+                let project = self.handle.read(|m| m.active_project());
                 match (project, cron::parse_form(&palette.query)) {
                     (Some(project), Ok(form)) => self.handle.cron_create(
                         project,
@@ -478,6 +499,15 @@ impl TerminalView {
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform {
+            return;
+        }
+        if self.handle.read(asks_to_close) {
+            match keystroke.key.as_str() {
+                "enter" => self.handle.answer_closing(true),
+                "escape" => self.handle.answer_closing(false),
+                _ => {}
+            }
+            cx.stop_propagation();
             return;
         }
         if self.on_palette_key(event, cx) {
@@ -624,7 +654,7 @@ impl Render for TerminalView {
             (
                 tabs,
                 m.active_tab,
-                m.active_tab_info().map(|t| t.project),
+                m.active_project(),
                 m.status.clone(),
                 m.notice.clone(),
             )
@@ -646,6 +676,27 @@ impl Render for TerminalView {
                     .gap(px(6.0))
                     .child(title)
                     .children(agent.map(|state| status_dot(state.1)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(0xffffff)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                    // The click must not also select the tab.
+                                    cx.stop_propagation();
+                                    this.handle.close_tab(id);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -686,6 +737,16 @@ impl Render for TerminalView {
                     ),
             );
 
+        let no_tabs = (status == Status::Connected && active_tab.is_none()).then(|| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(rgb(TEXT_COLOR))
+                .child("This project has no open tabs. Press + to open one.")
+        });
         let pane_area = div()
             .flex_1()
             .relative()
@@ -701,6 +762,7 @@ impl Render for TerminalView {
                     cx.notify();
                 }),
             )
+            .children(no_tabs)
             .children(pane_elements)
             .children(divider_elements);
 
@@ -712,6 +774,7 @@ impl Render for TerminalView {
         });
         let dock_panel = self.dock.map(|dock| self.dock_panel(dock, cx));
         let overlay = self.palette_overlay();
+        let question = self.closing_question(cx);
 
         div()
             .id("terminal")
@@ -746,6 +809,7 @@ impl Render for TerminalView {
             )
             .child(status_bar(&message))
             .children(overlay)
+            .children(question)
     }
 }
 
@@ -822,6 +886,69 @@ impl TerminalView {
                     cx.notify();
                 }),
             ))
+    }
+
+    /// The question before closing a tab where something is running.
+    fn closing_question(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (title, losses) = self.handle.read(|m| {
+            let closing = m.closing.as_ref()?;
+            let title = m.tabs.iter().find(|t| t.id == closing.tab)?.title.clone();
+            Some((title, closing.losses.clone()?))
+        })?;
+        let button = |label: &'static str, color: u32, close: bool| {
+            div()
+                .flex_none()
+                .px(px(12.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .bg(rgb(color))
+                .text_color(rgb(0xffffff))
+                .cursor_pointer()
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.handle.answer_closing(close);
+                        cx.notify();
+                    }),
+                )
+        };
+        let buttons = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.0))
+            .child(button("Cancel (Esc)", DIVIDER_COLOR, false))
+            .child(button("Close tab (Enter)", DANGER_COLOR, true));
+        Some(
+            div()
+                .absolute()
+                .top(px(70.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(PALETTE_WIDTH))
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .bg(rgb(PALETTE_COLOR))
+                        .border(px(1.0))
+                        .border_color(rgb(FOCUS_COLOR))
+                        .text_size(px(13.0))
+                        .text_color(rgb(0xffffff))
+                        .child(format!("Close the tab \u{201c}{title}\u{201d}?"))
+                        .child(format!("This ends {losses}."))
+                        .child(buttons),
+                ),
+        )
     }
 
     /// The palette box, when it is open.
@@ -908,6 +1035,11 @@ impl TerminalView {
 }
 
 type AgentState = (AgentKind, AgentStatus);
+
+/// Whether the user is being asked before a tab is closed.
+fn asks_to_close(model: &Model) -> bool {
+    model.closing.as_ref().is_some_and(|c| c.losses.is_some())
+}
 
 fn status_color(status: AgentStatus) -> u32 {
     match status {

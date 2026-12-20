@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use trm_proto::{CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, CronRunStatus};
-use trm_proto::{ProjectId, SessionId};
+use trm_proto::{ProjectId, SessionId, TabId};
 
 use crate::{
     error::StoreError,
@@ -225,6 +225,23 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The tabs a `persistent_pane` job opened that still hold only its own pane, oldest
+    /// first. A tab the user added panes to is theirs and not listed.
+    pub fn cron_job_tabs(&self, job: CronJobId) -> Result<Vec<(TabId, SessionId)>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT panes.tab_id, panes.id
+             FROM cron_runs JOIN panes ON panes.id = cron_runs.pane_id
+             WHERE cron_runs.job_id = ?1
+               AND (SELECT COUNT(*) FROM panes AS p WHERE p.tab_id = panes.tab_id) = 1
+             ORDER BY panes.id",
+        )?;
+        let rows = statement.query_map([sql(job.0)], |row| {
+            Ok((TabId(uid(row, 0)?), SessionId(uid(row, 1)?)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The latest runs, newest first.

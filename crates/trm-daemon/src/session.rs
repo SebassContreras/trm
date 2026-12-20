@@ -33,7 +33,6 @@ use alacritty_terminal::{
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    process::{Pid, Signal, kill_process_group},
     termios::{Winsize, tcgetpgrp, tcsetwinsize},
 };
 use trm_proto::{
@@ -43,6 +42,7 @@ use trm_proto::{
 
 use crate::{
     agents::{self, Tracker},
+    reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
 };
@@ -124,7 +124,8 @@ impl EventListener for PtyReplies {
 
 pub struct Session {
     id: SessionId,
-    shell_pid: u32,
+    /// Recognizes the processes started from this pane.
+    marker: Marker,
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -135,21 +136,6 @@ pub struct Session {
 impl Session {
     pub fn id(&self) -> SessionId {
         self.id
-    }
-
-    /// Sends SIGHUP to the shell's process group, like a terminal closing. The pump then
-    /// sees the PTY end and finishes the session.
-    fn hang_up(&self) {
-        let Some(pid) = i32::try_from(self.shell_pid).ok().and_then(Pid::from_raw) else {
-            return;
-        };
-        // The shell leads its own session and process group (`setsid` before exec). It may
-        // already be gone, which is exactly the state we want.
-        if let Err(e) = kill_process_group(pid, Signal::HUP)
-            && e != rustix::io::Errno::SRCH
-        {
-            eprintln!("trm-daemon: cannot hang up session {:?}: {e}", self.id);
-        }
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), ProtocolError> {
@@ -436,6 +422,8 @@ impl Sessions {
     ) -> Result<(Arc<Session>, Pump, PaneInfo, TabInfo), ProtocolError> {
         // Checked first so an invalid size leaves nothing behind in the workspace.
         winsize(request.cols, request.rows)?;
+        // Held until the session is registered: a tab closed meanwhile would leave it behind.
+        let mut map = lock(&self.map);
         let (record, tab) = self
             .store
             .create_pane(request.tab, request.name, request.split)?;
@@ -452,7 +440,7 @@ impl Sessions {
                 return Err(e);
             }
         };
-        lock(&self.map).insert(record.id, Arc::clone(&session));
+        map.insert(record.id, Arc::clone(&session));
         let pane = PaneInfo {
             id: record.id,
             tab: record.tab,
@@ -473,16 +461,61 @@ impl Sessions {
         Ok((session, pane))
     }
 
-    /// Ends the pane's shell, if one is running, and removes the pane from its tab.
-    pub fn close_pane(&self, id: SessionId) -> Result<TabInfo, ProtocolError> {
+    /// Removes the pane from its tab and ends its processes in the background. Those that
+    /// could not be ended are passed to `survived`.
+    pub fn close_pane(
+        &self,
+        id: SessionId,
+        survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
+    ) -> Result<TabInfo, ProtocolError> {
+        let mut map = lock(&self.map);
         let tab = self
             .store
             .delete_pane(id)?
             .ok_or(ProtocolError::UnknownSession { session: id })?;
-        if let Some(session) = lock(&self.map).remove(&id) {
-            session.hang_up();
-        }
+        end_processes(map.remove(&id).into_iter().collect(), survived);
         Ok(tab)
+    }
+
+    /// Like [`Self::close_pane`], for a tab with all its panes. Returns the ids of the panes.
+    pub fn close_tab(
+        &self,
+        tab: TabId,
+        survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
+    ) -> Result<Vec<SessionId>, ProtocolError> {
+        let mut map = lock(&self.map);
+        let panes = self.store.delete_tab(tab)?;
+        let sessions = panes.iter().filter_map(|id| map.remove(id)).collect();
+        end_processes(sessions, survived);
+        Ok(panes)
+    }
+
+    /// How many shells run in `tab`, and the names of the other processes started from them.
+    pub fn tab_activity(&self, tab: TabId) -> Result<(u32, Vec<String>), ProtocolError> {
+        let panes = self.store.panes_of_tab(tab)?;
+        let markers: Vec<Marker> = {
+            let map = lock(&self.map);
+            panes
+                .iter()
+                .filter_map(|id| Some(map.get(id)?.marker.clone()))
+                .collect()
+        };
+        Ok((
+            u32::try_from(markers.len()).unwrap_or(u32::MAX),
+            besides_shells(&markers)?
+                .into_iter()
+                .map(|process| process.name)
+                .collect(),
+        ))
+    }
+
+    /// Whether nothing but the shell itself runs in the pane.
+    pub fn is_idle(&self, id: SessionId) -> Result<bool, ProtocolError> {
+        let marker = lock(&self.map).get(&id).map(|s| s.marker.clone());
+        match marker {
+            Some(marker) => Ok(besides_shells(&[marker])?.is_empty()),
+            None => Ok(true),
+        }
     }
 
     fn start(
@@ -501,11 +534,13 @@ impl Sessions {
             .project_of_tab(record.tab)?
             .map(|project| project.name)
             .unwrap_or_default();
+        let token = reaper::new_token().map_err(start_failed)?;
         let pane_env = PaneEnv {
             socket: &self.socket,
             id: record.id,
             name: &record.name,
             project: &project,
+            token: &token,
         };
         let (child, master) = spawn_shell(winsize, record, &pane_env).map_err(start_failed)?;
         let reader = master.try_clone().map_err(start_failed)?;
@@ -527,7 +562,7 @@ impl Sessions {
         let session = Arc::new(Session {
             id: record.id,
             writer,
-            shell_pid: child.id(),
+            marker: Marker::new(&token, child.id()),
             emulator: Mutex::new(Emulator {
                 term,
                 processor: Processor::default(),
@@ -556,11 +591,45 @@ impl Sessions {
 
     /// The shell ended by itself or was closed: the pane is gone.
     fn finished(&self, id: SessionId) {
-        lock(&self.map).remove(&id);
+        // Held while the row goes too, or an `Attach` in between would start a new shell for a
+        // pane that is about to disappear.
+        let mut map = lock(&self.map);
+        map.remove(&id);
         if let Err(e) = self.store.delete_pane(id) {
             eprintln!("trm-daemon: cannot remove the ended pane {id:?} from the workspace: {e}");
         }
     }
+}
+
+/// Ends the processes of closed sessions without making the caller wait. Their pumps see the
+/// PTYs end and finish on their own.
+fn end_processes(
+    sessions: Vec<Arc<Session>>,
+    survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        let markers: Vec<Marker> = sessions.iter().map(|s| s.marker.clone()).collect();
+        match reaper::terminate(&markers) {
+            Ok(left) if left.is_empty() => {}
+            Ok(left) => {
+                eprintln!("trm-daemon: processes of a closed pane are still alive: {left:?}");
+                survived(left);
+            }
+            Err(e) => eprintln!("trm-daemon: cannot end the processes of a closed pane: {e}"),
+        }
+    });
+}
+
+/// The processes of `markers` other than the shells that lead them.
+fn besides_shells(markers: &[Marker]) -> Result<Vec<reaper::Process>, ProtocolError> {
+    let mut processes = reaper::find(markers).map_err(|e| ProtocolError::ProcessLookupFailed {
+        reason: e.to_string(),
+    })?;
+    processes.retain(|process| markers.iter().all(|m| m.leader() != process.pid));
+    Ok(processes)
 }
 
 /// The parameters of [`Sessions::create_pane`].
@@ -700,6 +769,24 @@ struct PaneEnv<'a> {
     id: SessionId,
     name: &'a str,
     project: &'a str,
+    token: &'a str,
+}
+
+/// Every variable that ties a process to a pane.
+const PANE_VARS: [&str; 5] = [
+    "TRM_SOCKET",
+    "TRM_PANE_ID",
+    "TRM_PANE_NAME",
+    "TRM_PROJECT",
+    reaper::TOKEN_VAR,
+];
+
+/// Makes `command` independent of the pane this process may have been started from, so that
+/// closing that pane does not end it.
+pub(crate) fn leave_pane(command: &mut Command) {
+    for name in PANE_VARS {
+        command.env_remove(name);
+    }
 }
 
 /// Starts `$SHELL -l` (or `/bin/sh -l`) as the leader of a new session whose controlling
@@ -719,6 +806,7 @@ fn spawn_shell(
         .env("TRM_PANE_ID", pane_env.id.0.to_string())
         .env("TRM_PANE_NAME", pane_env.name)
         .env("TRM_PROJECT", pane_env.project)
+        .env(reaper::TOKEN_VAR, pane_env.token)
         .stdin(Stdio::from(pty.user.try_clone()?))
         .stdout(Stdio::from(pty.user.try_clone()?))
         .stderr(Stdio::from(pty.user));

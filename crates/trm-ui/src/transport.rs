@@ -30,10 +30,12 @@ pub struct ChildGuard {
 impl StdioTransport {
     /// `daemon_path` is the path of `trm-daemon` as seen from inside WSL:
     /// `wsl.exe -e` does not run a login shell, so `PATH` lookups cannot be relied on.
-    pub fn spawn_wsl(daemon_path: &str) -> Result<Self, TransportError> {
+    /// `socket` selects a daemon other than the default one.
+    pub fn spawn_wsl(daemon_path: &str, socket: Option<&str>) -> Result<Self, TransportError> {
         let mut command = Command::new("wsl.exe");
         command
             .args(["-e", daemon_path, "connect"])
+            .args(socket.into_iter().flat_map(|path| ["--socket", path]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
