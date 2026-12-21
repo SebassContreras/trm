@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -80,6 +80,10 @@ const MIGRATION_5: &str = "
     ALTER TABLE projects ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;
 ";
 
+const MIGRATION_7: &str = "
+    ALTER TABLE panes ADD COLUMN pinned_cells INTEGER;
+";
+
 const DEFAULT_PROJECT: &str = "default";
 const DEFAULT_TAB: &str = "main";
 
@@ -93,6 +97,8 @@ pub struct PaneRecord {
     pub root: String,
     /// Launched command argv (`None` = plain interactive login shell).
     pub command: Option<Vec<String>>,
+    /// Fixed size in cells along the parent split's axis, if pinned.
+    pub pinned_cells: Option<u16>,
 }
 
 pub struct Store {
@@ -163,6 +169,11 @@ impl Store {
                 backup_before_v6(&conn, path)?;
             }
             migrate_to_v6(&conn)?;
+        }
+        if version < 7 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_7} PRAGMA user_version = 7; COMMIT;"
+            ))?;
         }
         forget_closed_panes(&conn)?;
         Ok(Self {
@@ -447,7 +458,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command
+            "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command, panes.pinned_cells
              FROM panes
              JOIN tabs ON tabs.id = panes.tab_id
              JOIN projects ON projects.id = tabs.project_id
@@ -462,7 +473,7 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command
+                "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command, panes.pinned_cells
                  FROM panes
                  JOIN tabs ON tabs.id = panes.tab_id
                  JOIN projects ON projects.id = tabs.project_id
@@ -595,6 +606,7 @@ impl Store {
                         name: tp.name.clone(),
                         root: root.to_owned(),
                         command: tp.command.clone(),
+                        pinned_cells: None,
                     });
                     Ok(Layout::Pane(id))
                 }
@@ -699,6 +711,7 @@ impl Store {
                 name,
                 root,
                 command: command.map(<[String]>::to_vec),
+                pinned_cells: None,
             },
             TabInfo {
                 layout: Some(layout),
@@ -725,8 +738,14 @@ impl Store {
         let (mut info, _) = load_tab(&tx, tab)?;
         tx.execute("DELETE FROM panes WHERE id = ?1", [sql(id.0)])?;
         info.layout = info.layout.and_then(|layout| layout.without(id));
-        if info.layout.is_some() {
-            store_layout(&tx, tab, info.layout.as_ref())?;
+        if let Some(layout) = &info.layout {
+            store_layout(&tx, tab, Some(layout))?;
+            if let Layout::Pane(remaining) = layout {
+                tx.execute(
+                    "UPDATE panes SET pinned_cells = NULL WHERE id = ?1",
+                    [sql(remaining.0)],
+                )?;
+            }
         } else {
             tx.execute("DELETE FROM tabs WHERE id = ?1", [sql(tab.0)])?;
         }
@@ -760,10 +779,83 @@ impl Store {
         let (mut info, _) = load_tab(&tx, tab)?;
         let panes = tab_panes(&tx, tab)?;
         layout.validate(&panes).map_err(StoreError::InvalidLayout)?;
+
+        let pinned = tab_pinned_panes(&tx, tab)?;
+        if layout.has_both_children_pinned(&pinned) {
+            return Err(StoreError::InvalidLayout(
+                "cannot pin both children of one split".to_owned(),
+            ));
+        }
+        for pid in pinned {
+            let old_slot = info.layout.as_ref().and_then(|old| old.parent_slot(pid));
+            let new_slot = layout.parent_slot(pid);
+            if old_slot != new_slot {
+                return Err(StoreError::InvalidLayout(
+                    "cannot move or resize-restructure a pinned pane".to_owned(),
+                ));
+            }
+        }
+
         store_layout(&tx, tab, Some(&layout))?;
         tx.commit()?;
         info.layout = Some(layout);
         Ok(info)
+    }
+
+    pub fn set_pane_pinned(
+        &self,
+        session: SessionId,
+        cells: Option<u16>,
+    ) -> Result<(), ProtocolError> {
+        if cells == Some(0) {
+            return Err(ProtocolError::InvalidPin {
+                reason: "pinned cell count must be at least 1".to_owned(),
+            });
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(StoreError::Sqlite)?;
+        let tab_id: Option<u64> = tx
+            .query_row(
+                "SELECT tab_id FROM panes WHERE id = ?1",
+                [sql(session.0)],
+                |row| uid(row, 0),
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)?;
+        let Some(tab) = tab_id.map(TabId) else {
+            return Err(ProtocolError::UnknownSession { session });
+        };
+
+        if cells.is_some() {
+            let (info, _) = load_tab(&tx, tab)?;
+            let Some(layout) = info.layout else {
+                return Err(ProtocolError::InvalidPin {
+                    reason: "tab has no layout".to_owned(),
+                });
+            };
+            if layout.parent_slot(session).is_none() {
+                return Err(ProtocolError::InvalidPin {
+                    reason: "cannot pin the only pane in a tab".to_owned(),
+                });
+            }
+            let mut pinned = tab_pinned_panes(&tx, tab)?;
+            if !pinned.contains(&session) {
+                pinned.push(session);
+            }
+            if layout.has_both_children_pinned(&pinned) {
+                return Err(ProtocolError::InvalidPin {
+                    reason: "cannot pin both children of one split".to_owned(),
+                });
+            }
+        }
+
+        tx.execute(
+            "UPDATE panes SET pinned_cells = ?1 WHERE id = ?2",
+            params![cells.map(i64::from), sql(session.0)],
+        )
+        .map_err(StoreError::Sqlite)?;
+        tx.commit().map_err(StoreError::Sqlite)?;
+        Ok(())
     }
 
     /// The tab that `CreateSession` puts panes in, creating the `default` project (rooted at
@@ -812,13 +904,24 @@ fn canonical_root(root: &str) -> String {
 fn pane_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaneRecord> {
     let raw_command: Option<Vec<u8>> = row.get(4)?;
     let command = raw_command.and_then(|bytes| postcard::from_bytes::<Vec<String>>(&bytes).ok());
+    let pinned_cells = row
+        .get::<_, Option<i64>>(5)?
+        .and_then(|v| u16::try_from(v).ok());
     Ok(PaneRecord {
         id: SessionId(uid(row, 0)?),
         tab: TabId(uid(row, 1)?),
         name: row.get(2)?,
         root: row.get(3)?,
         command,
+        pinned_cells,
     })
+}
+
+fn tab_pinned_panes(tx: &Transaction<'_>, tab: TabId) -> Result<Vec<SessionId>, StoreError> {
+    let mut statement =
+        tx.prepare("SELECT id FROM panes WHERE tab_id = ?1 AND pinned_cells IS NOT NULL")?;
+    let rows = statement.query_map([sql(tab.0)], |row| Ok(SessionId(uid(row, 0)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The tab and the root of its project.

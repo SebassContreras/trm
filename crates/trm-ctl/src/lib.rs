@@ -263,6 +263,7 @@ mod tests {
                 tab: TabId(1),
                 name: name.to_owned(),
                 running: true,
+                pinned_cells: None,
             },
             project: Some(ProjectInfo {
                 id: ProjectId(1),

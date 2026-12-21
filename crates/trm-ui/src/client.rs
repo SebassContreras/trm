@@ -1020,6 +1020,12 @@ impl Handle {
             self.shared.post(ClientMessage::SetLayout { tab, layout });
         }
     }
+
+    /// Pins or unpins `session` to a fixed cell count along its split axis.
+    pub fn set_pane_pinned(&self, session: SessionId, cells: Option<u16>) {
+        self.shared
+            .post(ClientMessage::SetPanePinned { session, cells });
+    }
 }
 
 impl Shared {
@@ -1188,6 +1194,11 @@ impl Shared {
                 }
             }
             ServerMessage::TemplateApplied { .. } => {}
+            ServerMessage::PanePinned { session, cells } => {
+                if let Some(pane) = lock(&self.model).panes.get_mut(&session) {
+                    pane.info.pinned_cells = cells;
+                }
+            }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(Box::new(other))),
@@ -1257,6 +1268,7 @@ impl Shared {
                     tab: TabId(0),
                     name: String::new(),
                     running: true,
+                    pinned_cells: None,
                 };
                 self.add_pane(sync, info, cols, rows);
                 self.post(ClientMessage::ListProjects);
@@ -1303,6 +1315,11 @@ impl Shared {
                 let mut model = lock(&self.model);
                 model.replace_tab(tab);
                 model.repair_selection();
+            }
+            ServerMessage::PanePinned { session, cells } => {
+                if let Some(pane) = lock(&self.model).panes.get_mut(&session) {
+                    pane.info.pinned_cells = cells;
+                }
             }
             ServerMessage::PtyOutput { session, data, .. } => {
                 if let (Some(pane), Some(processor)) = (
@@ -1780,6 +1797,7 @@ mod tab_tests {
                 tab: tab.id,
                 name: String::new(),
                 running: true,
+                pinned_cells: None,
             };
             (id, PaneView::new(info, 80, 24))
         });

@@ -750,3 +750,87 @@ fn set_layout_accepts_swapped_and_moved_trees_and_rejects_invalid_ones() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn pinned_pane_survives_restart_and_refuses_moving_layout_or_double_pin() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let mut client = fx.client()?;
+    let dir = fx.dir.path().join("pin-proj");
+    std::fs::create_dir_all(&dir)?;
+
+    let project = match client.call(&ClientMessage::CreateProject {
+        name: "pin-proj".to_owned(),
+        root: dir.to_string_lossy().into_owned(),
+    })? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
+    };
+    let tab = match client.call(&ClientMessage::CreateTab {
+        project: project.id,
+        title: "main".to_owned(),
+    })? {
+        ServerMessage::TabCreated { tab } => tab,
+        other => return Err(format!("expected TabCreated, got {other:?}").into()),
+    };
+
+    let p1 = client.pane(tab.id, None, None)?.0.id;
+    let p2 = client
+        .pane(
+            tab.id,
+            None,
+            Some(SplitRequest {
+                target: p1,
+                axis: SplitAxis::Horizontal,
+            }),
+        )?
+        .0
+        .id;
+
+    // Pin p1 to 40 cells.
+    assert_eq!(
+        client.call(&ClientMessage::SetPanePinned {
+            session: p1,
+            cells: Some(40),
+        })?,
+        ServerMessage::PanePinned {
+            session: p1,
+            cells: Some(40),
+        }
+    );
+
+    // Pinning both children of the same split is refused.
+    let double_pin = client.call(&ClientMessage::SetPanePinned {
+        session: p2,
+        cells: Some(30),
+    })?;
+    assert!(matches!(
+        double_pin,
+        ServerMessage::Error(ProtocolError::InvalidPin { .. })
+    ));
+
+    // SetLayout that swaps/moves p1 is refused.
+    let moved = Layout::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 500,
+        first: Box::new(Layout::Pane(p2)),
+        second: Box::new(Layout::Pane(p1)),
+    };
+    let err = client.call(&ClientMessage::SetLayout {
+        tab: tab.id,
+        layout: moved,
+    })?;
+    assert!(matches!(
+        err,
+        ServerMessage::Error(ProtocolError::InvalidLayout { .. })
+    ));
+
+    // Restart daemon and verify p1's pin survives.
+    drop(client);
+    fx.kill_daemon()?;
+    let mut client = fx.client()?;
+    let panes = client.panes()?;
+    let found = panes.into_iter().find(|p| p.id == p1).ok_or("missing p1")?;
+    assert_eq!(found.pinned_cells, Some(40));
+
+    Ok(())
+}

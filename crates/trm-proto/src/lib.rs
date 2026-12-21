@@ -197,6 +197,8 @@ pub struct PaneInfo {
     pub name: String,
     /// `false` after a daemon restart, until a client attaches and the shell is started again.
     pub running: bool,
+    /// Fixed size in cells along the parent split's axis, if pinned.
+    pub pinned_cells: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +488,45 @@ impl Layout {
         }
     }
 
+    /// Returns `(parent_axis, is_first_child)` if `target` is a direct child of a split.
+    pub fn parent_slot(&self, target: SessionId) -> Option<(SplitAxis, bool)> {
+        match self {
+            Layout::Pane(_) => None,
+            Layout::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                if matches!(first.as_ref(), Layout::Pane(id) if *id == target) {
+                    return Some((*axis, true));
+                }
+                if matches!(second.as_ref(), Layout::Pane(id) if *id == target) {
+                    return Some((*axis, false));
+                }
+                first
+                    .parent_slot(target)
+                    .or_else(|| second.parent_slot(target))
+            }
+        }
+    }
+
+    /// Returns `true` if any split has both immediate children as panes in `pinned`.
+    pub fn has_both_children_pinned(&self, pinned: &[SessionId]) -> bool {
+        match self {
+            Layout::Pane(_) => false,
+            Layout::Split { first, second, .. } => {
+                let first_pinned =
+                    matches!(first.as_ref(), Layout::Pane(id) if pinned.contains(id));
+                let second_pinned =
+                    matches!(second.as_ref(), Layout::Pane(id) if pinned.contains(id));
+                (first_pinned && second_pinned)
+                    || first.has_both_children_pinned(pinned)
+                    || second.has_both_children_pinned(pinned)
+            }
+        }
+    }
+
     /// Removes the leaf `target`; its sibling takes the place of their parent.
     /// `None` means the tree is now empty.
     pub fn without(self, target: SessionId) -> Option<Layout> {
@@ -769,6 +810,11 @@ pub enum ClientMessage {
         project: ProjectId,
         scope: WorkbenchScope,
     },
+    /// Pins (`Some(cells)`) or unpins (`None`) a pane along its parent split's axis.
+    SetPanePinned {
+        session: SessionId,
+        cells: Option<u16>,
+    },
 }
 
 /// Scope of a persisted workbench layout.
@@ -1037,6 +1083,11 @@ pub enum ServerMessage {
         tabs: Vec<TabInfo>,
         panes: Vec<PaneInfo>,
     },
+    /// Answer to `SetPanePinned`.
+    PanePinned {
+        session: SessionId,
+        cells: Option<u16>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1109,6 +1160,8 @@ pub enum ProtocolError {
     InvalidTemplate { reason: String },
     #[error("no template saved for that scope")]
     TemplateNotFound,
+    #[error("cannot pin pane: {reason}")]
+    InvalidPin { reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1351,6 +1404,7 @@ mod tests {
                     tab: TabId(2),
                     name: "pane-5".to_owned(),
                     running: true,
+                    pinned_cells: None,
                 },
                 tab: tab.clone(),
             },

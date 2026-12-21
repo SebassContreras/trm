@@ -124,6 +124,7 @@ mod tests {
                 tab: TabId(tab),
                 name: name.to_owned(),
                 running: true,
+                pinned_cells: None,
             },
             80,
             24,

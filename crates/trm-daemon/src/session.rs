@@ -493,6 +493,7 @@ impl Sessions {
                 id: pane.id,
                 tab: pane.tab,
                 name: pane.name,
+                pinned_cells: pane.pinned_cells,
             })
             .collect())
     }
@@ -541,6 +542,7 @@ impl Sessions {
             tab: record.tab,
             name: record.name,
             running: true,
+            pinned_cells: record.pinned_cells,
         };
         Ok((session, pump, pane, tab))
     }
@@ -996,6 +998,7 @@ impl Sessions {
             tab: record.tab,
             name: record.name.clone(),
             running: true,
+            pinned_cells: record.pinned_cells,
         })
     }
 

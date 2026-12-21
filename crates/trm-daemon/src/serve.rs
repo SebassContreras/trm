@@ -368,6 +368,13 @@ fn serve_requests(
                 let res = apply_template(sessions, project, scope, connection, queue);
                 reply(queue, res)?;
             }
+            ClientMessage::SetPanePinned { session, cells } => {
+                let res = sessions
+                    .store()
+                    .set_pane_pinned(session, cells)
+                    .map(|()| ServerMessage::PanePinned { session, cells });
+                reply(queue, res)?;
+            }
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
                     .and_then(|()| check_root(&root))
@@ -959,6 +966,7 @@ fn apply_template(
                     tab: record.tab,
                     name: record.name.clone(),
                     running: false,
+                    pinned_cells: record.pinned_cells,
                 });
             }
         }

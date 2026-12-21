@@ -1,7 +1,7 @@
 //! Centre panel of the workbench: hosts the terminal tab bar, split panes,
 //! pane headers with swap/move menu, dividers, and footer launchers.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use alacritty_terminal::selection::SelectionType;
 use gpui_kit::{
@@ -29,8 +29,8 @@ use crate::{
     TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_PRIMARY, absolute_box,
     client::{Handle, Status},
     geometry::{
-        self, Direction, DividerPlace, GridSpot, PanePlace, Rect, grid_spot, neighbor, ratio_for,
-        with_ratio,
+        self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
+        neighbor, ratio_for, with_ratio,
     },
     grid_lines, palette, pane_box, status_dot,
 };
@@ -53,7 +53,21 @@ struct PaneMenuState {
 }
 
 /// Builds the non-destructive swap/move menu items for `pane`.
+#[cfg(test)]
 pub fn pane_menu_items(pane: SessionId, placed_panes: &[PanePlace]) -> Vec<PaneMenuItem> {
+    pane_menu_items_with_pins(pane, placed_panes, &HashMap::new())
+}
+
+/// Builds swap/move menu items for `pane`, excluding pinned panes (a pinned pane keeps a fixed
+/// position and cannot be swapped or moved).
+pub fn pane_menu_items_with_pins(
+    pane: SessionId,
+    placed_panes: &[PanePlace],
+    pinned: &HashMap<SessionId, u16>,
+) -> Vec<PaneMenuItem> {
+    if pinned.contains_key(&pane) {
+        return Vec::new();
+    }
     let mut items = Vec::new();
     for (dir, label) in [
         (Direction::Left, "Swap with left"),
@@ -63,6 +77,7 @@ pub fn pane_menu_items(pane: SessionId, placed_panes: &[PanePlace]) -> Vec<PaneM
     ] {
         if let Some(target) = neighbor(placed_panes, pane, dir)
             && target != pane
+            && !pinned.contains_key(&target)
         {
             items.push(PaneMenuItem {
                 label,
@@ -81,6 +96,20 @@ pub fn pane_menu_items(pane: SessionId, placed_panes: &[PanePlace]) -> Vec<PaneM
         });
     }
     items
+}
+
+fn sibling_is_pinned(layout: &Layout, target: SessionId, pinned: &HashMap<SessionId, u16>) -> bool {
+    match layout {
+        Layout::Pane(_) => false,
+        Layout::Split { first, second, .. } => {
+            match (first.as_ref(), second.as_ref()) {
+                (Layout::Pane(a), Layout::Pane(b)) if *a == target => pinned.contains_key(b),
+                (Layout::Pane(a), Layout::Pane(b)) if *b == target => pinned.contains_key(a),
+                _ => sibling_is_pinned(first, target, pinned)
+                    || sibling_is_pinned(second, target, pinned),
+            }
+        }
+    }
 }
 
 pub struct CentrePanel {
@@ -165,7 +194,13 @@ impl CentrePanel {
         let Some(menu) = &mut self.pane_menu else {
             return false;
         };
-        let items = pane_menu_items(menu.pane, &self.placed_panes);
+        let pinned = self.handle.read(|m| {
+            m.panes
+                .iter()
+                .filter_map(|(id, p)| p.info.pinned_cells.map(|c| (*id, c)))
+                .collect::<HashMap<_, _>>()
+        });
+        let items = pane_menu_items_with_pins(menu.pane, &self.placed_panes, &pinned);
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.pane_menu = None;
@@ -245,6 +280,9 @@ impl CentrePanel {
         ) else {
             return;
         };
+        if divider.locked {
+            return;
+        }
         self.drag = Some(Drag { tab, divider });
         cx.notify();
     }
@@ -371,10 +409,28 @@ impl Render for CentrePanel {
             f32::from(measured.size.height),
         );
 
-        let layout = self.handle.read(|m| m.active_layout().cloned());
+        let (layout, pinned_map) = self.handle.read(|m| {
+            let layout = m.active_layout().cloned();
+            let pinned: HashMap<SessionId, u16> = m
+                .panes
+                .iter()
+                .filter_map(|(id, p)| p.info.pinned_cells.map(|c| (*id, c)))
+                .collect();
+            (layout, pinned)
+        });
+        let chrome_w = 2.0 * (PANE_PADDING + PANE_BORDER);
+        let chrome_h = chrome_w + PANE_HEADER_HEIGHT;
+        let metrics = PinMetrics {
+            cell_width: f32::from(self.cell_width),
+            line_height: LINE_HEIGHT,
+            chrome_w,
+            chrome_h,
+            min_unpinned_w: f32::from(MIN_COLS) * f32::from(self.cell_width) + chrome_w,
+            min_unpinned_h: f32::from(MIN_ROWS) * LINE_HEIGHT + chrome_h,
+        };
         let (panes, dividers) = layout
             .as_ref()
-            .map(|layout| geometry::place(layout, area))
+            .map(|layout| geometry::place_with_pins(layout, area, &pinned_map, metrics))
             .unwrap_or_default();
         self.placed_panes = panes.clone();
         self.placed_dividers = dividers.clone();
@@ -407,6 +463,68 @@ impl Render for CentrePanel {
                 });
                 let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
                 let menu_selected = self.pane_menu.as_ref().map_or(0, |m| m.selected);
+
+                let pinned_cells = pinned_map.get(&id).copied();
+                let parent_axis = layout
+                    .as_ref()
+                    .and_then(|l| l.parent_slot(id))
+                    .map(|(axis, _)| axis);
+                let can_pin = pinned_cells.is_none()
+                    && parent_axis.is_some()
+                    && layout
+                        .as_ref()
+                        .is_some_and(|l| !sibling_is_pinned(l, id, &pinned_map));
+                let (fit_cols, fit_rows) = self.fit(place.rect);
+                let pin_button = (pinned_cells.is_some() || can_pin).then(|| {
+                    let is_pinned = pinned_cells.is_some();
+                    let label = match pinned_cells {
+                        Some(cells) => format!("Pinned ({cells})"),
+                        None => "Pin".to_owned(),
+                    };
+                    let next_cells = if is_pinned {
+                        None
+                    } else {
+                        Some(match parent_axis {
+                            Some(SplitAxis::Vertical) => fit_rows,
+                            _ => fit_cols,
+                        })
+                    };
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgb(if is_pinned {
+                            FOCUS_COLOR
+                        } else {
+                            BORDER_COLOR
+                        }))
+                        .bg(rgb(if is_pinned {
+                            TAB_ACTIVE_COLOR
+                        } else {
+                            SIDEBAR_COLOR
+                        }))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(if is_pinned {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_COLOR
+                        }))
+                        .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle.set_pane_pinned(id, next_cells);
+                                cx.notify();
+                            }),
+                        )
+                });
 
                 let header = div()
                     .flex_none()
@@ -461,40 +579,49 @@ impl Render for CentrePanel {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(6.0))
-                            .h(px(18.0))
-                            .rounded(px(3.0))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                            .cursor_pointer()
-                            .child("⋯")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.pane_menu = if this
-                                        .pane_menu
-                                        .as_ref()
-                                        .is_some_and(|m| m.pane == id)
-                                    {
-                                        None
-                                    } else {
-                                        Some(PaneMenuState {
-                                            pane: id,
-                                            selected: 0,
-                                        })
-                                    };
-                                    cx.notify();
-                                }),
+                            .gap(px(4.0))
+                            .children(pin_button)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                                    .cursor_pointer()
+                                    .child("⋯")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.pane_menu = if this
+                                                .pane_menu
+                                                .as_ref()
+                                                .is_some_and(|m| m.pane == id)
+                                            {
+                                                None
+                                            } else {
+                                                Some(PaneMenuState {
+                                                    pane: id,
+                                                    selected: 0,
+                                                })
+                                            };
+                                            cx.notify();
+                                        }),
+                                    ),
                             ),
                     );
 
                 let menu_overlay = menu_open.then(|| {
-                    let items = pane_menu_items(id, &panes);
+                    let items = pane_menu_items_with_pins(id, &panes, &pinned_map);
                     let rows: Vec<Div> = if items.is_empty() {
                         vec![
                             div()
@@ -582,6 +709,9 @@ impl Render for CentrePanel {
             .enumerate()
             .map(|(index, place)| {
                 let element = absolute_box(place.rect).bg(rgb(DIVIDER_COLOR));
+                if place.locked {
+                    return element.cursor_default();
+                }
                 let element = match place.axis {
                     SplitAxis::Horizontal => element.cursor_col_resize(),
                     SplitAxis::Vertical => element.cursor_row_resize(),
