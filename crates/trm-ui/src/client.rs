@@ -191,6 +191,8 @@ pub struct Model {
     pub apply_global_template_on_add: bool,
     /// Pending project root waiting for `ProjectCreated` to auto-apply the global template.
     pending_template_for_root: Option<String>,
+    /// Command waiting for `TabCreated` when launching an agent or shell with no open tabs.
+    pending_launch: Option<(ProjectId, Option<Vec<String>>)>,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -245,7 +247,54 @@ impl Model {
             global_template: None,
             apply_global_template_on_add: false,
             pending_template_for_root: None,
+            pending_launch: None,
         }
+    }
+
+    /// Removes all client state associated with a closed or deleted project so polling/refresh
+    /// never queries a stale `ProjectId`.
+    fn purge_project(&mut self, project: ProjectId, remove_crons: bool) {
+        self.projects.retain(|p| p.id != project);
+        let removed_tabs: HashSet<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.project == project)
+            .map(|t| t.id)
+            .collect();
+        self.tabs.retain(|t| t.project != project);
+        self.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+        if remove_crons {
+            self.cron_jobs.retain(|j| j.project != Some(project));
+        }
+        self.workbench_projects.remove(&project);
+        self.fs_opened.remove(&project);
+        self.fs_listings.retain(|(p, _), _| *p != project);
+        if self.fs_preview.as_ref().is_some_and(|p| p.project == project) {
+            self.fs_preview = None;
+        }
+        if self.git_wanted == Some(project) {
+            self.git_wanted = None;
+        }
+        if self.git.as_ref().is_some_and(|(p, _)| *p == project) {
+            self.git = None;
+        }
+        if self.git_diff.as_ref().is_some_and(|d| d.project == project) {
+            self.git_diff = None;
+        }
+        if self
+            .pending_launch
+            .as_ref()
+            .is_some_and(|(p, _)| *p == project)
+        {
+            self.pending_launch = None;
+        }
+        if self.empty_project == Some(project) {
+            self.empty_project = self.projects.first().map(|p| p.id);
+        }
+        if self.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
+            self.active_tab = self.tabs.first().map(|t| t.id);
+        }
+        self.repair_selection();
     }
 
     pub fn active_tab_info(&self) -> Option<&TabInfo> {
@@ -628,28 +677,42 @@ impl Handle {
         lock(&self.shared.model).notice = Some(notice);
     }
 
-    /// Opens a pane at the bottom of the focused tab (shared bottom row).
+    /// Opens a pane at the bottom of the focused tab, or creates a new tab in the active
+    /// project when no tab is open yet.
     pub fn launch_bottom(&self, command: Option<Vec<String>>) {
         let request = {
-            let model = lock(&self.shared.model);
-            let Some(tab) = model.active_tab else {
-                return;
-            };
-            let (cols, rows) = model
-                .focused
-                .and_then(|id| model.panes.get(&id))
-                .map_or(self.shared.default_size, |p| (p.cols, p.rows));
-            let name = command
-                .as_ref()
-                .and_then(|argv| argv.first())
-                .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
-            ClientMessage::CreatePane {
-                tab,
-                name,
-                cols,
-                rows,
-                placement: Placement::Bottom,
-                command,
+            let mut model = lock(&self.shared.model);
+            if let Some(tab) = model.active_tab {
+                let (cols, rows) = model
+                    .focused
+                    .and_then(|id| model.panes.get(&id))
+                    .map_or(self.shared.default_size, |p| (p.cols, p.rows));
+                let name = command
+                    .as_ref()
+                    .and_then(|argv| argv.first())
+                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
+                ClientMessage::CreatePane {
+                    tab,
+                    name,
+                    cols,
+                    rows,
+                    placement: Placement::Bottom,
+                    command,
+                }
+            } else {
+                let Some(project) = model
+                    .active_project()
+                    .or_else(|| model.projects.first().map(|p| p.id))
+                else {
+                    return;
+                };
+                let title = command
+                    .as_ref()
+                    .and_then(|argv| argv.first())
+                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+                    .unwrap_or_else(|| "shell".to_owned());
+                model.pending_launch = Some((project, command));
+                ClientMessage::CreateTab { project, title }
             }
         };
         self.shared.post(request);
@@ -687,11 +750,13 @@ impl Handle {
         // The source-control panel stays current by polling while it is open.
         let (wanted, diff, processes_wanted) = {
             let model = lock(&self.shared.model);
+            let has_project = |id: ProjectId| model.projects.iter().any(|p| p.id == id);
             (
-                model.git_wanted,
+                model.git_wanted.filter(|id| has_project(*id)),
                 model
                     .git_diff
                     .as_ref()
+                    .filter(|d| has_project(d.project))
                     .map(|d| (d.project, d.path.clone(), d.staged)),
                 model.processes_wanted,
             )
@@ -1139,44 +1204,10 @@ impl Shared {
                 model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
             }
             ServerMessage::ProjectClosed { project } => {
-                let mut model = lock(&self.model);
-                model.projects.retain(|p| p.id != project);
-                let removed_tabs: HashSet<TabId> = model
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project == project)
-                    .map(|t| t.id)
-                    .collect();
-                model.tabs.retain(|t| t.project != project);
-                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                if model.empty_project == Some(project) {
-                    model.empty_project = model.projects.first().map(|p| p.id);
-                }
-                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
-                    model.active_tab = model.tabs.first().map(|t| t.id);
-                }
-                model.repair_selection();
+                lock(&self.model).purge_project(project, false);
             }
             ServerMessage::ProjectRemoved { project } => {
-                let mut model = lock(&self.model);
-                model.projects.retain(|p| p.id != project);
-                let removed_tabs: HashSet<TabId> = model
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project == project)
-                    .map(|t| t.id)
-                    .collect();
-                model.tabs.retain(|t| t.project != project);
-                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                model.cron_jobs.retain(|j| j.project != Some(project));
-                model.workbench_projects.remove(&project);
-                if model.empty_project == Some(project) {
-                    model.empty_project = model.projects.first().map(|p| p.id);
-                }
-                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
-                    model.active_tab = model.tabs.first().map(|t| t.id);
-                }
-                model.repair_selection();
+                lock(&self.model).purge_project(project, true);
             }
             ServerMessage::ProjectFolderDeleted { .. } => {
                 lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
@@ -1296,19 +1327,28 @@ impl Shared {
             }
             ServerMessage::TabCreated { tab } => {
                 let id = tab.id;
-                {
+                let project = tab.project;
+                let command = {
                     let mut model = lock(&self.model);
                     model.replace_tab(tab);
                     model.active_tab = Some(id);
                     model.focused = None;
-                }
+                    model
+                        .pending_launch
+                        .take_if(|(p, _)| *p == project)
+                        .and_then(|(_, cmd)| cmd)
+                };
+                let name = command
+                    .as_ref()
+                    .and_then(|argv| argv.first())
+                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
                 self.post(ClientMessage::CreatePane {
                     tab: id,
-                    name: None,
+                    name,
                     cols,
                     rows,
                     placement: Placement::Beside,
-                    command: None,
+                    command,
                 });
             }
             ServerMessage::TabUpdated { tab } => {
@@ -1555,44 +1595,10 @@ impl Shared {
                 model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
             }
             ServerMessage::ProjectClosed { project } => {
-                let mut model = lock(&self.model);
-                model.projects.retain(|p| p.id != project);
-                let removed_tabs: HashSet<TabId> = model
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project == project)
-                    .map(|t| t.id)
-                    .collect();
-                model.tabs.retain(|t| t.project != project);
-                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                if model.empty_project == Some(project) {
-                    model.empty_project = model.projects.first().map(|p| p.id);
-                }
-                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
-                    model.active_tab = model.tabs.first().map(|t| t.id);
-                }
-                model.repair_selection();
+                lock(&self.model).purge_project(project, false);
             }
             ServerMessage::ProjectRemoved { project } => {
-                let mut model = lock(&self.model);
-                model.projects.retain(|p| p.id != project);
-                let removed_tabs: HashSet<TabId> = model
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project == project)
-                    .map(|t| t.id)
-                    .collect();
-                model.tabs.retain(|t| t.project != project);
-                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                model.cron_jobs.retain(|j| j.project != Some(project));
-                model.workbench_projects.remove(&project);
-                if model.empty_project == Some(project) {
-                    model.empty_project = model.projects.first().map(|p| p.id);
-                }
-                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
-                    model.active_tab = model.tabs.first().map(|t| t.id);
-                }
-                model.repair_selection();
+                lock(&self.model).purge_project(project, true);
             }
             ServerMessage::ProjectFolderDeleted { .. } => {
                 lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
@@ -1689,11 +1695,12 @@ impl Shared {
         if known.is_empty() && !sync.bootstrapped {
             sync.bootstrapped = true;
             let mut model = lock(&self.model);
-            // Projects whose tabs were all closed stay that way; a new workspace gets a shell.
-            let emptied = model.projects.first().map(|p| p.id);
-            match emptied.filter(|_| model.tabs.is_empty()) {
-                Some(project) => model.empty_project = Some(project),
-                None => self.post(ClientMessage::CreateSession { cols, rows }),
+            // Never auto-create a "default" project on startup; if an existing project has no
+            // tabs yet, remember it as the active empty project.
+            if model.tabs.is_empty()
+                && let Some(project) = model.projects.first().map(|p| p.id)
+            {
+                model.empty_project = Some(project);
             }
         } else if !known.is_empty() {
             sync.bootstrapped = true;
@@ -1917,5 +1924,35 @@ mod tab_tests {
         });
         m.repair_selection();
         assert_eq!(m.active_tab, Some(TabId(10)));
+    }
+
+    #[test]
+    fn purging_a_project_clears_polled_git_and_fs_state() {
+        let mut m = model(1);
+        m.projects.push(ProjectInfo {
+            id: P,
+            name: "p".to_owned(),
+            root: "/p".to_owned(),
+        });
+        m.git_wanted = Some(P);
+        m.git = Some((P, GitView::NotARepository));
+        m.git_diff = Some(DiffView {
+            project: P,
+            path: "a".to_owned(),
+            staged: false,
+            text: String::new(),
+            truncated: false,
+        });
+        m.fs_opened.insert(P);
+        m.pending_launch = Some((P, Some(vec!["claude".to_owned()])));
+
+        m.purge_project(P, true);
+
+        assert!(m.projects.is_empty());
+        assert_eq!(m.git_wanted, None);
+        assert!(m.git.is_none());
+        assert!(m.git_diff.is_none());
+        assert!(!m.fs_opened.contains(&P));
+        assert!(m.pending_launch.is_none());
     }
 }

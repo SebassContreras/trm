@@ -312,8 +312,7 @@ impl CentrePanel {
         }
     }
 
-    fn footer_launchers(&self, active_tab: Option<TabId>, cx: &mut Context<Self>) -> Div {
-        let enabled = active_tab.is_some();
+    fn footer_launchers(&self, can_launch: bool, cx: &mut Context<Self>) -> Div {
         let launcher = |label: &'static str, cmd: Option<Vec<String>>| {
             let mut btn = div()
                 .flex_none()
@@ -322,30 +321,29 @@ impl CentrePanel {
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(BORDER_COLOR))
-                .bg(rgb(if enabled { BAR_COLOR } else { SIDEBAR_COLOR }))
+                .bg(rgb(if can_launch { BAR_COLOR } else { SIDEBAR_COLOR }))
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .text_color(rgb(if can_launch {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                }))
                 .child(format!("+ {label}"));
-            if enabled {
+            if can_launch {
                 btn = btn
                     .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
                     .cursor_pointer()
                     .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        this.handle.launch_bottom(cmd.clone());
-                        cx.notify();
-                    }),
-                );
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.launch_bottom(cmd.clone());
+                            cx.notify();
+                        }),
+                    );
             }
             btn
-        };
-        let hint = if enabled {
-            "Opens in a bottom row of the active tab"
-        } else {
-            "Open a tab to launch an agent or shell"
         };
         div()
             .flex_none()
@@ -361,14 +359,6 @@ impl CentrePanel {
             .child(launcher("claude", Some(vec!["claude".to_owned()])))
             .child(launcher("agy", Some(vec!["agy".to_owned()])))
             .child(launcher("shell", None))
-            .child(
-                div()
-                    .flex_1()
-                    .pl(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(hint),
-            )
     }
 }
 
@@ -856,7 +846,8 @@ impl Render for CentrePanel {
             .children(pane_elements)
             .children(divider_elements);
 
-        let footer = self.footer_launchers(active_tab, cx);
+        let can_launch = active_tab.is_some() || self.handle.read(|m| !m.projects.is_empty());
+        let footer = self.footer_launchers(can_launch, cx);
 
         div()
             .id("trm-centre")
