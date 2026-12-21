@@ -474,6 +474,179 @@ impl Store {
     }
 
     /// Adds a pane to `tab` and to its layout, atomically.
+    /// Captures all tabs, layouts, pane names, and (optionally) commands of `project`.
+    pub fn capture_project_template(
+        &self,
+        project: ProjectId,
+        include_commands: bool,
+    ) -> Result<trm_proto::WorkspaceTemplate, StoreError> {
+        let Some((_info, closed)) = self.project_record(project)? else {
+            return Err(StoreError::UnknownProject(project));
+        };
+        if closed {
+            return Err(StoreError::UnknownProject(project));
+        }
+        let tabs: Vec<TabInfo> = self
+            .tabs()?
+            .into_iter()
+            .filter(|t| t.project == project)
+            .collect();
+        let panes_by_id: std::collections::HashMap<SessionId, PaneRecord> = self
+            .panes()?
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
+
+        fn build_layout_template(
+            layout: &Layout,
+            panes: &std::collections::HashMap<SessionId, PaneRecord>,
+            include_commands: bool,
+        ) -> trm_proto::LayoutTemplate {
+            match layout {
+                Layout::Pane(id) => {
+                    let (name, command) = panes.get(id).map_or_else(
+                        || (format!("pane-{}", id.0), None),
+                        |p| {
+                            (
+                                p.name.clone(),
+                                if include_commands {
+                                    p.command.clone()
+                                } else {
+                                    None
+                                },
+                            )
+                        },
+                    );
+                    trm_proto::LayoutTemplate::Pane(trm_proto::TemplatePane { name, command })
+                }
+                Layout::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                } => trm_proto::LayoutTemplate::Split {
+                    axis: *axis,
+                    ratio: *ratio,
+                    first: Box::new(build_layout_template(first, panes, include_commands)),
+                    second: Box::new(build_layout_template(second, panes, include_commands)),
+                },
+            }
+        }
+
+        let mut tab_templates = Vec::new();
+        for tab in tabs {
+            if let Some(layout) = &tab.layout {
+                tab_templates.push(trm_proto::TabTemplate {
+                    title: tab.title,
+                    layout: build_layout_template(layout, &panes_by_id, include_commands),
+                });
+            }
+        }
+        Ok(trm_proto::WorkspaceTemplate {
+            tabs: tab_templates,
+        })
+    }
+
+    /// Creates all tabs, panes, and layouts from `template` in a single SQLite transaction
+    /// without touching existing tabs of `project`.
+    pub fn apply_template(
+        &self,
+        project: ProjectId,
+        template: &trm_proto::WorkspaceTemplate,
+    ) -> Result<(Vec<TabInfo>, Vec<PaneRecord>), StoreError> {
+        let Some((info, closed)) = self.project_record(project)? else {
+            return Err(StoreError::UnknownProject(project));
+        };
+        if closed {
+            return Err(StoreError::UnknownProject(project));
+        }
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let highest = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM panes", [], |row| {
+            uid(row, 0)
+        })?;
+        let mut next_pane_id = highest.max(self.last_pane.load(Ordering::Relaxed)) + 1;
+
+        fn insert_template_layout(
+            tx: &Transaction<'_>,
+            tab: TabId,
+            root: &str,
+            tmpl: &trm_proto::LayoutTemplate,
+            next_id: &mut u64,
+            records: &mut Vec<PaneRecord>,
+        ) -> Result<Layout, StoreError> {
+            match tmpl {
+                trm_proto::LayoutTemplate::Pane(tp) => {
+                    let id = SessionId(*next_id);
+                    *next_id += 1;
+                    let encoded_command = tp
+                        .command
+                        .as_ref()
+                        .map(postcard::to_allocvec)
+                        .transpose()?;
+                    tx.execute(
+                        "INSERT INTO panes (id, tab_id, name, command) VALUES (?1, ?2, ?3, ?4)",
+                        params![sql(id.0), sql(tab.0), tp.name, encoded_command],
+                    )?;
+                    records.push(PaneRecord {
+                        id,
+                        tab,
+                        name: tp.name.clone(),
+                        root: root.to_owned(),
+                        command: tp.command.clone(),
+                    });
+                    Ok(Layout::Pane(id))
+                }
+                trm_proto::LayoutTemplate::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    let first = insert_template_layout(tx, tab, root, first, next_id, records)?;
+                    let second = insert_template_layout(tx, tab, root, second, next_id, records)?;
+                    Ok(Layout::Split {
+                        axis: *axis,
+                        ratio: *ratio,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    })
+                }
+            }
+        }
+
+        let mut created_tabs = Vec::new();
+        let mut created_panes = Vec::new();
+
+        for tab_tmpl in &template.tabs {
+            tx.execute(
+                "INSERT INTO tabs (project_id, title) VALUES (?1, ?2)",
+                params![sql(project.0), tab_tmpl.title],
+            )?;
+            let tab_id = TabId(row_id(tx.last_insert_rowid()));
+            let layout = insert_template_layout(
+                &tx,
+                tab_id,
+                &info.root,
+                &tab_tmpl.layout,
+                &mut next_pane_id,
+                &mut created_panes,
+            )?;
+            store_layout(&tx, tab_id, Some(&layout))?;
+            created_tabs.push(TabInfo {
+                id: tab_id,
+                project,
+                title: tab_tmpl.title.clone(),
+                layout: Some(layout),
+            });
+        }
+
+        tx.commit()?;
+        self.last_pane.store(next_pane_id - 1, Ordering::Relaxed);
+        Ok((created_tabs, created_panes))
+    }
+
     pub fn create_pane(
         &self,
         tab: TabId,

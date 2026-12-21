@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
-use trm_proto::ProjectId;
+use trm_proto::{ProjectId, WorkbenchScope};
 
 use super::{catalogue::PROJECTS_PANEL_NAME, small_button};
 use crate::{
@@ -43,6 +43,12 @@ enum LifecycleConfirm {
         root: String,
         folder_name: String,
         typed: String,
+    },
+    SaveTemplate {
+        project: ProjectId,
+        name: String,
+        scope: WorkbenchScope,
+        include_commands: bool,
     },
 }
 
@@ -231,6 +237,8 @@ impl Render for ProjectsPanel {
                         let close_name = name.clone();
                         let remove_name = name.clone();
                         let trash_name = name.clone();
+                        let tmpl_global_name = name.clone();
+                        let tmpl_proj_name = name.clone();
                         let folder_name = std::path::Path::new(&root)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -292,6 +300,54 @@ impl Render for ProjectsPanel {
                                                     tabs,
                                                     panes,
                                                     crons,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                        .cursor_pointer()
+                                        .child("Save as global template…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.menu_project = None;
+                                                this.confirm = Some(LifecycleConfirm::SaveTemplate {
+                                                    project: id,
+                                                    name: tmpl_global_name.clone(),
+                                                    scope: WorkbenchScope::Global,
+                                                    include_commands: false,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                        .cursor_pointer()
+                                        .child("Save as project template…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.menu_project = None;
+                                                this.confirm = Some(LifecycleConfirm::SaveTemplate {
+                                                    project: id,
+                                                    name: tmpl_proj_name.clone(),
+                                                    scope: WorkbenchScope::Project(id),
+                                                    include_commands: false,
                                                 });
                                                 cx.notify();
                                             }),
@@ -556,6 +612,126 @@ impl Render for ProjectsPanel {
                             .child(action_btn),
                     )
             }
+            LifecycleConfirm::SaveTemplate {
+                project,
+                name,
+                scope,
+                include_commands,
+            } => {
+                let project = *project;
+                let scope = *scope;
+                let include = *include_commands;
+                let scope_label = match scope {
+                    WorkbenchScope::Global => "global template",
+                    WorkbenchScope::Project(_) => "project template",
+                };
+                div()
+                    .mx(px(8.0))
+                    .my(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BAR_COLOR))
+                    .border_1()
+                    .border_color(rgb(FOCUS_COLOR))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Save “{name}” as {scope_label}?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child("Only launcher/template commands can be captured (shell-typed commands return as plain shells). Off by default in case arguments hold secrets."),
+                    )
+                    .child(
+                        small_button(if include {
+                            "[x] Capture launcher commands"
+                        } else {
+                            "[ ] Capture launcher commands"
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(LifecycleConfirm::SaveTemplate {
+                                    include_commands, ..
+                                }) = &mut this.confirm
+                                {
+                                    *include_commands = !*include_commands;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(small_button("Cancel").on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(FOCUS_COLOR))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("Save template")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                            this.handle.save_template(scope, project, include);
+                                            this.confirm = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+            }
+        });
+
+        let (apply_template, has_global_template) = self.handle.read(|m| {
+            (
+                m.apply_global_template_on_add,
+                m.global_template.is_some(),
+            )
+        });
+        let template_opt_in = has_global_template.then(|| {
+            div()
+                .flex_none()
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(rgb(BORDER_COLOR))
+                .child(
+                    small_button(if apply_template {
+                        "[x] Apply global template on + add"
+                    } else {
+                        "[ ] Apply global template on + add"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.set_apply_global_template(!apply_template);
+                            cx.notify();
+                        }),
+                    ),
+                )
         });
 
         div()
@@ -568,6 +744,7 @@ impl Render for ProjectsPanel {
             .flex()
             .flex_col()
             .bg(rgb(SIDEBAR_COLOR))
+            .children(template_opt_in)
             .children(confirm_box)
             .children(body)
     }

@@ -979,6 +979,26 @@ impl Sessions {
         Ok((session, pump))
     }
 
+    /// Starts a newly inserted `PaneRecord` (used by `ApplyTemplate`).
+    pub fn start_template_pane(
+        self: &Arc<Self>,
+        record: &PaneRecord,
+        cols: u16,
+        rows: u16,
+        subscriber: Option<(u64, SyncSender<ServerMessage>)>,
+    ) -> Result<PaneInfo, ProtocolError> {
+        let mut map = lock(&self.map);
+        let (session, pump) = self.start(record, cols, rows, subscriber)?;
+        map.insert(record.id, Arc::clone(&session));
+        pump.spawn();
+        Ok(PaneInfo {
+            id: record.id,
+            tab: record.tab,
+            name: record.name.clone(),
+            running: true,
+        })
+    }
+
     /// The shell ended by itself or was closed: the pane is gone unless `CloseProject`
     /// asked to preserve its row for reopen.
     fn finished(&self, id: SessionId) {

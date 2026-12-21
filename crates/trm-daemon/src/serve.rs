@@ -352,6 +352,22 @@ fn serve_requests(
             ClientMessage::SetWorkbenchLayout { scope, json } => {
                 reply(queue, set_workbench_layout(sessions, scope, json))?;
             }
+            ClientMessage::SaveTemplate {
+                scope,
+                from,
+                include_commands,
+            } => {
+                let res = save_template(sessions, scope, from, include_commands);
+                reply(queue, res)?;
+            }
+            ClientMessage::GetTemplate { scope } => {
+                let res = get_template(sessions, scope);
+                reply(queue, res)?;
+            }
+            ClientMessage::ApplyTemplate { project, scope } => {
+                let res = apply_template(sessions, project, scope, connection, queue);
+                reply(queue, res)?;
+            }
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
                     .and_then(|()| check_root(&root))
@@ -841,6 +857,117 @@ fn delete_project_folder(
     })?;
     sessions.forget_removed_project_root(project);
     Ok(())
+}
+
+fn template_setting_key(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+) -> Result<String, ProtocolError> {
+    match scope {
+        trm_proto::WorkbenchScope::Global => Ok("template.global".to_owned()),
+        trm_proto::WorkbenchScope::Project(project) => {
+            if !sessions.store().project_exists(project)? {
+                return Err(ProtocolError::UnknownProject { project });
+            }
+            Ok(format!("template.project.{}", project.0))
+        }
+    }
+}
+
+fn save_template(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+    from: ProjectId,
+    include_commands: bool,
+) -> Result<ServerMessage, ProtocolError> {
+    let key = template_setting_key(sessions, scope)?;
+    let template = sessions
+        .store()
+        .capture_project_template(from, include_commands)?;
+    template
+        .validate()
+        .map_err(|reason| ProtocolError::InvalidTemplate { reason })?;
+    let json = serde_json::to_string(&template).map_err(|e| ProtocolError::InvalidTemplate {
+        reason: e.to_string(),
+    })?;
+    if json.len() > trm_proto::MAX_TEMPLATE_BYTES {
+        return Err(ProtocolError::InvalidTemplate {
+            reason: format!(
+                "template exceeds {} byte limit",
+                trm_proto::MAX_TEMPLATE_BYTES
+            ),
+        });
+    }
+    sessions.store().set_setting(&key, &json)?;
+    Ok(ServerMessage::TemplateSaved { scope, template })
+}
+
+fn get_template(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+) -> Result<ServerMessage, ProtocolError> {
+    let key = template_setting_key(sessions, scope)?;
+    let raw = sessions.store().setting(&key)?;
+    let template = match raw {
+        Some(json) => {
+            let parsed: trm_proto::WorkspaceTemplate =
+                serde_json::from_str(&json).map_err(|e| ProtocolError::InvalidTemplate {
+                    reason: format!("corrupt template: {e}"),
+                })?;
+            parsed
+                .validate()
+                .map_err(|reason| ProtocolError::InvalidTemplate { reason })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    Ok(ServerMessage::Template { scope, template })
+}
+
+fn apply_template(
+    sessions: &Arc<Sessions>,
+    project: ProjectId,
+    scope: trm_proto::WorkbenchScope,
+    connection: u64,
+    queue: &SyncSender<ServerMessage>,
+) -> Result<ServerMessage, ProtocolError> {
+    let key = template_setting_key(sessions, scope)?;
+    let Some(raw) = sessions.store().setting(&key)? else {
+        return Err(ProtocolError::TemplateNotFound);
+    };
+    let template: trm_proto::WorkspaceTemplate =
+        serde_json::from_str(&raw).map_err(|e| ProtocolError::InvalidTemplate {
+            reason: format!("corrupt template: {e}"),
+        })?;
+    template
+        .validate()
+        .map_err(|reason| ProtocolError::InvalidTemplate { reason })?;
+
+    let (tabs, records) = sessions.store().apply_template(project, &template)?;
+    let mut panes = Vec::with_capacity(records.len());
+    for record in &records {
+        match sessions.start_template_pane(record, 80, 24, Some((connection, queue.clone()))) {
+            Ok(info) => panes.push(info),
+            Err(e) => {
+                let _ = queue.try_send(ServerMessage::LaunchFailed {
+                    session: record.id,
+                    exit_code: None,
+                    tail: e.to_string(),
+                });
+                panes.push(PaneInfo {
+                    id: record.id,
+                    tab: record.tab,
+                    name: record.name.clone(),
+                    running: false,
+                });
+            }
+        }
+    }
+    Ok(ServerMessage::TemplateApplied {
+        project,
+        tabs,
+        panes,
+    })
 }
 
 /// Validates that `root` is safe to move to the trash:

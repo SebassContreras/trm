@@ -28,7 +28,7 @@ use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
     CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo, ProjectId,
     ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
-    WorkbenchScope, read_frame, write_frame,
+    WorkbenchScope, WorkspaceTemplate, read_frame, write_frame,
 };
 
 use crate::{
@@ -185,6 +185,12 @@ pub struct Model {
     pub workbench_projects: HashMap<ProjectId, Option<String>>,
     /// Monotonically incremented whenever a workbench layout response arrives.
     pub workbench_layout_revision: u64,
+    /// Saved global workspace template, if any.
+    pub global_template: Option<WorkspaceTemplate>,
+    /// Whether adding a new project folder automatically applies `global_template`.
+    pub apply_global_template_on_add: bool,
+    /// Pending project root waiting for `ProjectCreated` to auto-apply the global template.
+    pending_template_for_root: Option<String>,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -236,6 +242,9 @@ impl Model {
             workbench_global: None,
             workbench_projects: HashMap::new(),
             workbench_layout_revision: 0,
+            global_template: None,
+            apply_global_template_on_add: false,
+            pending_template_for_root: None,
         }
     }
 
@@ -548,8 +557,30 @@ impl Handle {
     /// Creates a project rooted at the WSL directory `root`, named after its last component.
     /// The daemon validates the path; the new project gets a first tab and shell.
     pub fn new_project(&self, name: String, root: String) {
+        let apply = lock(&self.shared.model).apply_global_template_on_add;
+        if apply {
+            lock(&self.shared.model).pending_template_for_root = Some(root.clone());
+        }
         self.shared
             .post(ClientMessage::CreateProject { name, root });
+    }
+
+    pub fn set_apply_global_template(&self, enabled: bool) {
+        lock(&self.shared.model).apply_global_template_on_add = enabled;
+        self.shared.touch();
+    }
+
+    pub fn save_template(&self, scope: WorkbenchScope, from: ProjectId, include_commands: bool) {
+        self.shared.post(ClientMessage::SaveTemplate {
+            scope,
+            from,
+            include_commands,
+        });
+    }
+
+    pub fn apply_template(&self, project: ProjectId, scope: WorkbenchScope) {
+        self.shared
+            .post(ClientMessage::ApplyTemplate { project, scope });
     }
 
     /// Requests the saved workbench layout for `project` if not yet cached.
@@ -1144,6 +1175,19 @@ impl Shared {
             ServerMessage::ProjectFolderDeleted { .. } => {
                 lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
             }
+            ServerMessage::TemplateSaved { scope, template } => {
+                let mut model = lock(&self.model);
+                if scope == WorkbenchScope::Global {
+                    model.global_template = Some(template);
+                }
+                model.notice = Some("Saved workspace template.".to_owned());
+            }
+            ServerMessage::Template { scope, template } => {
+                if scope == WorkbenchScope::Global {
+                    lock(&self.model).global_template = template;
+                }
+            }
+            ServerMessage::TemplateApplied { .. } => {}
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(Box::new(other))),
@@ -1157,6 +1201,9 @@ impl Shared {
         self.post(ClientMessage::ListTabs);
         self.post(ClientMessage::ListPanes);
         self.post(ClientMessage::GetWorkbenchLayout {
+            scope: WorkbenchScope::Global,
+        });
+        self.post(ClientMessage::GetTemplate {
             scope: WorkbenchScope::Global,
         });
         self.post(ClientMessage::ListCronJobs);
@@ -1180,12 +1227,24 @@ impl Shared {
             ServerMessage::Projects { projects } => lock(&self.model).projects = projects,
             ServerMessage::ProjectCreated { project } => {
                 let id = project.id;
-                lock(&self.model).projects.push(project);
-                // A project is useless without a tab; its first pane follows `TabCreated`.
-                self.post(ClientMessage::CreateTab {
-                    project: id,
-                    title: "main".to_owned(),
-                });
+                let apply_template = {
+                    let mut model = lock(&self.model);
+                    model.projects.push(project);
+                    model.pending_template_for_root.take().is_some()
+                        && model.global_template.is_some()
+                };
+                if apply_template {
+                    self.post(ClientMessage::ApplyTemplate {
+                        project: id,
+                        scope: WorkbenchScope::Global,
+                    });
+                } else {
+                    // A project is useless without a tab; its first pane follows `TabCreated`.
+                    self.post(ClientMessage::CreateTab {
+                        project: id,
+                        title: "main".to_owned(),
+                    });
+                }
             }
             ServerMessage::Tabs { tabs } => {
                 lock(&self.model).replace_tabs(tabs);
@@ -1520,6 +1579,32 @@ impl Shared {
             }
             ServerMessage::ProjectFolderDeleted { .. } => {
                 lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
+            }
+            ServerMessage::TemplateSaved { scope, template } => {
+                let mut model = lock(&self.model);
+                if scope == WorkbenchScope::Global {
+                    model.global_template = Some(template);
+                }
+                model.notice = Some("Saved workspace template.".to_owned());
+            }
+            ServerMessage::Template { scope, template } => {
+                if scope == WorkbenchScope::Global {
+                    lock(&self.model).global_template = template;
+                }
+            }
+            ServerMessage::TemplateApplied { tabs, panes, .. } => {
+                let first_tab = tabs.first().map(|t| t.id);
+                {
+                    let mut model = lock(&self.model);
+                    model.tabs.extend(tabs);
+                    if let Some(tab) = first_tab {
+                        model.active_tab = Some(tab);
+                    }
+                    model.notice = Some("Applied workspace template.".to_owned());
+                }
+                for pane in panes {
+                    self.add_pane(sync, pane, self.default_size.0, self.default_size.1);
+                }
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }

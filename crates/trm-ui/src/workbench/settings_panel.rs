@@ -85,13 +85,15 @@ impl Focusable for SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_project, timezone, has_project_override) = self.handle.read(|m| {
-            let proj = m.active_project();
-            let has_override = proj
-                .and_then(|id| m.workbench_projects.get(&id))
-                .is_some_and(Option::is_some);
-            (proj, m.timezone.clone(), has_override)
-        });
+        let (active_project, timezone, has_project_override, global_template_tabs) =
+            self.handle.read(|m| {
+                let proj = m.active_project();
+                let has_override = proj
+                    .and_then(|id| m.workbench_projects.get(&id))
+                    .is_some_and(Option::is_some);
+                let tmpl_tabs = m.global_template.as_ref().map(|t| t.tabs.len());
+                (proj, m.timezone.clone(), has_override, tmpl_tabs)
+            });
         let unsaved = self.layout_dirty.get();
 
         let heading = |text: &'static str| {
@@ -239,6 +241,37 @@ impl Render for SettingsPanel {
                             cx.notify();
                         }),
                     )),
+            )
+            .child(heading("WORKSPACE TEMPLATES"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .py(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(match global_template_tabs {
+                                Some(n) => format!("Global template: {n} tab(s)"),
+                                None => "Global template: none saved".to_owned(),
+                            }),
+                    )
+                    .children(
+                        active_project
+                            .filter(|_| global_template_tabs.is_some())
+                            .map(|project| {
+                                small_button("Apply to active project").on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        this.handle.apply_template(project, WorkbenchScope::Global);
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                    ),
             )
             .child(heading("KEYBOARD SHORTCUTS (READ-ONLY)"))
             .children(shortcut_rows)

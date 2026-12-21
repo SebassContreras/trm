@@ -33,6 +33,12 @@ pub const MAX_CRON_RUNS: u32 = 200;
 /// Maximum byte size of a persisted workbench layout JSON document.
 pub const MAX_WORKBENCH_LAYOUT_BYTES: usize = 256 * 1024;
 
+/// Maximum tabs in a saved workspace template.
+pub const MAX_TEMPLATE_TABS: usize = 32;
+
+/// Maximum byte size of a serialized workspace template.
+pub const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
+
 /// Most scrollback lines `ReadScreen` can return.
 pub const MAX_SCREEN_HISTORY: u32 = 10_000;
 
@@ -224,6 +230,84 @@ pub const MAX_LAYOUT_DEPTH: usize = 16;
 
 /// Size of the first child of a split, in thousandths of the whole.
 pub const MAX_SPLIT_RATIO: u16 = 999;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatePane {
+    pub name: String,
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutTemplate {
+    Pane(TemplatePane),
+    Split {
+        axis: SplitAxis,
+        ratio: u16,
+        first: Box<LayoutTemplate>,
+        second: Box<LayoutTemplate>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabTemplate {
+    pub title: String,
+    pub layout: LayoutTemplate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTemplate {
+    pub tabs: Vec<TabTemplate>,
+}
+
+impl LayoutTemplate {
+    pub fn validate(&self, depth: usize) -> Result<usize, String> {
+        if depth > MAX_LAYOUT_DEPTH {
+            return Err(format!("template layout exceeds depth {MAX_LAYOUT_DEPTH}"));
+        }
+        match self {
+            LayoutTemplate::Pane(p) => {
+                if p.name.is_empty() || p.name.len() > MAX_NAME_LEN {
+                    return Err("template pane name is invalid".to_owned());
+                }
+                if let Some(cmd) = &p.command
+                    && (cmd.is_empty() || cmd[0].is_empty())
+                {
+                    return Err("template pane command cannot be empty".to_owned());
+                }
+                Ok(1)
+            }
+            LayoutTemplate::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *ratio == 0 || *ratio > MAX_SPLIT_RATIO {
+                    return Err(format!("invalid split ratio {ratio}"));
+                }
+                Ok(first.validate(depth + 1)? + second.validate(depth + 1)?)
+            }
+        }
+    }
+}
+
+impl WorkspaceTemplate {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tabs.is_empty() {
+            return Err("template must have at least one tab".to_owned());
+        }
+        if self.tabs.len() > MAX_TEMPLATE_TABS {
+            return Err(format!("template exceeds {MAX_TEMPLATE_TABS} tabs"));
+        }
+        for tab in &self.tabs {
+            if tab.title.is_empty() || tab.title.len() > MAX_NAME_LEN {
+                return Err("template tab title is invalid".to_owned());
+            }
+            tab.layout.validate(0)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MoveEdge {
@@ -670,6 +754,21 @@ pub enum ClientMessage {
     DeleteProjectFolder {
         project: ProjectId,
     },
+    /// Captures `from` project's tabs/panes/layouts into a global or project template.
+    SaveTemplate {
+        scope: WorkbenchScope,
+        from: ProjectId,
+        include_commands: bool,
+    },
+    /// Fetches the saved template for `scope`, if any.
+    GetTemplate {
+        scope: WorkbenchScope,
+    },
+    /// Applies a saved template to `project` (adds its tabs and panes without replacing existing ones).
+    ApplyTemplate {
+        project: ProjectId,
+        scope: WorkbenchScope,
+    },
 }
 
 /// Scope of a persisted workbench layout.
@@ -922,6 +1021,22 @@ pub enum ServerMessage {
     ProjectFolderDeleted {
         project: ProjectId,
     },
+    /// Answer to `SaveTemplate`.
+    TemplateSaved {
+        scope: WorkbenchScope,
+        template: WorkspaceTemplate,
+    },
+    /// Answer to `GetTemplate`.
+    Template {
+        scope: WorkbenchScope,
+        template: Option<WorkspaceTemplate>,
+    },
+    /// Answer to `ApplyTemplate`.
+    TemplateApplied {
+        project: ProjectId,
+        tabs: Vec<TabInfo>,
+        panes: Vec<PaneInfo>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -990,6 +1105,10 @@ pub enum ProtocolError {
     ProjectHasRunningProcesses { project: ProjectId },
     #[error("global cron jobs only run in background mode")]
     GlobalCronCannotUsePane,
+    #[error("invalid template: {reason}")]
+    InvalidTemplate { reason: String },
+    #[error("no template saved for that scope")]
+    TemplateNotFound,
 }
 
 #[derive(Debug, thiserror::Error)]
