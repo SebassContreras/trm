@@ -172,7 +172,9 @@ impl Store {
         let conn = self.conn();
         let mut statement = conn.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM cron_jobs
-             WHERE enabled = 1 AND next_run IS NOT NULL AND next_run <= ?1 ORDER BY next_run, id"
+             WHERE enabled = 1 AND next_run IS NOT NULL AND next_run <= ?1
+               AND EXISTS (SELECT 1 FROM projects WHERE projects.id = cron_jobs.project_id AND projects.closed = 0)
+             ORDER BY next_run, id"
         ))?;
         let rows = statement.query_map([sql(now)], job_row)?;
         Ok(rows.collect::<Result<_, _>>()?)

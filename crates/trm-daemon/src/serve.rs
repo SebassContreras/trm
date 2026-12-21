@@ -20,7 +20,7 @@ use trm_proto::{
 };
 
 use crate::{
-    cron::{self, NewJob, schedule},
+    cron::{self, CronRegistry, NewJob, schedule},
     error::{ConnectionError, ServeError},
     files, git,
     paths::ensure_private_parent,
@@ -266,11 +266,48 @@ fn serve_requests(
                 }),
             )?,
             ClientMessage::CloseTab { tab } => {
+                let project = sessions
+                    .store()
+                    .project_of_tab(tab)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.id);
                 let closed = sessions.close_tab(tab, report_survivors(queue));
                 if let Ok(panes) = &closed {
                     attached.retain(|s| !panes.contains(&s.id()));
+                    if let Some(project) = project
+                        && sessions.store().project_tab_count(project).ok() == Some(0)
+                    {
+                        let _ = sessions.close_project(project, report_survivors(queue));
+                        let _ = cron.kill_project_runs(project);
+                    }
                 }
                 reply(queue, closed.map(|_| ServerMessage::TabClosed { tab }))?;
+            }
+            ClientMessage::CloseProject { project } => {
+                let closed = sessions
+                    .close_project(project, report_survivors(queue))
+                    .and_then(|panes| {
+                        attached.retain(|s| !panes.contains(&s.id()));
+                        cron.kill_project_runs(project)?;
+                        Ok(ServerMessage::ProjectClosed { project })
+                    });
+                reply(queue, closed)?;
+            }
+            ClientMessage::RemoveProject { project } => {
+                let removed = sessions
+                    .remove_project(project, report_survivors(queue))
+                    .and_then(|panes| {
+                        attached.retain(|s| !panes.contains(&s.id()));
+                        cron.kill_project_runs(project)?;
+                        Ok(ServerMessage::ProjectRemoved { project })
+                    });
+                reply(queue, removed)?;
+            }
+            ClientMessage::DeleteProjectFolder { project } => {
+                let deleted = delete_project_folder(sessions, cron, project)
+                    .map(|()| ServerMessage::ProjectFolderDeleted { project });
+                reply(queue, deleted)?;
             }
             ClientMessage::ListProcesses => reply(
                 queue,
@@ -318,7 +355,17 @@ fn serve_requests(
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
                     .and_then(|()| check_root(&root))
-                    .and_then(|()| Ok(sessions.store().create_project(&name, &root)?))
+                    .and_then(|()| {
+                        let (project, reopened) =
+                            sessions.store().open_or_create_project(&name, &root)?;
+                        if reopened {
+                            cron::reschedule_project(sessions, project.id)?;
+                            if sessions.store().project_tab_count(project.id)? == 0 {
+                                sessions.store().create_tab(project.id, "main")?;
+                            }
+                        }
+                        Ok(project)
+                    })
                     .map(|project| ServerMessage::ProjectCreated { project });
                 reply(queue, created)?;
             }
@@ -733,4 +780,114 @@ fn set_workbench_layout(
         }
     }
     Ok(ServerMessage::WorkbenchLayout { scope, json })
+}
+
+fn delete_project_folder(
+    sessions: &Sessions,
+    cron: &CronRegistry,
+    project: ProjectId,
+) -> Result<(), ProtocolError> {
+    let root = match sessions.store().project_record(project)? {
+        Some((_info, false)) => {
+            return Err(ProtocolError::UnsafeFolderDelete {
+                reason: "close or remove the project before deleting its folder".to_owned(),
+            });
+        }
+        Some((info, true)) => {
+            if sessions.has_live_sessions_for(project)? || cron.has_running_for(project) {
+                return Err(ProtocolError::ProjectHasRunningProcesses { project });
+            }
+            info.root
+        }
+        None => match sessions.removed_project_root(project) {
+            Some(root) => {
+                if cron.has_running_for(project) {
+                    return Err(ProtocolError::ProjectHasRunningProcesses { project });
+                }
+                root
+            }
+            None => return Err(ProtocolError::UnknownProject { project }),
+        },
+    };
+
+    let all_projects = sessions.store().all_projects()?;
+    let home = std::env::var_os("HOME");
+    let canonical = validate_folder_delete_target(&root, project, &all_projects, home.as_deref())?;
+    trash::delete(&canonical).map_err(|e| ProtocolError::TrashFailed {
+        reason: e.to_string(),
+    })?;
+    sessions.forget_removed_project_root(project);
+    Ok(())
+}
+
+/// Validates that `root` is safe to move to the trash:
+/// - non-empty, absolute, no `..` components, not a symlink
+/// - canonical path matches `root` (no symlink escape)
+/// - not `/`, not `$HOME`, not an ancestor of `$HOME`
+/// - does not contain any other registered project's root
+pub(crate) fn validate_folder_delete_target(
+    root: &str,
+    project: ProjectId,
+    all_projects: &[(trm_proto::ProjectInfo, bool)],
+    home: Option<&std::ffi::OsStr>,
+) -> Result<std::path::PathBuf, ProtocolError> {
+    use std::path::Component;
+
+    let path = Path::new(root);
+    if root.is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ProtocolError::UnsafeFolderDelete {
+            reason: format!("invalid project path {root:?}"),
+        });
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|e| ProtocolError::UnsafeFolderDelete {
+        reason: format!("cannot inspect {root:?}: {e}"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ProtocolError::UnsafeFolderDelete {
+            reason: format!("{root:?} must be a real directory, not a symlink"),
+        });
+    }
+
+    let canonical = fs::canonicalize(path).map_err(|e| ProtocolError::UnsafeFolderDelete {
+        reason: format!("cannot canonicalize {root:?}: {e}"),
+    })?;
+    if canonical != path {
+        return Err(ProtocolError::UnsafeFolderDelete {
+            reason: format!("{root:?} resolves to {canonical:?}; symlinked ancestors are refused"),
+        });
+    }
+    if canonical == Path::new("/") {
+        return Err(ProtocolError::UnsafeFolderDelete {
+            reason: "refusing to delete the filesystem root /".to_owned(),
+        });
+    }
+    if let Some(home_raw) = home
+        && let Ok(home_canon) = fs::canonicalize(Path::new(home_raw))
+        && (canonical == home_canon || home_canon.starts_with(&canonical))
+    {
+        return Err(ProtocolError::UnsafeFolderDelete {
+            reason: "refusing to delete $HOME or an ancestor of $HOME".to_owned(),
+        });
+    }
+
+    for (other, _) in all_projects {
+        if other.id == project {
+            continue;
+        }
+        let other_canon = fs::canonicalize(&other.root).unwrap_or_else(|_| Path::new(&other.root).to_path_buf());
+        if other_canon.starts_with(&canonical) {
+            return Err(ProtocolError::UnsafeFolderDelete {
+                reason: format!(
+                    "directory contains another registered project ({:?} at {:?})",
+                    other.name, other.root
+                ),
+            });
+        }
+    }
+
+    Ok(canonical)
 }

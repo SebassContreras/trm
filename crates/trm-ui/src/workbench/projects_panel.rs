@@ -1,8 +1,8 @@
-//! Dockable Projects panel for the workbench left dock (movable to right/bottom).
+//! Dockable Projects panel with project lifecycle actions (close, remove, trash folder).
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    MouseDownEvent, Render, Window,
+    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Render, Window,
     component::{
         IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -14,15 +14,43 @@ use gpui_kit::{
 };
 use trm_proto::ProjectId;
 
-use super::catalogue::PROJECTS_PANEL_NAME;
+use super::{catalogue::PROJECTS_PANEL_NAME, small_button};
 use crate::{
-    SIDEBAR_COLOR, TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
+    BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR,
+    TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
     pick_project_folder_with_handle,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LifecycleConfirm {
+    Close {
+        project: ProjectId,
+        name: String,
+        tabs: usize,
+        panes: usize,
+        crons: usize,
+    },
+    Remove {
+        project: ProjectId,
+        name: String,
+        tabs: usize,
+        panes: usize,
+        crons: usize,
+    },
+    TrashFolder {
+        project: ProjectId,
+        name: String,
+        root: String,
+        folder_name: String,
+        typed: String,
+    },
+}
 
 pub struct ProjectsPanel {
     handle: Handle,
     focus: FocusHandle,
+    menu_project: Option<ProjectId>,
+    confirm: Option<LifecycleConfirm>,
 }
 
 impl ProjectsPanel {
@@ -30,16 +58,49 @@ impl ProjectsPanel {
         Self {
             handle,
             focus: cx.focus_handle(),
+            menu_project: None,
+            confirm: None,
         }
     }
 
-    fn project_choices(&self) -> Vec<(ProjectId, String)> {
+    fn project_choices(&self) -> Vec<(ProjectId, String, String)> {
         self.handle.read(|m| {
             m.projects
                 .iter()
-                .map(|p| (p.id, p.name.clone()))
+                .map(|p| (p.id, p.name.clone(), p.root.clone()))
                 .collect()
         })
+    }
+
+    fn on_confirm_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(confirm) = &mut self.confirm else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.confirm = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "backspace" => {
+                if let LifecycleConfirm::TrashFolder { typed, .. } = confirm {
+                    typed.pop();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            _ => {
+                if let LifecycleConfirm::TrashFolder { typed, .. } = confirm
+                    && !(keystroke.modifiers.control || keystroke.modifiers.alt)
+                    && let Some(ch) = keystroke.key_char.as_deref()
+                {
+                    typed.extend(ch.chars().filter(|c| !c.is_control()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }
     }
 }
 
@@ -106,14 +167,20 @@ impl Render for ProjectsPanel {
         } else {
             choices
                 .into_iter()
-                .map(|(id, name)| {
+                .map(|(id, name, root)| {
                     let active = active_project == Some(id);
-                    div()
+                    let menu_open = self.menu_project == Some(id);
+                    let (tabs, panes, crons) =
+                        self.handle.read(|m| m.project_destruction_counts(id));
+
+                    let row = div()
                         .flex_none()
                         .h(px(28.0))
                         .px(px(12.0))
                         .flex()
                         .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_size(px(13.0))
@@ -124,23 +191,384 @@ impl Render for ProjectsPanel {
                             SIDEBAR_COLOR
                         }))
                         .cursor_pointer()
-                        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name))
+                        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .h(px(20.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                                .child("⋯")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.menu_project = if this.menu_project == Some(id) {
+                                            None
+                                        } else {
+                                            Some(id)
+                                        };
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                this.menu_project = None;
                                 this.handle.select_project(id);
                                 cx.notify();
                             }),
-                        )
+                        );
+
+                    let mut container = div().flex_none().flex().flex_col().child(row);
+                    if menu_open {
+                        let close_name = name.clone();
+                        let remove_name = name.clone();
+                        let trash_name = name.clone();
+                        let folder_name = std::path::Path::new(&root)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone());
+
+                        container = container.child(
+                            div()
+                                .mx(px(8.0))
+                                .my(px(2.0))
+                                .py(px(4.0))
+                                .bg(rgb(BAR_COLOR))
+                                .border_1()
+                                .border_color(rgb(BORDER_COLOR))
+                                .rounded(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                        .cursor_pointer()
+                                        .child("Close project")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.menu_project = None;
+                                                this.confirm = Some(LifecycleConfirm::Close {
+                                                    project: id,
+                                                    name: close_name.clone(),
+                                                    tabs,
+                                                    panes,
+                                                    crons,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                        .cursor_pointer()
+                                        .child("Remove from trm…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.menu_project = None;
+                                                this.confirm = Some(LifecycleConfirm::Remove {
+                                                    project: id,
+                                                    name: remove_name.clone(),
+                                                    tabs,
+                                                    panes,
+                                                    crons,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(0xf87171))
+                                        .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                        .cursor_pointer()
+                                        .child("Move folder to trash…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.menu_project = None;
+                                                this.focus.focus(window, cx);
+                                                this.confirm = Some(LifecycleConfirm::TrashFolder {
+                                                    project: id,
+                                                    name: trash_name.clone(),
+                                                    root: root.clone(),
+                                                    folder_name: folder_name.clone(),
+                                                    typed: String::new(),
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        );
+                    }
+                    container
                 })
                 .collect()
         };
 
+        let confirm_box = self.confirm.as_ref().map(|confirm| match confirm {
+            LifecycleConfirm::Close {
+                project,
+                name,
+                tabs,
+                panes,
+                crons,
+            } => {
+                let project = *project;
+                div()
+                    .mx(px(8.0))
+                    .my(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BAR_COLOR))
+                    .border_1()
+                    .border_color(rgb(FOCUS_COLOR))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Close project “{name}”?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child(format!(
+                                "Ends {tabs} tab(s) and {panes} pane(s), pauses {crons} cron job(s). Data and folder are kept."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(small_button("Cancel").on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(FOCUS_COLOR))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("Close project")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                            this.handle.close_project(project);
+                                            this.confirm = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+            }
+            LifecycleConfirm::Remove {
+                project,
+                name,
+                tabs,
+                panes,
+                crons,
+            } => {
+                let project = *project;
+                div()
+                    .mx(px(8.0))
+                    .my(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BAR_COLOR))
+                    .border_1()
+                    .border_color(rgb(DANGER_COLOR))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Remove “{name}” from trm?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child(format!(
+                                "Permanently deletes {tabs} tab(s), {panes} pane(s), {crons} cron job(s), runs, and saved layout. Folder on disk stays."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(small_button("Cancel").on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .h(px(22.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(DANGER_COLOR))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("Remove from trm")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                            this.handle.remove_project(project);
+                                            this.confirm = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+            }
+            LifecycleConfirm::TrashFolder {
+                project,
+                name,
+                root,
+                folder_name,
+                typed,
+            } => {
+                let project = *project;
+                let matches = typed == folder_name;
+                let mut action_btn = div()
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(if matches { DANGER_COLOR } else { DIVIDER_COLOR }))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(if matches { 0xffffff } else { TEXT_COLOR }))
+                    .child("Move folder to trash");
+                if matches {
+                    action_btn = action_btn.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.handle.remove_project(project);
+                            this.handle.delete_project_folder(project);
+                            this.confirm = None;
+                            cx.notify();
+                        }),
+                    );
+                }
+                div()
+                    .mx(px(8.0))
+                    .my(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BAR_COLOR))
+                    .border_1()
+                    .border_color(rgb(DANGER_COLOR))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Move “{name}” folder to trash?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child(format!(
+                                "Removes project from trm and moves {root} to the trash (uses disk until emptied). Type “{folder_name}” to confirm:"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(SIDEBAR_COLOR))
+                            .border_1()
+                            .border_color(rgb(if matches { FOCUS_COLOR } else { BORDER_COLOR }))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(if typed.is_empty() {
+                                "type folder name…".to_owned()
+                            } else {
+                                typed.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(small_button("Cancel").on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_btn),
+                    )
+            }
+        });
+
         div()
+            .id("projects-panel")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.on_confirm_key(event, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(SIDEBAR_COLOR))
+            .children(confirm_box)
             .children(body)
     }
 }

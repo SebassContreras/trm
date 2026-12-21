@@ -27,8 +27,8 @@ use std::{
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use trm_proto::{
-    CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE, Placement, ProtocolError,
-    SessionId,
+    CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE, Placement, ProjectId,
+    ProtocolError, SessionId,
 };
 
 pub use store::NewJob;
@@ -72,6 +72,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct RunningCron {
+    project: ProjectId,
     marker: Marker,
     killed: Arc<AtomicBool>,
 }
@@ -98,6 +99,34 @@ impl CronRegistry {
             reason: e.to_string(),
         })?;
         Ok(())
+    }
+
+    /// Force-kills all running background cron runs for `project`.
+    pub fn kill_project_runs(&self, project: ProjectId) -> Result<(), ProtocolError> {
+        let markers: Vec<Marker> = {
+            let runs = lock(&self.runs);
+            runs.values()
+                .filter(|entry| entry.project == project)
+                .map(|entry| {
+                    entry.killed.store(true, Ordering::Release);
+                    entry.marker.clone()
+                })
+                .collect()
+        };
+        if markers.is_empty() {
+            return Ok(());
+        }
+        reaper::terminate_now(&markers).map_err(|e| ProtocolError::ProcessLookupFailed {
+            reason: e.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Returns whether any background cron run is active for `project`.
+    pub fn has_running_for(&self, project: ProjectId) -> bool {
+        lock(&self.runs)
+            .values()
+            .any(|entry| entry.project == project)
     }
 }
 
@@ -170,6 +199,18 @@ pub fn reschedule_daily(sessions: &Sessions) -> Result<(), StoreError> {
             Ok(schedule::Schedule::Daily { .. })
         );
         if job.enabled && daily {
+            advance(sessions, &job, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recomputes `next_run` from `now` for all enabled jobs of a reopened project so they
+/// do not fire all at once for time spent closed.
+pub fn reschedule_project(sessions: &Sessions, project: ProjectId) -> Result<(), StoreError> {
+    let now = unix_now();
+    for job in sessions.store().cron_jobs()? {
+        if job.project == project && job.enabled {
             advance(sessions, &job, now)?;
         }
     }
@@ -298,7 +339,11 @@ impl Scheduler {
 
     fn run_background(&self, job: &CronJobInfo, run: CronRunId) {
         let root = self.job_root(job);
-        let result = execute(&job.command, root.as_deref(), Some((run, &self.registry)));
+        let result = execute(
+            &job.command,
+            root.as_deref(),
+            Some((run, job.project, &self.registry)),
+        );
         let (status, exit_code, summary) = match result {
             Ok(done) => (done.status, done.exit_code, done.summary),
             Err(e) => (CronRunStatus::Failed, None, format!("could not run: {e}")),
@@ -342,7 +387,7 @@ struct Finished {
 fn execute(
     command: &str,
     root: Option<&str>,
-    tracked: Option<(CronRunId, &CronRegistry)>,
+    tracked: Option<(CronRunId, ProjectId, &CronRegistry)>,
 ) -> std::io::Result<Finished> {
     let token = reaper::new_token()?;
     let mut shell = Command::new(login_shell());
@@ -367,10 +412,11 @@ fn execute(
     }
     let mut child = shell.spawn()?;
     let killed = Arc::new(AtomicBool::new(false));
-    if let Some((run, registry)) = tracked {
+    if let Some((run, project, registry)) = tracked {
         lock(&registry.runs).insert(
             run,
             RunningCron {
+                project,
                 marker: Marker::new(&token, child.id()),
                 killed: Arc::clone(&killed),
             },
@@ -418,7 +464,7 @@ fn execute(
         }
         thread::sleep(Duration::from_millis(100));
     };
-    if let Some((run, registry)) = tracked {
+    if let Some((run, _, registry)) = tracked {
         lock(&registry.runs).remove(&run);
     }
     // The reader ends when the pipe closes; a job that left a background process holding it

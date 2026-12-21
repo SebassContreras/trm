@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -74,6 +74,10 @@ const MIGRATION_3: &str = "
 
 const MIGRATION_4: &str = "
     ALTER TABLE panes ADD COLUMN command BLOB;
+";
+
+const MIGRATION_5: &str = "
+    ALTER TABLE projects ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;
 ";
 
 const DEFAULT_PROJECT: &str = "default";
@@ -142,6 +146,11 @@ impl Store {
                 "BEGIN; {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
             ))?;
         }
+        if version < 5 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_5} PRAGMA user_version = 5; COMMIT;"
+            ))?;
+        }
         forget_closed_panes(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -196,33 +205,71 @@ impl Store {
     }
 
     pub fn create_project(&self, name: &str, root: &str) -> Result<ProjectInfo, StoreError> {
+        self.open_or_create_project(name, root).map(|(p, _)| p)
+    }
+
+    /// Creates a project, or reopens a previously closed project at the same canonical root.
+    /// Returns `(project, reopened)`.
+    pub fn open_or_create_project(
+        &self,
+        name: &str,
+        root: &str,
+    ) -> Result<(ProjectInfo, bool), StoreError> {
         let canonical = canonical_root(root);
         let conn = self.conn();
-        let mut statement = conn.prepare("SELECT name, root FROM projects")?;
+        let mut statement = conn.prepare("SELECT id, name, root, closed FROM projects")?;
         let existing = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                uid(row, 0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
         })?;
+        let mut reopen_id: Option<u64> = None;
         for row in existing {
-            let (existing_name, existing_root) = row?;
+            let (existing_id, existing_name, existing_root, closed) = row?;
             if canonical_root(&existing_root) == canonical {
-                return Err(StoreError::DuplicateProject(existing_name));
+                if !closed {
+                    return Err(StoreError::DuplicateProject(existing_name));
+                }
+                reopen_id = Some(existing_id);
+                break;
             }
         }
         drop(statement);
+        if let Some(id) = reopen_id {
+            conn.execute(
+                "UPDATE projects SET closed = 0, name = ?1 WHERE id = ?2",
+                params![name, sql(id)],
+            )?;
+            return Ok((
+                ProjectInfo {
+                    id: ProjectId(id),
+                    name: name.to_owned(),
+                    root: canonical,
+                },
+                true,
+            ));
+        }
         conn.execute(
-            "INSERT INTO projects (name, root) VALUES (?1, ?2)",
+            "INSERT INTO projects (name, root, closed) VALUES (?1, ?2, 0)",
             params![name, canonical],
         )?;
-        Ok(ProjectInfo {
-            id: ProjectId(row_id(conn.last_insert_rowid())),
-            name: name.to_owned(),
-            root: canonical,
-        })
+        Ok((
+            ProjectInfo {
+                id: ProjectId(row_id(conn.last_insert_rowid())),
+                name: name.to_owned(),
+                root: canonical,
+            },
+            false,
+        ))
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectInfo>, StoreError> {
         let conn = self.conn();
-        let mut statement = conn.prepare("SELECT id, name, root FROM projects ORDER BY id")?;
+        let mut statement =
+            conn.prepare("SELECT id, name, root FROM projects WHERE closed = 0 ORDER BY id")?;
         let rows = statement.query_map([], |row| {
             Ok(ProjectInfo {
                 id: ProjectId(uid(row, 0)?),
@@ -230,6 +277,91 @@ impl Store {
                 root: row.get(2)?,
             })
         })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// All projects in the database, including closed ones: `(info, closed)`.
+    pub fn all_projects(&self) -> Result<Vec<(ProjectInfo, bool)>, StoreError> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT id, name, root, closed FROM projects ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                ProjectInfo {
+                    id: ProjectId(uid(row, 0)?),
+                    name: row.get(1)?,
+                    root: row.get(2)?,
+                },
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn project_record(&self, id: ProjectId) -> Result<Option<(ProjectInfo, bool)>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, name, root, closed FROM projects WHERE id = ?1",
+                [sql(id.0)],
+                |row| {
+                    Ok((
+                        ProjectInfo {
+                            id: ProjectId(uid(row, 0)?),
+                            name: row.get(1)?,
+                            root: row.get(2)?,
+                        },
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn close_project(&self, id: ProjectId) -> Result<(), StoreError> {
+        let changed = self
+            .conn()
+            .execute("UPDATE projects SET closed = 1 WHERE id = ?1", [sql(id.0)])?;
+        if changed == 0 {
+            return Err(StoreError::UnknownProject(id));
+        }
+        Ok(())
+    }
+
+    pub fn remove_project(&self, id: ProjectId) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute("DELETE FROM projects WHERE id = ?1", [sql(id.0)])?;
+        if changed == 0 {
+            return Err(StoreError::UnknownProject(id));
+        }
+        conn.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2)",
+            params![
+                format!("workbench.project.{}", id.0),
+                format!("template.project.{}", id.0),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn project_tab_count(&self, id: ProjectId) -> Result<usize, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM tabs WHERE project_id = ?1",
+            [sql(id.0)],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    pub fn project_pane_ids(&self, id: ProjectId) -> Result<Vec<SessionId>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT panes.id FROM panes
+             JOIN tabs ON tabs.id = panes.tab_id
+             WHERE tabs.project_id = ?1
+             ORDER BY panes.id",
+        )?;
+        let rows = statement.query_map([sql(id.0)], |row| Ok(SessionId(uid(row, 0)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -257,8 +389,13 @@ impl Store {
 
     pub fn tabs(&self) -> Result<Vec<TabInfo>, StoreError> {
         let conn = self.conn();
-        let mut statement =
-            conn.prepare("SELECT id, project_id, title, layout FROM tabs ORDER BY id")?;
+        let mut statement = conn.prepare(
+            "SELECT tabs.id, tabs.project_id, tabs.title, tabs.layout
+             FROM tabs
+             JOIN projects ON projects.id = tabs.project_id
+             WHERE projects.closed = 0
+             ORDER BY tabs.id",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 uid(row, 0)?,
@@ -301,6 +438,7 @@ impl Store {
              FROM panes
              JOIN tabs ON tabs.id = panes.tab_id
              JOIN projects ON projects.id = tabs.project_id
+             WHERE projects.closed = 0
              ORDER BY panes.id",
         )?;
         let rows = statement.query_map([], pane_record)?;

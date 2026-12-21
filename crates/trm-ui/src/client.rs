@@ -283,6 +283,27 @@ impl Model {
             .or(self.empty_project)
     }
 
+    /// Returns `(tabs, panes, cron_jobs)` owned by `project` for destruction confirmations.
+    pub fn project_destruction_counts(&self, project: ProjectId) -> (usize, usize, usize) {
+        let tab_ids: HashSet<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.project == project)
+            .map(|t| t.id)
+            .collect();
+        let panes = self
+            .panes
+            .values()
+            .filter(|p| tab_ids.contains(&p.info.tab))
+            .count();
+        let crons = self
+            .cron_jobs
+            .iter()
+            .filter(|j| j.project == project)
+            .count();
+        (tab_ids.len(), panes, crons)
+    }
+
     /// The tabs of the active project, in creation order.
     pub fn visible_tabs(&self) -> Vec<&TabInfo> {
         let Some(project) = self.active_project() else {
@@ -553,6 +574,19 @@ impl Handle {
     pub fn reset_workbench_layout(&self, scope: WorkbenchScope) {
         self.shared
             .post(ClientMessage::SetWorkbenchLayout { scope, json: None });
+    }
+
+    pub fn close_project(&self, project: ProjectId) {
+        self.shared.post(ClientMessage::CloseProject { project });
+    }
+
+    pub fn remove_project(&self, project: ProjectId) {
+        self.shared.post(ClientMessage::RemoveProject { project });
+    }
+
+    pub fn delete_project_folder(&self, project: ProjectId) {
+        self.shared
+            .post(ClientMessage::DeleteProjectFolder { project });
     }
 
     pub fn resolve_windows_path(&self, path: String) {
@@ -1050,6 +1084,49 @@ impl Shared {
                 }
                 model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
             }
+            ServerMessage::ProjectClosed { project } => {
+                let mut model = lock(&self.model);
+                model.projects.retain(|p| p.id != project);
+                let removed_tabs: HashSet<TabId> = model
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project == project)
+                    .map(|t| t.id)
+                    .collect();
+                model.tabs.retain(|t| t.project != project);
+                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+                if model.empty_project == Some(project) {
+                    model.empty_project = model.projects.first().map(|p| p.id);
+                }
+                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
+                    model.active_tab = model.tabs.first().map(|t| t.id);
+                }
+                model.repair_selection();
+            }
+            ServerMessage::ProjectRemoved { project } => {
+                let mut model = lock(&self.model);
+                model.projects.retain(|p| p.id != project);
+                let removed_tabs: HashSet<TabId> = model
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project == project)
+                    .map(|t| t.id)
+                    .collect();
+                model.tabs.retain(|t| t.project != project);
+                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+                model.cron_jobs.retain(|j| j.project != project);
+                model.workbench_projects.remove(&project);
+                if model.empty_project == Some(project) {
+                    model.empty_project = model.projects.first().map(|p| p.id);
+                }
+                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
+                    model.active_tab = model.tabs.first().map(|t| t.id);
+                }
+                model.repair_selection();
+            }
+            ServerMessage::ProjectFolderDeleted { .. } => {
+                lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
+            }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
@@ -1383,6 +1460,49 @@ impl Shared {
                     }
                 }
                 model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
+            }
+            ServerMessage::ProjectClosed { project } => {
+                let mut model = lock(&self.model);
+                model.projects.retain(|p| p.id != project);
+                let removed_tabs: HashSet<TabId> = model
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project == project)
+                    .map(|t| t.id)
+                    .collect();
+                model.tabs.retain(|t| t.project != project);
+                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+                if model.empty_project == Some(project) {
+                    model.empty_project = model.projects.first().map(|p| p.id);
+                }
+                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
+                    model.active_tab = model.tabs.first().map(|t| t.id);
+                }
+                model.repair_selection();
+            }
+            ServerMessage::ProjectRemoved { project } => {
+                let mut model = lock(&self.model);
+                model.projects.retain(|p| p.id != project);
+                let removed_tabs: HashSet<TabId> = model
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project == project)
+                    .map(|t| t.id)
+                    .collect();
+                model.tabs.retain(|t| t.project != project);
+                model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+                model.cron_jobs.retain(|j| j.project != project);
+                model.workbench_projects.remove(&project);
+                if model.empty_project == Some(project) {
+                    model.empty_project = model.projects.first().map(|p| p.id);
+                }
+                if model.active_tab.is_some_and(|t| removed_tabs.contains(&t)) {
+                    model.active_tab = model.tabs.first().map(|t| t.id);
+                }
+                model.repair_selection();
+            }
+            ServerMessage::ProjectFolderDeleted { .. } => {
+                lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }

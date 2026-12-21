@@ -650,6 +650,18 @@ pub enum ClientMessage {
         scope: WorkbenchScope,
         json: Option<String>,
     },
+    /// Closes a project: kills its processes, hides it from `ListProjects`, keeps data & pauses crons.
+    CloseProject {
+        project: ProjectId,
+    },
+    /// Permanently removes a project's workspace data, crons, runs, and settings from trm.
+    RemoveProject {
+        project: ProjectId,
+    },
+    /// Moves a closed or removed project's directory to the OS trash after strict validation.
+    DeleteProjectFolder {
+        project: ProjectId,
+    },
 }
 
 /// Scope of a persisted workbench layout.
@@ -890,6 +902,18 @@ pub enum ServerMessage {
         scope: WorkbenchScope,
         json: Option<String>,
     },
+    /// Answer to `CloseProject`.
+    ProjectClosed {
+        project: ProjectId,
+    },
+    /// Answer to `RemoveProject`.
+    ProjectRemoved {
+        project: ProjectId,
+    },
+    /// Answer to `DeleteProjectFolder`.
+    ProjectFolderDeleted {
+        project: ProjectId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -950,6 +974,12 @@ pub enum ProtocolError {
     InvalidWindowsPath { path: String, reason: String },
     #[error("invalid workbench layout: {reason}")]
     InvalidWorkbenchLayout { reason: String },
+    #[error("refusing to delete folder: {reason}")]
+    UnsafeFolderDelete { reason: String },
+    #[error("could not move folder to trash: {reason}")]
+    TrashFailed { reason: String },
+    #[error("project {project:?} still has running processes")]
+    ProjectHasRunningProcesses { project: ProjectId },
 }
 
 #[derive(Debug, thiserror::Error)]

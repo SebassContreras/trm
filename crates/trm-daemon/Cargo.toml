@@ -17,6 +17,7 @@ postcard.workspace = true
 notify.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
+trash = "5"
 
 [dev-dependencies]
 tempfile.workspace = true

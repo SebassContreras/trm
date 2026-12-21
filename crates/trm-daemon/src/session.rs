@@ -8,7 +8,7 @@
 //! stalled client cannot slow the shell, the emulator or any other client.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::File,
     io::{self, Read, Write},
@@ -37,8 +37,8 @@ use rustix::{
 };
 use trm_proto::{
     AgentKind, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
-    PaneInfo, Placement, ProcessInfo, ProcessState, ProtocolError, ServerMessage, SessionId, TabId,
-    TabInfo,
+    PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError, ServerMessage,
+    SessionId, TabId, TabInfo,
 };
 
 use crate::{
@@ -426,6 +426,11 @@ pub struct Sessions {
     map: Mutex<HashMap<SessionId, Arc<Session>>>,
     /// Sessions already removed from `map` whose processes are still ending (or stuck).
     closing: Arc<Mutex<HashMap<SessionId, ClosingSession>>>,
+    /// Sessions ended by `CloseProject` whose SQLite pane rows must be kept for reopen.
+    preserve_rows: Mutex<HashSet<SessionId>>,
+    /// Canonical roots of projects removed via `RemoveProject`, so `DeleteProjectFolder`
+    /// can still locate and validate the directory afterwards.
+    removed_roots: Mutex<HashMap<ProjectId, String>>,
 }
 
 impl Sessions {
@@ -435,6 +440,8 @@ impl Sessions {
             socket,
             map: Mutex::new(HashMap::new()),
             closing: Arc::new(Mutex::new(HashMap::new())),
+            preserve_rows: Mutex::new(HashSet::new()),
+            removed_roots: Mutex::new(HashMap::new()),
         })
     }
 
@@ -577,6 +584,96 @@ impl Sessions {
     }
 
     /// Like [`Self::close_pane`], for a tab with all its panes. Returns the ids of the panes.
+    /// Closes `project`: marks it closed in SQLite first, preserves its pane rows,
+    /// and kills every live session belonging to it.
+    pub fn close_project(
+        &self,
+        project: ProjectId,
+        survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
+    ) -> Result<Vec<SessionId>, ProtocolError> {
+        // Persist closed=1 before killing so a crash mid-close never leaves half a project.
+        self.store.close_project(project)?;
+        let pane_ids = self.store.project_pane_ids(project)?;
+        let mut map = lock(&self.map);
+        let metas: HashMap<SessionId, (String, String, String)> = pane_ids
+            .iter()
+            .map(|id| (*id, self.session_names(*id)))
+            .collect();
+        let removed: Vec<(Arc<Session>, (String, String, String))> = {
+            let mut preserve = lock(&self.preserve_rows);
+            pane_ids
+                .iter()
+                .filter_map(|id| {
+                    let s = map.remove(id)?;
+                    preserve.insert(*id);
+                    let meta = metas.get(id).cloned().unwrap_or_default();
+                    Some((s, meta))
+                })
+                .collect()
+        };
+        drop(map);
+        self.begin_closing(&removed);
+        end_processes(
+            removed.into_iter().map(|(s, _)| s).collect(),
+            Arc::clone(&self.closing),
+            survived,
+        );
+        Ok(pane_ids)
+    }
+
+    /// Permanently removes `project` from SQLite after killing its live sessions.
+    pub fn remove_project(
+        &self,
+        project: ProjectId,
+        survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
+    ) -> Result<Vec<SessionId>, ProtocolError> {
+        let Some((info, _closed)) = self.store.project_record(project)? else {
+            return Err(ProtocolError::UnknownProject { project });
+        };
+        let pane_ids = self.store.project_pane_ids(project)?;
+        let mut map = lock(&self.map);
+        let metas: HashMap<SessionId, (String, String, String)> = pane_ids
+            .iter()
+            .map(|id| (*id, self.session_names(*id)))
+            .collect();
+        let removed: Vec<(Arc<Session>, (String, String, String))> = pane_ids
+            .iter()
+            .filter_map(|id| {
+                let s = map.remove(id)?;
+                let meta = metas.get(id).cloned().unwrap_or_default();
+                Some((s, meta))
+            })
+            .collect();
+        drop(map);
+        self.begin_closing(&removed);
+        self.store.remove_project(project)?;
+        lock(&self.removed_roots).insert(project, info.root);
+        end_processes(
+            removed.into_iter().map(|(s, _)| s).collect(),
+            Arc::clone(&self.closing),
+            survived,
+        );
+        Ok(pane_ids)
+    }
+
+    pub fn removed_project_root(&self, project: ProjectId) -> Option<String> {
+        lock(&self.removed_roots).get(&project).cloned()
+    }
+
+    pub fn forget_removed_project_root(&self, project: ProjectId) {
+        lock(&self.removed_roots).remove(&project);
+    }
+
+    pub fn has_live_sessions_for(&self, project: ProjectId) -> Result<bool, ProtocolError> {
+        let pane_ids = self.store.project_pane_ids(project)?;
+        let map = lock(&self.map);
+        if pane_ids.iter().any(|id| map.contains_key(id)) {
+            return Ok(true);
+        }
+        let closing = lock(&self.closing);
+        Ok(pane_ids.iter().any(|id| closing.contains_key(id)))
+    }
+
     pub fn close_tab(
         &self,
         tab: TabId,
@@ -882,12 +979,16 @@ impl Sessions {
         Ok((session, pump))
     }
 
-    /// The shell ended by itself or was closed: the pane is gone.
+    /// The shell ended by itself or was closed: the pane is gone unless `CloseProject`
+    /// asked to preserve its row for reopen.
     fn finished(&self, id: SessionId) {
         // Held while the row goes too, or an `Attach` in between would start a new shell for a
         // pane that is about to disappear.
         let mut map = lock(&self.map);
         map.remove(&id);
+        if lock(&self.preserve_rows).remove(&id) {
+            return;
+        }
         if let Err(e) = self.store.delete_pane(id) {
             eprintln!("trm-daemon: cannot remove the ended pane {id:?} from the workspace: {e}");
         }
