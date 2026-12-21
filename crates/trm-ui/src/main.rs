@@ -1145,12 +1145,23 @@ struct Look {
     strikeout: bool,
 }
 
+enum CellKind {
+    /// Normal batched text run (pure ASCII without combining marks).
+    Text,
+    /// Single non-ASCII cell (emoji, braille, arrows, symbols) isolated to its exact cell box so
+    /// fallback font advance widths never shift subsequent columns.
+    Isolated,
+    /// Block Element (U+2580..=U+259F) drawn as exact cell-aligned quads.
+    Block(blocks::Block),
+    /// Box Drawing (U+2500..=U+257F) drawn as exact 16x16 cell-aligned quads.
+    BoxDrawing(&'static [[u8; 4]]),
+}
+
 struct Run {
     look: Look,
     text: String,
     cells: usize,
-    /// A block element drawn as rectangles; such a run always holds exactly one cell.
-    block: Option<blocks::Block>,
+    kind: CellKind,
 }
 
 pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
@@ -1195,9 +1206,21 @@ pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> 
                 } else {
                     1
                 };
-                let block = blocks::block(cell.c);
+                let kind = if let Some(b) = blocks::block(cell.c) {
+                    CellKind::Block(b)
+                } else if let Some(rects) = blocks::box_drawing(cell.c) {
+                    CellKind::BoxDrawing(rects)
+                } else if !cell.c.is_ascii() || cell.zerowidth().is_some() {
+                    CellKind::Isolated
+                } else {
+                    CellKind::Text
+                };
                 match runs.last_mut() {
-                    Some(run) if block.is_none() && run.block.is_none() && run.look == look => {
+                    Some(run)
+                        if matches!(kind, CellKind::Text)
+                            && matches!(run.kind, CellKind::Text)
+                            && run.look == look =>
+                    {
                         push_cell(run, cell, width);
                     }
                     _ => {
@@ -1205,7 +1228,7 @@ pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> 
                             look,
                             text: String::new(),
                             cells: 0,
-                            block,
+                            kind,
                         };
                         push_cell(&mut run, cell, width);
                         runs.push(run);
@@ -1233,8 +1256,33 @@ fn row_element(runs: Vec<Run>, cell_width: Pixels) -> Div {
         .h(px(LINE_HEIGHT))
         .children(runs.into_iter().map(|run| {
             let look = run.look;
-            if let Some(block) = &run.block {
-                return block_cell(block, look, cell_width);
+            match &run.kind {
+                CellKind::Block(block) => {
+                    return quad_cell(block.rects, 8, block.coverage, look, cell_width);
+                }
+                CellKind::BoxDrawing(rects) => {
+                    return quad_cell(rects, 16, 100, look, cell_width);
+                }
+                CellKind::Isolated => {
+                    return div()
+                        .flex_none()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .w(cell_width * run.cells as f32)
+                        .h(px(LINE_HEIGHT))
+                        .line_height(px(LINE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(to_color(look.background))
+                        .text_color(to_color(look.foreground))
+                        .when(look.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
+                        .when(look.italic, |d| d.italic())
+                        .when(look.underline, |d| d.underline())
+                        .when(look.strikeout, |d| d.line_through())
+                        .child(run.text);
+                }
+                CellKind::Text => {}
             }
             div()
                 .flex_none()
@@ -1253,15 +1301,22 @@ fn row_element(runs: Vec<Run>, cell_width: Pixels) -> Div {
         }))
 }
 
-/// One cell of a block element: the background, plus the glyph painted as exact rectangles.
-fn block_cell(block: &blocks::Block, look: Look, cell_width: Pixels) -> Div {
-    let ink = if block.coverage >= 100 {
+/// One cell painted as exact rectangles on an `n x n` cell grid, snapping edges at `n` to the
+/// exact cell boundary so adjacent cells never show subpixel seams.
+fn quad_cell(
+    rects: &'static [[u8; 4]],
+    grid_units: u8,
+    coverage: u8,
+    look: Look,
+    cell_width: Pixels,
+) -> Div {
+    let ink = if coverage >= 100 {
         look.foreground
     } else {
-        blend(look.foreground, look.background, block.coverage)
+        blend(look.foreground, look.background, coverage)
     };
-    let eighth_x = cell_width / 8.0;
-    let eighth_y = px(LINE_HEIGHT / 8.0);
+    let step_x = cell_width / f32::from(grid_units);
+    let step_y = px(LINE_HEIGHT / f32::from(grid_units));
     div()
         .flex_none()
         .relative()
@@ -1269,13 +1324,25 @@ fn block_cell(block: &blocks::Block, look: Look, cell_width: Pixels) -> Div {
         .w(cell_width)
         .h(px(LINE_HEIGHT))
         .bg(to_color(look.background))
-        .children(block.rects.iter().map(move |&[x0, y0, x1, y1]| {
+        .children(rects.iter().map(move |&[x0, y0, x1, y1]| {
+            let left = step_x * f32::from(x0);
+            let top = step_y * f32::from(y0);
+            let w = if x1 >= grid_units {
+                cell_width - left
+            } else {
+                step_x * f32::from(x1 - x0)
+            };
+            let h = if y1 >= grid_units {
+                px(LINE_HEIGHT) - top
+            } else {
+                step_y * f32::from(y1 - y0)
+            };
             div()
                 .absolute()
-                .left(eighth_x * f32::from(x0))
-                .top(eighth_y * f32::from(y0))
-                .w(eighth_x * f32::from(x1 - x0))
-                .h(eighth_y * f32::from(y1 - y0))
+                .left(left)
+                .top(top)
+                .w(w)
+                .h(h)
                 .bg(to_color(ink))
         }))
 }
