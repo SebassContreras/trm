@@ -7,7 +7,6 @@ mod client;
 mod closing;
 mod commands;
 mod cron;
-mod dock;
 mod files;
 mod geometry;
 mod keymap;
@@ -15,6 +14,7 @@ mod keys;
 mod palette;
 mod processes_panel;
 mod transport;
+mod workbench;
 mod wsl_path;
 
 use std::{
@@ -26,29 +26,22 @@ use std::{
 
 use alacritty_terminal::{
     index::{Column, Line, Point},
-    selection::SelectionType,
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
 use client::{Handle, Model, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
-use dock::{DOCK_WIDTH, Dock};
-use geometry::{
-    Direction, DividerPlace, GridSpot, PanePlace, Rect, grid_spot, neighbor, ratio_for, with_ratio,
-};
+use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
-    TaskExt as _, TitlebarOptions, Window, WindowOptions, div, font,
+    App, AppContext as _, Context, Div, FocusHandle, Focusable as _, Hsla, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Render, TaskExt as _, TitlebarOptions, Window, WindowOptions, div, font,
     prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{
-    AgentKind, AgentStatus, CronJobId, MAX_TERMINAL_DIMENSION, ProjectId, SessionId, SplitAxis,
-    TabId,
-};
+use trm_proto::{AgentKind, AgentStatus, ProjectId, SplitAxis, TabId};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 /// A socket other than the default one, to run a development daemon beside the daily one.
@@ -56,59 +49,50 @@ const SOCKET_VAR: &str = "TRM_WSL_SOCKET";
 const KEYBINDINGS_PATH_VAR: &str = "TRM_KEYBINDINGS";
 const FONT_FAMILY: &str = "Cascadia Mono";
 const FONT_SIZE: f32 = 15.0;
-const LINE_HEIGHT: f32 = 19.0;
+pub(crate) const LINE_HEIGHT: f32 = 19.0;
 /// Space between a pane's border and its text.
-const PANE_PADDING: f32 = 6.0;
-const PANE_BORDER: f32 = 1.0;
+pub(crate) const PANE_PADDING: f32 = 6.0;
+pub(crate) const PANE_BORDER: f32 = 1.0;
 const STATUS_HEIGHT: f32 = 24.0;
-const TAB_BAR_HEIGHT: f32 = 32.0;
-const SIDEBAR_WIDTH: f32 = 190.0;
+pub(crate) const TAB_BAR_HEIGHT: f32 = 32.0;
 const PALETTE_WIDTH: f32 = 560.0;
 const PALETTE_ROW_HEIGHT: f32 = 28.0;
 const PALETTE_MAX_ROWS: usize = 10;
 const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
-const MIN_COLS: u16 = 10;
-const MIN_ROWS: u16 = 3;
+pub(crate) const MIN_COLS: u16 = 10;
+pub(crate) const MIN_ROWS: u16 = 3;
 const REFRESH: Duration = Duration::from_millis(8);
 /// How often the view asks the daemon what changed behind its back.
 const SYNC_EVERY: Duration = Duration::from_secs(3);
 
-const BAR_COLOR: u32 = 0x202024;
-const SIDEBAR_COLOR: u32 = 0x161618;
+pub(crate) const BAR_COLOR: u32 = 0x202024;
+pub(crate) const SIDEBAR_COLOR: u32 = 0x161618;
 const PALETTE_COLOR: u32 = 0x26262b;
-const TAB_ACTIVE_COLOR: u32 = 0x1d1d21;
-const BORDER_COLOR: u32 = 0x2c2c32;
+pub(crate) const TAB_ACTIVE_COLOR: u32 = 0x1d1d21;
+pub(crate) const BORDER_COLOR: u32 = 0x2c2c32;
 const FOCUS_COLOR: u32 = 0x3b82f6;
 const UNFOCUSED_BORDER: u32 = 0x28282d;
-const DIVIDER_COLOR: u32 = 0x2a2a30;
-const TEXT_PRIMARY: u32 = 0xe4e4e7;
-const TEXT_COLOR: u32 = 0x9ca3af;
-const DANGER_COLOR: u32 = 0xdc2626;
+pub(crate) const DIVIDER_COLOR: u32 = 0x2a2a30;
+pub(crate) const TEXT_PRIMARY: u32 = 0xe4e4e7;
+pub(crate) const TEXT_COLOR: u32 = 0x9ca3af;
+pub(crate) const DANGER_COLOR: u32 = 0xdc2626;
 const SELECTION_COLOR: Rgb = Rgb {
     r: 0x26,
     g: 0x4f,
     b: 0x78,
 };
 
-/// `TRM_OPEN_DOCK=cron|files` starts with that panel open.
-fn initial_dock() -> Option<Dock> {
-    match env::var("TRM_OPEN_DOCK").as_deref() {
-        Ok("cron") => Some(Dock::Cron),
-        Ok("files") => Some(Dock::Files),
-        Ok("git") => Some(Dock::Git),
-        Ok("processes") => Some(Dock::Processes),
-        _ => None,
-    }
-}
-
 fn main() {
     let daemon_path = variable(DAEMON_PATH_VAR).unwrap_or_else(|| "trm-daemon".to_owned());
     let socket = variable(SOCKET_VAR);
     let (keymap, problems) = load_keymap();
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("trm".into()),
@@ -166,32 +150,22 @@ fn load_keymap() -> (Keymap, Vec<String>) {
 }
 
 /// A divider being dragged.
-struct Drag {
-    tab: TabId,
-    divider: DividerPlace,
+pub(crate) struct Drag {
+    pub(crate) tab: TabId,
+    pub(crate) divider: DividerPlace,
 }
 
 struct TerminalView {
     handle: Handle,
     focus: FocusHandle,
-    cell_width: Pixels,
+    workbench: workbench::Workbench,
     keymap: Keymap,
     /// Problems found in the keybindings file, shown until the first successful action.
     keymap_problems: Vec<String>,
-    drag: Option<Drag>,
-    /// The pane whose text is being selected with the mouse.
-    selecting: Option<SessionId>,
     /// The command palette, while it is open.
     palette: Option<Palette>,
-    /// The panel docked on the right, if one is open.
-    dock: Option<Dock>,
-    /// The job whose runs the cron panel lists.
-    cron_selected: Option<CronJobId>,
-    /// State of the process control panel (filter, sort, bulk selection).
-    processes: processes_panel::ProcessesState,
-    /// Where the panes and dividers were drawn last frame, for focus moves and drags.
-    placed_panes: Vec<PanePlace>,
-    placed_dividers: Vec<DividerPlace>,
+    /// Whether the Panels menu popover is open.
+    panels_menu_open: bool,
 }
 
 impl TerminalView {
@@ -234,7 +208,20 @@ impl TerminalView {
             .map_or(px(FONT_SIZE * 0.6), |size| size.width);
 
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let mut workbench = workbench::create_workbench(handle.clone(), cell_width, window, cx);
+        let centre_focus = workbench.centre.read(cx).focus_handle(cx);
+        let centre_for_toggle = workbench.centre.clone();
+        let toggle_sub = cx.subscribe_in(
+            &workbench.dock_area,
+            window,
+            move |_, _, event: &gpui_kit::component::dock::DockToggleEvent, window, cx| {
+                if !event.is_open() {
+                    let focus = centre_for_toggle.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                }
+            },
+        );
+        workbench.push_subscription(toggle_sub);
 
         // Shortcuts are matched before GPUI sees the key: Tab never reaches `on_key_down`
         // because GPUI consumes it for focus traversal. A plain Tab is forwarded to the shell.
@@ -242,7 +229,7 @@ impl TerminalView {
         let tab_handle = handle.clone();
         let tab_focus = focus.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if !tab_focus.is_focused(window) {
+            if !(tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
                 return;
             }
             let keystroke = &event.keystroke;
@@ -263,7 +250,7 @@ impl TerminalView {
                 return;
             }
             if let Some(action) = bound.filter(|a| !palette_open || *a == Action::Palette) {
-                view.update(cx, |this, cx| this.run(action, cx));
+                view.update(cx, |this, cx| this.run(action, window, cx));
                 cx.stop_propagation();
                 return;
             }
@@ -291,31 +278,15 @@ impl TerminalView {
         Self {
             handle,
             focus,
-            cell_width,
+            workbench,
             keymap,
             keymap_problems,
-            drag: None,
-            selecting: None,
             palette: None,
-            dock: initial_dock(),
-            cron_selected: None,
-            processes: processes_panel::ProcessesState::default(),
-            placed_panes: Vec::new(),
-            placed_dividers: Vec::new(),
+            panels_menu_open: false,
         }
     }
 
-    /// Grid size that fits a pane of this pixel size.
-    fn fit(&self, rect: Rect) -> (u16, u16) {
-        let inner = 2.0 * (PANE_PADDING + PANE_BORDER);
-        let cols = ((rect.w - inner) / f32::from(self.cell_width)).floor();
-        let rows = ((rect.h - inner) / LINE_HEIGHT).floor();
-        let clamp =
-            |value: f32, min: u16| (value.max(0.0) as u16).clamp(min, MAX_TERMINAL_DIMENSION);
-        (clamp(cols, MIN_COLS), clamp(rows, MIN_ROWS))
-    }
-
-    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+    fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.keymap_problems.clear();
         match action {
             Action::SplitRight => self.handle.split_focused(SplitAxis::Horizontal),
@@ -329,14 +300,34 @@ impl TerminalView {
             }
             Action::NextTab => self.cycle_tab(1),
             Action::PreviousTab => self.cycle_tab(-1),
-            Action::FocusLeft => self.move_focus(Direction::Left),
-            Action::FocusRight => self.move_focus(Direction::Right),
-            Action::FocusUp => self.move_focus(Direction::Up),
-            Action::FocusDown => self.move_focus(Direction::Down),
-            Action::ToggleCron => self.toggle_dock(Dock::Cron),
-            Action::ToggleFiles => self.toggle_dock(Dock::Files),
-            Action::ToggleGit => self.toggle_dock(Dock::Git),
-            Action::ToggleProcesses => self.toggle_dock(Dock::Processes),
+            Action::FocusLeft => self.move_focus(Direction::Left, cx),
+            Action::FocusRight => self.move_focus(Direction::Right, cx),
+            Action::FocusUp => self.move_focus(Direction::Up, cx),
+            Action::FocusDown => self.move_focus(Direction::Down, cx),
+            Action::ToggleCron => workbench::toggle_panel_by_name(
+                &self.workbench,
+                workbench::catalogue::CRON_PROJECT_PANEL_NAME,
+                window,
+                cx,
+            ),
+            Action::ToggleFiles => workbench::toggle_panel_by_name(
+                &self.workbench,
+                workbench::catalogue::FILES_PANEL_NAME,
+                window,
+                cx,
+            ),
+            Action::ToggleGit => workbench::toggle_panel_by_name(
+                &self.workbench,
+                workbench::catalogue::GIT_PANEL_NAME,
+                window,
+                cx,
+            ),
+            Action::ToggleProcesses => workbench::toggle_panel_by_name(
+                &self.workbench,
+                workbench::catalogue::PROCESSES_PANEL_NAME,
+                window,
+                cx,
+            ),
             Action::Palette => {
                 self.palette = if self.palette.is_some() {
                     None
@@ -346,18 +337,6 @@ impl TerminalView {
             }
         }
         cx.notify();
-    }
-
-    fn dock_width(&self) -> f32 {
-        if self.dock.is_some() { DOCK_WIDTH } else { 0.0 }
-    }
-
-    fn toggle_dock(&mut self, dock: Dock) {
-        self.dock = if self.dock == Some(dock) {
-            None
-        } else {
-            Some(dock)
-        };
     }
 
     /// Opens the job-creation prompt for the active project.
@@ -387,7 +366,12 @@ impl TerminalView {
     }
 
     /// Handles a key while the palette is open. Returns `true` if the key was consumed.
-    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    fn on_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(mut palette) = self.palette.take() else {
             return false;
         };
@@ -411,7 +395,7 @@ impl TerminalView {
                         }
                         entry => {
                             keep = false;
-                            self.run_entry(entry, cx);
+                            self.run_entry(entry, window, cx);
                         }
                     }
                 }
@@ -433,12 +417,22 @@ impl TerminalView {
                     (_, Err(problem)) => self.keymap_problems.push(problem),
                 }
                 // Show the result where it will appear.
-                self.dock = Some(Dock::Cron);
+                workbench::open_or_focus_panel(
+                    &self.workbench,
+                    workbench::catalogue::CRON_PROJECT_PANEL_NAME,
+                    window,
+                    cx,
+                );
             }
             ("enter", Mode::SetTimezone) => {
                 keep = false;
                 self.handle.set_timezone(palette.query.trim().to_owned());
-                self.dock = Some(Dock::Cron);
+                workbench::open_or_focus_panel(
+                    &self.workbench,
+                    workbench::catalogue::CRON_PROJECT_PANEL_NAME,
+                    window,
+                    cx,
+                );
             }
             ("enter", Mode::NewProject) => {
                 keep = false;
@@ -464,9 +458,12 @@ impl TerminalView {
         true
     }
 
-    fn run_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+    fn run_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         match entry {
-            Entry::Action(action) => self.run(action, cx),
+            Entry::Action(action) => self.run(action, window, cx),
+            Entry::ShowPanel(panel_name) => {
+                workbench::open_or_focus_panel(&self.workbench, panel_name, window, cx);
+            }
             Entry::SwitchProject(project) => self.handle.select_project(project),
             Entry::NewProject | Entry::NewCronJob | Entry::SetTimezone => {}
         }
@@ -487,11 +484,12 @@ impl TerminalView {
         }
     }
 
-    fn move_focus(&self, direction: Direction) {
+    fn move_focus(&self, direction: Direction, cx: &App) {
         let Some(from) = self.handle.read(|m| m.focused) else {
             return;
         };
-        if let Some(target) = neighbor(&self.placed_panes, from, direction) {
+        let placed = self.workbench.centre.read(cx).placed_panes();
+        if let Some(target) = neighbor(placed, from, direction) {
             self.handle.focus(target);
         }
     }
@@ -516,7 +514,7 @@ impl TerminalView {
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform {
             return;
@@ -530,7 +528,7 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if self.on_palette_key(event, cx) {
+        if self.on_palette_key(event, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -562,312 +560,77 @@ impl TerminalView {
             cx.stop_propagation();
         }
     }
-
-    /// The character of `pane` under a window position.
-    fn spot(&self, pane: SessionId, position: gpui_kit::Point<Pixels>) -> Option<GridSpot> {
-        let rect = self.placed_panes.iter().find(|p| p.id == pane)?.rect;
-        let (cols, rows) = self
-            .handle
-            .read(|m| m.panes.get(&pane).map(|p| (p.cols, p.rows)))?;
-        let inset = PANE_BORDER + PANE_PADDING;
-        let pointer = (
-            f32::from(position.x) - SIDEBAR_WIDTH - rect.x - inset,
-            f32::from(position.y) - TAB_BAR_HEIGHT - rect.y - inset,
-        );
-        let cell = (f32::from(self.cell_width), LINE_HEIGHT);
-        Some(grid_spot(pointer, cell, cols, rows))
-    }
-
-    /// A click starts a selection: by character, by word (double) or by line (triple).
-    fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
-        self.handle.focus(pane);
-        if let Some(spot) = self.spot(pane, event.position) {
-            let kind = match event.click_count {
-                0 | 1 => SelectionType::Simple,
-                2 => SelectionType::Semantic,
-                _ => SelectionType::Lines,
-            };
-            self.handle.start_selection(pane, kind, spot);
-            self.selecting = Some(pane);
-        }
-    }
-
-    fn on_select_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(pane) = self.selecting else { return };
-        if event.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window.
-            return self.end_selection(cx);
-        }
-        if let Some(spot) = self.spot(pane, event.position) {
-            self.handle.extend_selection(pane, spot);
-        }
-    }
-
-    /// Selecting is copying, as in other terminals.
-    fn end_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = self.selecting.take()
-            && let Some(text) = self.handle.finish_selection(pane)
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn on_divider_press(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (Some(divider), Some(tab)) = (
-            self.placed_dividers.get(index).cloned(),
-            self.handle.read(|m| m.active_tab),
-        ) else {
-            return;
-        };
-        self.drag = Some(Drag { tab, divider });
-        cx.notify();
-    }
-
-    fn on_drag(&mut self, event: &MouseMoveEvent) {
-        let Some(drag) = &self.drag else { return };
-        if event.pressed_button != Some(MouseButton::Left) {
-            return self.end_drag();
-        }
-        // The pane area starts right of the sidebar and right below the tab bar.
-        let pointer = (
-            f32::from(event.position.x) - SIDEBAR_WIDTH,
-            f32::from(event.position.y) - TAB_BAR_HEIGHT,
-        );
-        let ratio = ratio_for(&drag.divider, pointer);
-        let tab = drag.tab;
-        let path = drag.divider.path.clone();
-        if let Some(layout) = self.handle.read(|m| m.active_layout().cloned()) {
-            self.handle
-                .preview_layout(tab, with_ratio(&layout, &path, ratio));
-        }
-    }
-
-    fn end_drag(&mut self) {
-        if let Some(drag) = self.drag.take() {
-            self.handle.commit_layout(drag.tab);
-        }
-    }
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let area = Rect::new(
-            0.0,
-            0.0,
-            (f32::from(viewport.width) - SIDEBAR_WIDTH - self.dock_width()).max(0.0),
-            (f32::from(viewport.height) - TAB_BAR_HEIGHT - STATUS_HEIGHT).max(0.0),
-        );
-
-        let layout = self.handle.read(|m| m.active_layout().cloned());
-        let (panes, dividers) = layout
-            .as_ref()
-            .map(|layout| geometry::place(layout, area))
-            .unwrap_or_default();
-        self.placed_panes = panes.clone();
-        self.placed_dividers = dividers.clone();
-
-        // The shells must see the size they are really drawn at.
-        for place in &panes {
-            let (cols, rows) = self.fit(place.rect);
-            self.handle.resize(place.id, cols, rows);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.workbench.cron_form_request.take() {
+            Some(workbench::cron_panel::CronFormRequest::NewJob(project)) => {
+                self.open_cron_form(project);
+            }
+            Some(workbench::cron_panel::CronFormRequest::SetTimezone) => {
+                self.open_timezone_form();
+            }
+            None => {}
         }
 
-        let focused = self.handle.read(|m| m.focused);
-        let pane_elements: Vec<Div> = panes
-            .iter()
-            .map(|place| {
-                let is_focused = focused == Some(place.id);
-                let id = place.id;
-                let lines = self.handle.read(|m| {
-                    m.panes
-                        .get(&id)
-                        .map(|pane| grid_lines(pane, is_focused, self.cell_width))
-                        .unwrap_or_default()
-                });
-                pane_box(place.rect, is_focused)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            this.on_pane_press(id, event);
-                            cx.notify();
-                        }),
-                    )
-                    .children(lines)
-            })
-            .collect();
-
-        let divider_elements: Vec<Div> = dividers
-            .iter()
-            .enumerate()
-            .map(|(index, place)| {
-                let element = absolute_box(place.rect).bg(rgb(DIVIDER_COLOR));
-                let element = match place.axis {
-                    SplitAxis::Horizontal => element.cursor_col_resize(),
-                    SplitAxis::Vertical => element.cursor_row_resize(),
-                };
-                element.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        this.on_divider_press(index, cx);
-                    }),
-                )
-            })
-            .collect();
-
-        let (tabs, active_tab, active_project, status, notice) = self.handle.read(|m| {
-            let tabs: Vec<(TabId, String, Option<AgentState>)> = m
-                .visible_tabs()
-                .iter()
-                .map(|t| (t.id, t.title.clone(), m.tab_agent(t.id)))
-                .collect();
+        let (active_project, status, notice) = self.handle.read(|m| {
             (
-                tabs,
-                m.active_tab,
                 m.active_project(),
                 m.status.clone(),
                 m.notice.clone(),
             )
         });
-        let tab_buttons: Vec<Div> = tabs
-            .into_iter()
-            .map(|(id, title, agent)| {
-                let active = active_tab == Some(id);
-                div()
-                    .flex_none()
-                    .px(px(12.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
-                    .bg(rgb(if active { TAB_ACTIVE_COLOR } else { BAR_COLOR }))
-                    .cursor_pointer()
-                    .gap(px(6.0))
-                    .child(title)
-                    .children(agent.map(|state| status_dot(state.1)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(0xffffff)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                    // The click must not also select the tab.
-                                    cx.stop_propagation();
-                                    this.handle.close_tab(id);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                            this.handle.select_tab(id);
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect();
-
         let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
 
-        let tab_bar = div()
-            .flex_none()
-            .h(px(TAB_BAR_HEIGHT))
-            .flex()
-            .flex_row()
-            .items_center()
-            .bg(rgb(BAR_COLOR))
-            .children(tab_buttons)
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(12.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(px(16.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .cursor_pointer()
-                    .child("+")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                            this.handle.new_tab();
-                            cx.notify();
-                        }),
-                    ),
-            );
-
-        let no_tabs = (status == Status::Connected && active_tab.is_none()).then(|| {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .text_color(rgb(TEXT_COLOR))
-                .child("This project has no open tabs. Press + to open one.")
-        });
-        let pane_area = div()
-            .flex_1()
-            .relative()
-            .overflow_hidden()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                this.on_drag(event);
-                cx.notify();
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    this.end_drag();
-                    cx.notify();
-                }),
-            )
-            .children(no_tabs)
-            .children(pane_elements)
-            .children(divider_elements);
-
-        let sidebar = self.sidebar(active_project, cx);
-        self.handle.watch_git(if self.dock == Some(Dock::Git) {
+        let git_visible = workbench::is_panel_visible(
+            &self.workbench.dock_area,
+            workbench::catalogue::GIT_PANEL_NAME,
+            cx,
+        );
+        self.handle.watch_git(if git_visible {
             active_project
         } else {
             None
         });
-        self.handle
-            .watch_processes(self.dock == Some(Dock::Processes));
-        let dock_panel = self.dock.map(|dock| self.dock_panel(dock, cx));
-        let active_tab = self.handle.read(|m| m.active_tab);
-        let footer = self.footer_launchers(active_tab, cx);
+        let processes_visible = workbench::is_panel_visible(
+            &self.workbench.dock_area,
+            workbench::catalogue::PROCESSES_PANEL_NAME,
+            cx,
+        );
+        self.handle.watch_processes(processes_visible);
         let overlay = self.palette_overlay();
         let question = self.closing_question(cx);
+        let panels_menu = self.panels_menu_overlay(cx);
 
         div()
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.on_key(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_key(event, window, cx);
             }))
             // On the whole window, so a selection goes on when the pointer leaves its pane.
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                this.on_select_drag(event, cx);
+                this.workbench
+                    .centre
+                    .update(cx, |centre, cx| centre.on_select_drag(event, cx));
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_selection(cx)),
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.workbench
+                        .centre
+                        .update(cx, |centre, cx| centre.end_selection(cx));
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_selection(cx)),
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.workbench
+                        .centre
+                        .update(cx, |centre, cx| centre.end_selection(cx));
+                }),
             )
             .size_full()
             .relative()
@@ -879,214 +642,136 @@ impl Render for TerminalView {
             .child(
                 div()
                     .flex_1()
+                    .min_h(px(0.0))
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(sidebar)
                     .child(
                         div()
                             .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(tab_bar)
-                            .child(pane_area),
-                    )
-                    .children(dock_panel),
+                            .min_w(px(0.0))
+                            .h_full()
+                            .child(self.workbench.dock_area.clone()),
+                    ),
             )
-            .child(footer)
-            .child(status_bar(&message))
+            .child(self.status_bar(&message, cx))
+            .children(panels_menu)
             .children(overlay)
             .children(question)
     }
 }
 
 impl TerminalView {
-    /// The project list on the left edge.
-    fn sidebar(&self, active_project: Option<ProjectId>, cx: &mut Context<Self>) -> Div {
-        let entry = |label: String, active: bool| {
-            div()
-                .flex_none()
-                .h(px(28.0))
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(13.0))
-                .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
-                .bg(rgb(if active {
-                    TAB_ACTIVE_COLOR
-                } else {
-                    SIDEBAR_COLOR
-                }))
-                .cursor_pointer()
-                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(label))
-        };
-        let projects: Vec<Div> = self
-            .project_choices()
+    fn panels_menu_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.panels_menu_open {
+            return None;
+        }
+        let entries = workbench::catalogue::panels_menu_entries(workbench::catalogue::PANEL_CATALOGUE);
+        let rows: Vec<Div> = entries
             .into_iter()
-            .map(|(id, name)| {
-                // One circle per state its agents are in: enough to see where to look.
-                let states = self.handle.read(|m| m.project_states(id));
-                let dots = div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.0))
-                    .pl(px(8.0))
-                    .children(states.into_iter().map(status_dot));
-                entry(name, active_project == Some(id))
-                    .child(dots)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                            this.handle.select_project(id);
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect();
-        div()
-            .flex_none()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(SIDEBAR_COLOR))
-            .child(
+            .map(|entry| {
+                let open = workbench::is_panel_open(&self.workbench.dock_area, entry.panel_name, cx);
+                let name = entry.panel_name;
                 div()
                     .flex_none()
-                    .h(px(TAB_BAR_HEIGHT))
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_COLOR))
+                    .h(px(30.0))
+                    .px(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
+                    .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .child("PROJECTS"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(4.0))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(14.0))
+                            .gap(px(8.0))
+                            .text_size(px(12.0))
                             .text_color(rgb(TEXT_PRIMARY))
-                            .bg(rgb(BAR_COLOR))
                             .cursor_pointer()
-                            .child("+")
+                            .child(if open { "●" } else { "○" })
+                            .child(entry.title)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                                    this.pick_project_folder(cx);
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    workbench::open_or_focus_panel(&this.workbench, name, window, cx);
+                                    this.panels_menu_open = false;
+                                    cx.notify();
                                 }),
                             ),
-                    ),
-            )
-            .children(projects)
-    }
+                    )
+                    .children(open.then(|| {
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(0xffffff)))
+                            .cursor_pointer()
+                            .child("Close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    workbench::close_panel(&this.workbench, name, window, cx);
+                                    this.panels_menu_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                    }))
+            })
+            .collect();
 
-    fn footer_launchers(&self, active_tab: Option<TabId>, cx: &mut Context<Self>) -> Div {
-        let enabled = active_tab.is_some();
-        let launcher = |label: &'static str, cmd: Option<Vec<String>>| {
-            let mut btn = div()
-                .flex_none()
-                .h(px(24.0))
-                .px(px(10.0))
-                .rounded(px(4.0))
+        Some(
+            div()
+                .absolute()
+                .bottom(px(STATUS_HEIGHT + 4.0))
+                .right(px(8.0))
+                .w(px(220.0))
+                .py(px(4.0))
+                .bg(rgb(PALETTE_COLOR))
                 .border_1()
                 .border_color(rgb(BORDER_COLOR))
-                .bg(rgb(if enabled { BAR_COLOR } else { SIDEBAR_COLOR }))
+                .rounded(px(4.0))
                 .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { 0x6b7280 }))
-                .child(format!("+ {label}"));
-            if enabled {
-                btn = btn.cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        this.handle.launch_bottom(cmd.clone());
-                        cx.notify();
-                    }),
-                );
-            }
-            btn
-        };
-        let hint = if enabled {
-            "Opens in a bottom row of the active tab"
-        } else {
-            "Open a tab to launch an agent or shell"
-        };
+                .flex_col()
+                .children(rows),
+        )
+    }
+
+    fn status_bar(&self, (text, color): &(String, u32), cx: &mut Context<Self>) -> Div {
         div()
             .flex_none()
-            .h(px(32.0))
-            .px(px(12.0))
-            .bg(rgb(SIDEBAR_COLOR))
-            .border_t_1()
-            .border_color(rgb(BORDER_COLOR))
+            .h(px(STATUS_HEIGHT))
+            .px(px(PANE_PADDING + 2.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(launcher("claude", Some(vec!["claude".to_owned()])))
-            .child(launcher("agy", Some(vec!["agy".to_owned()])))
-            .child(launcher("shell", None))
+            .justify_between()
+            .bg(rgb(BAR_COLOR))
+            .text_size(px(12.0))
+            .child(div().text_color(rgb(*color)).child(text.clone()))
             .child(
                 div()
-                    .flex_1()
-                    .pl(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(0x6b7280))
-                    .child(hint),
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .text_color(rgb(TEXT_COLOR))
+                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                    .cursor_pointer()
+                    .child("Panels")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                            this.panels_menu_open = !this.panels_menu_open;
+                            cx.notify();
+                        }),
+                    ),
             )
-    }
-
-    fn pick_project_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select project folder".into()),
-        });
-        let handle = self.handle.clone();
-        let distro = env::var("WSL_DISTRO_NAME").ok();
-        cx.spawn(async move |_this, _cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(chosen) = paths.into_iter().next() else {
-                return;
-            };
-            let raw = chosen.to_string_lossy().into_owned();
-            match wsl_path::classify(&raw, distro.as_deref()) {
-                wsl_path::WindowsPathKind::WslLinux(linux_path) => {
-                    let name = wsl_path::folder_name(&linux_path);
-                    handle.new_project(name, linux_path);
-                }
-                wsl_path::WindowsPathKind::DrivePath(win_path) => {
-                    handle.resolve_windows_path(win_path);
-                }
-                wsl_path::WindowsPathKind::OtherDistro(other) => {
-                    handle.set_notice(format!(
-                        "Distro {other:?} is not the active WSL distro (multi-node support is planned in Epic #8)."
-                    ));
-                }
-                wsl_path::WindowsPathKind::Unsupported(reason) => {
-                    handle.set_notice(format!("Unsupported folder path: {reason}"));
-                }
-            }
-        })
-        .detach();
     }
 
     /// The question before closing a tab where something is running.
@@ -1235,7 +920,7 @@ impl TerminalView {
     }
 }
 
-type AgentState = (AgentKind, AgentStatus);
+pub(crate) type AgentState = (AgentKind, AgentStatus);
 
 /// Whether the user is being asked before a tab is closed.
 fn asks_to_close(model: &Model) -> bool {
@@ -1251,7 +936,44 @@ fn status_color(status: AgentStatus) -> u32 {
     }
 }
 
-fn status_dot(status: AgentStatus) -> Div {
+pub(crate) fn pick_project_folder_with_handle(handle: Handle, cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Select project folder".into()),
+    });
+    let distro = env::var("WSL_DISTRO_NAME").ok();
+    cx.spawn(async move |_cx| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(chosen) = paths.into_iter().next() else {
+            return;
+        };
+        let raw = chosen.to_string_lossy().into_owned();
+        match wsl_path::classify(&raw, distro.as_deref()) {
+            wsl_path::WindowsPathKind::WslLinux(linux_path) => {
+                let name = wsl_path::folder_name(&linux_path);
+                handle.new_project(name, linux_path);
+            }
+            wsl_path::WindowsPathKind::DrivePath(win_path) => {
+                handle.resolve_windows_path(win_path);
+            }
+            wsl_path::WindowsPathKind::OtherDistro(other) => {
+                handle.set_notice(format!(
+                    "Distro {other:?} is not the active WSL distro (multi-node support is planned in Epic #8)."
+                ));
+            }
+            wsl_path::WindowsPathKind::Unsupported(reason) => {
+                handle.set_notice(format!("Unsupported folder path: {reason}"));
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn status_dot(status: AgentStatus) -> Div {
     div()
         .flex_none()
         .size(px(8.0))
@@ -1260,7 +982,7 @@ fn status_dot(status: AgentStatus) -> Div {
 }
 
 /// A box at `rect`, positioned absolutely inside the pane area.
-fn absolute_box(rect: Rect) -> Div {
+pub(crate) fn absolute_box(rect: Rect) -> Div {
     div()
         .absolute()
         .left(px(rect.x))
@@ -1269,7 +991,7 @@ fn absolute_box(rect: Rect) -> Div {
         .h(px(rect.h))
 }
 
-fn pane_box(rect: Rect, focused: bool) -> Div {
+pub(crate) fn pane_box(rect: Rect, focused: bool) -> Div {
     absolute_box(rect)
         .overflow_hidden()
         .border(px(PANE_BORDER))
@@ -1299,19 +1021,6 @@ fn status_text(status: &Status, notice: Option<&str>, keymap_problems: &[String]
     }
 }
 
-fn status_bar((text, color): &(String, u32)) -> Div {
-    div()
-        .flex_none()
-        .h(px(STATUS_HEIGHT))
-        .px(px(PANE_PADDING + 2.0))
-        .flex()
-        .items_center()
-        .bg(rgb(BAR_COLOR))
-        .text_color(rgb(*color))
-        .text_size(px(12.0))
-        .child(text.clone())
-}
-
 fn to_color(color: Rgb) -> Hsla {
     rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
@@ -1335,7 +1044,7 @@ struct Run {
     block: Option<blocks::Block>,
 }
 
-fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
+pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
     let term = &pane.term;
     let colors = term.colors();
     let grid = term.grid();

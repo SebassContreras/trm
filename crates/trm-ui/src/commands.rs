@@ -8,6 +8,7 @@ use crate::keymap::{Action, Keymap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
     Action(Action),
+    ShowPanel(&'static str),
     SwitchProject(ProjectId),
     NewProject,
     NewCronJob,
@@ -33,6 +34,17 @@ pub fn items(keymap: &Keymap, projects: &[(ProjectId, String)], query: &str) -> 
             shortcut: keymap.chord_of(action).map(|chord| chord.describe()),
         })
         .collect();
+    all.extend(
+        crate::workbench::catalogue::palette_commands(
+            crate::workbench::catalogue::PANEL_CATALOGUE,
+        )
+        .into_iter()
+        .map(|cmd| Item {
+            entry: Entry::ShowPanel(cmd.panel_name),
+            label: cmd.label,
+            shortcut: None,
+        }),
+    );
     all.extend(projects.iter().map(|(id, name)| Item {
         entry: Entry::SwitchProject(*id),
         label: format!("Switch to project: {name}"),
@@ -152,7 +164,13 @@ mod tests {
     fn an_empty_query_lists_everything_but_the_palette_itself() {
         let keymap = Keymap::defaults();
         let all = items(&keymap, &projects(), "");
-        assert_eq!(all.len(), Action::ALL.len() - 1 + 2 + 3);
+        assert_eq!(
+            all.len(),
+            Action::ALL.len() - 1
+                + crate::workbench::catalogue::PANEL_CATALOGUE.len()
+                + 2
+                + 3
+        );
         assert!(
             all.iter()
                 .all(|i| i.entry != Entry::Action(Action::Palette))

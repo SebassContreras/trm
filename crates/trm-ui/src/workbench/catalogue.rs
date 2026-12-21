@@ -1,0 +1,211 @@
+//! Single catalogue of workbench tool panels.
+//!
+//! Panel registration, `"Show <title>"` palette commands, the Panels menu, and
+//! the default dock layout are all generated from this list.
+
+use std::collections::HashSet;
+
+use gpui_kit::component::dock::DockPlacement;
+
+use super::layout_math::{
+    DEFAULT_BOTTOM_DOCK_HEIGHT, DEFAULT_LEFT_DOCK_WIDTH, DEFAULT_RIGHT_DOCK_WIDTH,
+};
+
+/// Stable panel names. Never change them once chosen.
+pub const CENTRE_PANEL_NAME: &str = "trm.centre";
+pub const PROJECTS_PANEL_NAME: &str = "trm.projects";
+pub const FILES_PANEL_NAME: &str = "trm.files";
+pub const GIT_PANEL_NAME: &str = "trm.git";
+pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
+pub const PROCESSES_PANEL_NAME: &str = "trm.processes";
+
+/// Which side dock a tool panel belongs to by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DefaultDock {
+    Left,
+    Right,
+    Bottom,
+}
+
+impl DefaultDock {
+    pub fn placement(self) -> DockPlacement {
+        match self {
+            DefaultDock::Left => DockPlacement::Left,
+            DefaultDock::Right => DockPlacement::Right,
+            DefaultDock::Bottom => DockPlacement::Bottom,
+        }
+    }
+
+    pub fn default_size(self) -> f32 {
+        match self {
+            DefaultDock::Left => DEFAULT_LEFT_DOCK_WIDTH,
+            DefaultDock::Right => DEFAULT_RIGHT_DOCK_WIDTH,
+            DefaultDock::Bottom => DEFAULT_BOTTOM_DOCK_HEIGHT,
+        }
+    }
+}
+
+/// Static metadata for one tool panel in the workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelEntry {
+    pub panel_name: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub default_dock: DefaultDock,
+    pub default_order: usize,
+    pub default_open: bool,
+}
+
+/// The active tool panel catalogue.
+pub const PANEL_CATALOGUE: &[PanelEntry] = &[
+    PanelEntry {
+        panel_name: PROJECTS_PANEL_NAME,
+        title: "Projects",
+        icon: "folder",
+        default_dock: DefaultDock::Left,
+        default_order: 0,
+        default_open: true,
+    },
+    PanelEntry {
+        panel_name: FILES_PANEL_NAME,
+        title: "Files",
+        icon: "file",
+        default_dock: DefaultDock::Right,
+        default_order: 0,
+        default_open: false,
+    },
+    PanelEntry {
+        panel_name: GIT_PANEL_NAME,
+        title: "Source Control",
+        icon: "git-branch",
+        default_dock: DefaultDock::Right,
+        default_order: 1,
+        default_open: false,
+    },
+    PanelEntry {
+        panel_name: CRON_PROJECT_PANEL_NAME,
+        title: "Cron (project)",
+        icon: "clock",
+        default_dock: DefaultDock::Right,
+        default_order: 2,
+        default_open: false,
+    },
+    PanelEntry {
+        panel_name: PROCESSES_PANEL_NAME,
+        title: "Processes",
+        icon: "activity",
+        default_dock: DefaultDock::Bottom,
+        default_order: 0,
+        default_open: false,
+    },
+];
+
+/// A palette command generated from the catalogue (`"Show <title>"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PalettePanelCommand {
+    pub panel_name: &'static str,
+    pub label: String,
+}
+
+/// An entry in the Panels menu (open, focus, close).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelsMenuEntry {
+    pub panel_name: &'static str,
+    pub title: &'static str,
+    pub default_dock: DefaultDock,
+}
+
+/// Generates `"Show <title>"` palette commands from a catalogue slice.
+pub fn palette_commands(entries: &[PanelEntry]) -> Vec<PalettePanelCommand> {
+    entries
+        .iter()
+        .map(|entry| PalettePanelCommand {
+            panel_name: entry.panel_name,
+            label: format!("Show {}", entry.title),
+        })
+        .collect()
+}
+
+/// Generates Panels menu entries from a catalogue slice.
+pub fn panels_menu_entries(entries: &[PanelEntry]) -> Vec<PanelsMenuEntry> {
+    entries
+        .iter()
+        .map(|entry| PanelsMenuEntry {
+            panel_name: entry.panel_name,
+            title: entry.title,
+            default_dock: entry.default_dock,
+        })
+        .collect()
+}
+
+/// Groups default-open panels by dock, sorted by `default_order`.
+pub fn default_dock_panels(entries: &[PanelEntry], dock: DefaultDock) -> Vec<&'static str> {
+    let mut matched: Vec<&PanelEntry> = entries
+        .iter()
+        .filter(|entry| entry.default_open && entry.default_dock == dock)
+        .collect();
+    matched.sort_by_key(|entry| entry.default_order);
+    matched.into_iter().map(|entry| entry.panel_name).collect()
+}
+
+/// Validates that all catalogue entries have unique, non-empty `panel_name`s.
+pub fn validate_catalogue(entries: &[PanelEntry]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if entry.panel_name.is_empty() {
+            return Err("panel_name cannot be empty".to_owned());
+        }
+        if !seen.insert(entry.panel_name) {
+            return Err(format!("duplicate panel_name: {}", entry.panel_name));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_has_unique_names_and_default_places() {
+        assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
+        assert_eq!(PANEL_CATALOGUE.len(), 5);
+        assert_eq!(
+            default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
+            vec![PROJECTS_PANEL_NAME]
+        );
+    }
+
+    #[test]
+    fn adding_a_second_panel_entry_populates_palette_menu_and_default_layout() {
+        const TEST_CATALOGUE: &[PanelEntry] = &[
+            PANEL_CATALOGUE[0],
+            PanelEntry {
+                panel_name: "trm.test_second",
+                title: "Test Second",
+                icon: "layers",
+                default_dock: DefaultDock::Right,
+                default_order: 1,
+                default_open: true,
+            },
+        ];
+
+        assert!(validate_catalogue(TEST_CATALOGUE).is_ok());
+
+        let palette = palette_commands(TEST_CATALOGUE);
+        assert_eq!(palette.len(), 2);
+        assert_eq!(palette[1].panel_name, "trm.test_second");
+        assert_eq!(palette[1].label, "Show Test Second");
+
+        let menu = panels_menu_entries(TEST_CATALOGUE);
+        assert_eq!(menu.len(), 2);
+        assert_eq!(menu[1].panel_name, "trm.test_second");
+        assert_eq!(menu[1].title, "Test Second");
+        assert_eq!(menu[1].default_dock, DefaultDock::Right);
+
+        assert_eq!(
+            default_dock_panels(TEST_CATALOGUE, DefaultDock::Right),
+            vec!["trm.test_second"]
+        );
+    }
+}

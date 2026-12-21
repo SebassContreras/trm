@@ -390,6 +390,18 @@ impl Handle {
         Self { shared }
     }
 
+    #[cfg(test)]
+    pub fn disconnected_for_test() -> Self {
+        let (requests, _inbox) = sync_channel(REQUEST_QUEUE);
+        let shared = Arc::new(Shared {
+            model: Mutex::new(Model::new()),
+            dirty: AtomicBool::new(false),
+            requests,
+            default_size: (80, 24),
+        });
+        Self { shared }
+    }
+
     pub fn read<R>(&self, f: impl FnOnce(&Model) -> R) -> R {
         f(&lock(&self.shared.model))
     }

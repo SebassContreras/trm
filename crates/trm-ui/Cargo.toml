@@ -9,7 +9,10 @@ publish.workspace = true
 trm-proto.workspace = true
 thiserror.workspace = true
 alacritty_terminal.workspace = true
-gpui-kit.workspace = true
+gpui-kit = { workspace = true, features = ["assets"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
