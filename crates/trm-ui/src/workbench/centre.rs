@@ -812,7 +812,16 @@ impl Render for CentrePanel {
                     ),
             );
 
-        let no_tabs = (status == Status::Connected && active_tab.is_none()).then(|| {
+        let empty_message = if status != Status::Connected {
+            None
+        } else if active_tab.is_none() {
+            Some("This project has no open tabs. Click + claude, + agy, or + shell below.")
+        } else if pane_elements.is_empty() {
+            Some("Empty tab. Click + claude, + agy, or + shell below.")
+        } else {
+            None
+        };
+        let empty_state = empty_message.map(|message| {
             div()
                 .size_full()
                 .flex()
@@ -820,7 +829,7 @@ impl Render for CentrePanel {
                 .justify_center()
                 .text_size(px(13.0))
                 .text_color(rgb(TEXT_COLOR))
-                .child("This project has no open tabs. Press + to open one.")
+                .child(message)
         });
 
         let bounds_cell = self.pane_area_bounds.clone();
@@ -852,7 +861,7 @@ impl Render for CentrePanel {
                     cx.notify();
                 }),
             )
-            .children(no_tabs)
+            .children(empty_state)
             .children(pane_elements)
             .children(divider_elements);
 

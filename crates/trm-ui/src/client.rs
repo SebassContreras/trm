@@ -1065,7 +1065,6 @@ impl Handle {
             model.focused = None;
             model.repair_selection();
             drop(model);
-            self.shared.fill_active_tab();
             self.shared.touch(DirtyFlags::ALL);
         }
     }
@@ -1356,22 +1355,25 @@ impl Shared {
                 let apply_template = {
                     let mut model = lock(&self.model);
                     model.projects.push(project);
-                    model.pending_template_for_root.take().is_some()
-                        && model.global_template.is_some()
+                    let apply = model.pending_template_for_root.take().is_some()
+                        && model.global_template.is_some();
+                    if !apply {
+                        model.empty_project = Some(id);
+                        model.active_tab = None;
+                        model.focused = None;
+                    }
+                    apply
                 };
                 if apply_template {
                     self.post(ClientMessage::ApplyTemplate {
                         project: id,
                         scope: WorkbenchScope::Global,
                     });
-                } else {
-                    // A project is useless without a tab; its first pane follows `TabCreated`.
-                    self.post(ClientMessage::CreateTab {
-                        project: id,
-                        title: "main".to_owned(),
-                    });
                 }
-                DirtyFlags::PROJECTS.union(DirtyFlags::CHROME)
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::CHROME)
             }
             ServerMessage::Tabs { tabs } => {
                 lock(&self.model).replace_tabs(tabs);
@@ -1434,28 +1436,27 @@ impl Shared {
             ServerMessage::TabCreated { tab } => {
                 let id = tab.id;
                 let project = tab.project;
-                let command = {
+                let pending = {
                     let mut model = lock(&self.model);
                     model.replace_tab(tab);
                     model.active_tab = Some(id);
                     model.focused = None;
-                    model
-                        .pending_launch
-                        .take_if(|(p, _)| *p == project)
-                        .and_then(|(_, cmd)| cmd)
+                    model.pending_launch.take_if(|(p, _)| *p == project)
                 };
-                let name = command
-                    .as_ref()
-                    .and_then(|argv| argv.first())
-                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
-                self.post(ClientMessage::CreatePane {
-                    tab: id,
-                    name,
-                    cols,
-                    rows,
-                    placement: Placement::Beside,
-                    command,
-                });
+                if let Some((_, command)) = pending {
+                    let name = command
+                        .as_ref()
+                        .and_then(|argv| argv.first())
+                        .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
+                    self.post(ClientMessage::CreatePane {
+                        tab: id,
+                        name,
+                        cols,
+                        rows,
+                        placement: Placement::Beside,
+                        command,
+                    });
+                }
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::AGENTS)
@@ -1523,7 +1524,6 @@ impl Shared {
                     self.drop_pane(sync, session);
                     sync.closed.insert(session);
                 }
-                self.fill_active_tab();
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::AGENTS)
@@ -1878,29 +1878,6 @@ impl Shared {
             sync.bootstrapped = true;
         }
         lock(&self.model).repair_selection();
-    }
-
-    /// A tab whose panes were all closed gets a fresh shell when shown, instead of staying
-    /// blank.
-    fn fill_active_tab(&self) {
-        let (cols, rows) = self.default_size;
-        let empty = {
-            let model = lock(&self.model);
-            model
-                .active_tab_info()
-                .filter(|tab| tab.layout.is_none())
-                .map(|tab| tab.id)
-        };
-        if let Some(tab) = empty {
-            self.post(ClientMessage::CreatePane {
-                tab,
-                name: None,
-                cols,
-                rows,
-                placement: Placement::Beside,
-                command: None,
-            });
-        }
     }
 }
 

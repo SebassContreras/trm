@@ -349,21 +349,9 @@ fn serve_requests(
                 }),
             )?,
             ClientMessage::CloseTab { tab } => {
-                let project = sessions
-                    .store()
-                    .project_of_tab(tab)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.id);
                 let closed = sessions.close_tab(tab, report_survivors(queue));
                 if let Ok(panes) = &closed {
                     attached.retain(|s| !panes.contains(&s.id()));
-                    if let Some(project) = project
-                        && sessions.store().project_tab_count(project).ok() == Some(0)
-                    {
-                        let _ = sessions.close_project(project, report_survivors(queue));
-                        let _ = cron.kill_project_runs(project);
-                    }
                 }
                 reply(queue, closed.map(|_| ServerMessage::TabClosed { tab }))?;
             }
@@ -472,9 +460,6 @@ fn serve_requests(
                             sessions.store().open_or_create_project(&name, &root)?;
                         if reopened {
                             cron::reschedule_project(sessions, project.id)?;
-                            if sessions.store().project_tab_count(project.id)? == 0 {
-                                sessions.store().create_tab(project.id, "main")?;
-                            }
                         }
                         Ok(project)
                     })

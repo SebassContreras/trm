@@ -226,7 +226,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
     assert!(jobs.iter().any(|j| j.id == job_enabled.id && j.enabled));
     assert!(jobs.iter().any(|j| j.id == job_disabled.id && !j.enabled));
 
-    // Closing the last tab closes the project automatically.
+    // Closing the last tab keeps the project open with no tabs.
     assert_eq!(
         fx.call(&ClientMessage::CloseTab { tab: tab.id })?,
         ServerMessage::TabClosed { tab: tab.id }
@@ -235,7 +235,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         ServerMessage::Projects { projects } => projects,
         other => return Err(format!("expected Projects, got {other:?}").into()),
     };
-    assert!(!listed.iter().any(|p| p.id == project.id));
+    assert!(listed.iter().any(|p| p.id == project.id));
 
     // RemoveProject deletes all rows and settings.
     assert_eq!(
