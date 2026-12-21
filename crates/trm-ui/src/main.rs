@@ -349,18 +349,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Opens the job-creation prompt for the active project.
-    fn open_cron_form(&mut self, project: Option<ProjectId>) {
-        if project.is_none() {
-            self.keymap_problems
-                .push("open a project before scheduling a job".to_owned());
-            return;
-        }
-        let mut palette = Palette::new();
-        palette.ask_for_cron_job();
-        self.palette = Some(palette);
-    }
-
     /// Opens the time-zone prompt, starting from the current zone.
     fn open_timezone_form(&mut self) {
         let current = self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
@@ -415,7 +403,7 @@ impl TerminalView {
                 let project = self.handle.read(|m| m.active_project());
                 match (project, cron::parse_form(&palette.query)) {
                     (Some(project), Ok(form)) => self.handle.cron_create(
-                        project,
+                        Some(project),
                         form.name,
                         form.schedule,
                         form.command,
@@ -583,9 +571,6 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.workbench.cron_form_request.take() {
-            Some(workbench::cron_panel::CronFormRequest::NewJob(project)) => {
-                self.open_cron_form(project);
-            }
             Some(workbench::cron_panel::CronFormRequest::SetTimezone) => {
                 self.open_timezone_form();
             }

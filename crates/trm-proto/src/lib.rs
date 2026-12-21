@@ -85,7 +85,8 @@ pub enum CronMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJobInfo {
     pub id: CronJobId,
-    pub project: ProjectId,
+    /// `None` for global jobs (run in `$HOME`, background mode only).
+    pub project: Option<ProjectId>,
     pub name: String,
     /// `every <n>s|m|h` or `daily HH:MM` (UTC).
     pub schedule: String,
@@ -547,7 +548,14 @@ pub enum ClientMessage {
         rows: u16,
     },
     CreateCronJob {
-        project: ProjectId,
+        project: Option<ProjectId>,
+        name: String,
+        schedule: String,
+        command: String,
+        mode: CronMode,
+    },
+    UpdateCronJob {
+        job: CronJobId,
         name: String,
         schedule: String,
         command: String,
@@ -980,6 +988,8 @@ pub enum ProtocolError {
     TrashFailed { reason: String },
     #[error("project {project:?} still has running processes")]
     ProjectHasRunningProcesses { project: ProjectId },
+    #[error("global cron jobs only run in background mode")]
+    GlobalCronCannotUsePane,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -16,7 +16,7 @@ rustix = { version = "1", features = ["process", "termios", "stdio", "pty", "eve
 rustix-openpty = "0.2"
 clap = { version = "4", features = ["derive"] }
 alacritty_terminal = "0.26"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 tempfile = "3"
 regex = "1"
 notify = "8"

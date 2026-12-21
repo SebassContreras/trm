@@ -315,7 +315,7 @@ fn killing_a_background_cron_run_stops_detached_children_and_marks_failed() -> T
         pid_file.display()
     );
     let job = match client.call(&ClientMessage::CreateCronJob {
-        project: proj,
+        project: Some(proj),
         name: "long-job".to_owned(),
         schedule: "every 1s".to_owned(),
         command,

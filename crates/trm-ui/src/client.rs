@@ -299,7 +299,7 @@ impl Model {
         let crons = self
             .cron_jobs
             .iter()
-            .filter(|j| j.project == project)
+            .filter(|j| j.project == Some(project))
             .count();
         (tab_ids.len(), panes, crons)
     }
@@ -396,7 +396,7 @@ enum ClientError {
     #[error("the connection closed unexpectedly")]
     Closed,
     #[error("unexpected message from the daemon: {0:?}")]
-    Unexpected(ServerMessage),
+    Unexpected(Box<ServerMessage>),
 }
 
 struct Shared {
@@ -768,7 +768,7 @@ impl Handle {
 
     pub fn cron_create(
         &self,
-        project: ProjectId,
+        project: Option<ProjectId>,
         name: String,
         schedule: String,
         command: String,
@@ -776,6 +776,23 @@ impl Handle {
     ) {
         self.shared.post(ClientMessage::CreateCronJob {
             project,
+            name,
+            schedule,
+            command,
+            mode,
+        });
+    }
+
+    pub fn cron_update(
+        &self,
+        job: CronJobId,
+        name: String,
+        schedule: String,
+        command: String,
+        mode: CronMode,
+    ) {
+        self.shared.post(ClientMessage::UpdateCronJob {
+            job,
             name,
             schedule,
             command,
@@ -1114,7 +1131,7 @@ impl Shared {
                     .collect();
                 model.tabs.retain(|t| t.project != project);
                 model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                model.cron_jobs.retain(|j| j.project != project);
+                model.cron_jobs.retain(|j| j.project != Some(project));
                 model.workbench_projects.remove(&project);
                 if model.empty_project == Some(project) {
                     model.empty_project = model.projects.first().map(|p| p.id);
@@ -1129,7 +1146,7 @@ impl Shared {
             }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
-            other => return Err(ClientError::Unexpected(other)),
+            other => return Err(ClientError::Unexpected(Box::new(other))),
         }
         thread::spawn(move || write_requests(stdin, &inbox));
 
@@ -1491,7 +1508,7 @@ impl Shared {
                     .collect();
                 model.tabs.retain(|t| t.project != project);
                 model.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
-                model.cron_jobs.retain(|j| j.project != project);
+                model.cron_jobs.retain(|j| j.project != Some(project));
                 model.workbench_projects.remove(&project);
                 if model.empty_project == Some(project) {
                     model.empty_project = model.projects.first().map(|p| p.id);

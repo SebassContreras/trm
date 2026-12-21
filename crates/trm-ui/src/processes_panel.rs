@@ -107,7 +107,10 @@ pub fn build_rows(
     let job_meta: HashMap<_, _> = cron_jobs
         .iter()
         .map(|j| {
-            let proj = project_names.get(&j.project).cloned().unwrap_or_default();
+            let proj = j
+                .project
+                .and_then(|id| project_names.get(&id).cloned())
+                .unwrap_or_else(|| "Global".to_owned());
             (j.id, (j.name.clone(), proj))
         })
         .collect();
@@ -140,10 +143,10 @@ pub fn build_rows(
         });
     }
     for job in cron_jobs {
-        let project = project_names
-            .get(&job.project)
-            .cloned()
-            .unwrap_or_default();
+        let project = job
+            .project
+            .and_then(|id| project_names.get(&id).cloned())
+            .unwrap_or_else(|| "Global".to_owned());
         rows.push(ProcessRow {
             target: Target::CronJob(job.id),
             project,
@@ -180,7 +183,8 @@ pub fn project_names(
         .collect();
     let by_id: HashMap<_, _> = projects.iter().map(|p| (p.id, p.name.as_str())).collect();
     for job in cron_jobs {
-        if let Some(name) = by_id.get(&job.project)
+        if let Some(pid) = job.project
+            && let Some(name) = by_id.get(&pid)
             && !name.is_empty()
         {
             names.insert((*name).to_owned());
@@ -340,7 +344,7 @@ mod tests {
         }];
         let jobs = vec![CronJobInfo {
             id: CronJobId(5),
-            project: ProjectId(1),
+            project: Some(ProjectId(1)),
             name: "nightly".to_owned(),
             schedule: "every 1h".to_owned(),
             command: "true".to_owned(),

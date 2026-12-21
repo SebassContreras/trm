@@ -36,6 +36,8 @@ pub enum StoreError {
     InvalidLayout(String),
     #[error("a project already uses that folder: {0}")]
     DuplicateProject(String),
+    #[error("global cron jobs only run in background mode")]
+    GlobalCronCannotUsePane,
 }
 
 #[derive(Debug, thiserror::Error)]

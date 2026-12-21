@@ -451,6 +451,29 @@ fn serve_requests(
                     .map(|job| ServerMessage::CronJobCreated { job });
                 reply(queue, created)?;
             }
+            ClientMessage::UpdateCronJob {
+                job,
+                name,
+                schedule: text,
+                command,
+                mode,
+            } => {
+                let updated = check_name(Some(&name))
+                    .and_then(|()| check_command(&command))
+                    .and_then(|()| {
+                        let next_run = cron::next_run(sessions.store(), &text, cron::unix_now())?;
+                        Ok(sessions.store().update_cron_job(
+                            job,
+                            &name,
+                            text.trim(),
+                            &command,
+                            mode,
+                            next_run,
+                        )?)
+                    })
+                    .map(|job| ServerMessage::CronJobUpdated { job });
+                reply(queue, updated)?;
+            }
             ClientMessage::GetTimezone => {
                 let zone = sessions
                     .store()

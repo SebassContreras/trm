@@ -18,6 +18,7 @@ pub const AGENTS_PANEL_NAME: &str = "trm.agents";
 pub const FILES_PANEL_NAME: &str = "trm.files";
 pub const GIT_PANEL_NAME: &str = "trm.git";
 pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
+pub const CRON_GLOBAL_PANEL_NAME: &str = "trm.cron_global";
 pub const PROCESSES_PANEL_NAME: &str = "trm.processes";
 pub const SETTINGS_PANEL_NAME: &str = "trm.settings";
 
@@ -98,6 +99,14 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "clock",
         default_dock: DefaultDock::Right,
         default_order: 2,
+        default_open: false,
+    },
+    PanelEntry {
+        panel_name: CRON_GLOBAL_PANEL_NAME,
+        title: "Cron (global)",
+        icon: "clock",
+        default_dock: DefaultDock::Right,
+        default_order: 3,
         default_open: false,
     },
     PanelEntry {
@@ -187,7 +196,7 @@ mod tests {
     #[test]
     fn catalogue_has_unique_names_and_default_places() {
         assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
-        assert_eq!(PANEL_CATALOGUE.len(), 7);
+        assert_eq!(PANEL_CATALOGUE.len(), 8);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
             vec![PROJECTS_PANEL_NAME, AGENTS_PANEL_NAME]

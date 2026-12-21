@@ -6,7 +6,7 @@
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -112,10 +112,15 @@ impl Store {
                 source,
             }
         })?;
-        Self::init(conn)
+        Self::init_at(conn, Some(path))
     }
 
+    #[cfg(test)]
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        Self::init_at(conn, None)
+    }
+
+    fn init_at(conn: Connection, db_path: Option<&Path>) -> Result<Self, StoreError> {
         // Cascading deletes rely on this; SQLite leaves it off by default.
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -150,6 +155,14 @@ impl Store {
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_5} PRAGMA user_version = 5; COMMIT;"
             ))?;
+        }
+        if version < 6 {
+            if let Some(path) = db_path
+                && version > 0
+            {
+                backup_before_v6(&conn, path)?;
+            }
+            migrate_to_v6(&conn)?;
         }
         forget_closed_panes(&conn)?;
         Ok(Self {
@@ -670,6 +683,66 @@ fn load_tab(tx: &Transaction<'_>, tab: TabId) -> Result<(TabInfo, String), Store
     ))
 }
 
+fn backup_before_v6(conn: &Connection, db_path: &Path) -> Result<(), StoreError> {
+    let mut backup_path = db_path.as_os_str().to_owned();
+    backup_path.push(".bak-v5");
+    let backup_path = PathBuf::from(backup_path);
+    let mut dst = Connection::open(&backup_path)?;
+    let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
+    backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+    drop(backup);
+    drop(dst);
+    fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        StoreError::Io {
+            path: backup_path,
+            source,
+        }
+    })?;
+    Ok(())
+}
+
+fn migrate_to_v6(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<(), StoreError> {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE cron_jobs_new (
+                 id         INTEGER PRIMARY KEY,
+                 project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+                 name       TEXT NOT NULL,
+                 schedule   TEXT NOT NULL,
+                 command    TEXT NOT NULL,
+                 mode       INTEGER NOT NULL,
+                 enabled    INTEGER NOT NULL,
+                 next_run   INTEGER
+             );
+             INSERT INTO cron_jobs_new (id, project_id, name, schedule, command, mode, enabled, next_run)
+             SELECT id, project_id, name, schedule, command, mode, enabled, next_run FROM cron_jobs;
+             DROP TABLE cron_jobs;
+             ALTER TABLE cron_jobs_new RENAME TO cron_jobs;
+             PRAGMA user_version = 6;",
+        )?;
+        let fk_violations = {
+            let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let count = stmt.query_map([], |_| Ok(()))?.count();
+            count
+        };
+        if fk_violations > 0 {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(StoreError::InvalidLayout(
+                "foreign key check failed during v6 migration".to_owned(),
+            ));
+        }
+        conn.execute_batch("COMMIT;")?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    conn.pragma_update(None, "foreign_keys", true)?;
+    res
+}
+
 /// Job runs stop pointing at panes that no longer exist: after a restart their ids may be
 /// given to other panes.
 fn forget_closed_panes(conn: &Connection) -> Result<(), StoreError> {
@@ -708,6 +781,7 @@ impl From<StoreError> for ProtocolError {
             StoreError::UnknownCronJob(job) => ProtocolError::UnknownCronJob { job },
             StoreError::InvalidLayout(reason) => ProtocolError::InvalidLayout { reason },
             StoreError::DuplicateProject(name) => ProtocolError::DuplicateProject { name },
+            StoreError::GlobalCronCannotUsePane => ProtocolError::GlobalCronCannotUsePane,
             other => ProtocolError::Storage {
                 reason: other.to_string(),
             },
@@ -873,6 +947,42 @@ mod tests {
             store.create_project("dup2", &link.to_string_lossy()),
             Err(StoreError::DuplicateProject(ref name)) if name == "repo"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v5_to_v6_preserves_jobs_runs_and_writes_backup() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("workspace.db");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.pragma_update(None, "foreign_keys", true)?;
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5}
+                 PRAGMA user_version = 5;
+                 INSERT INTO projects (id, name, root, closed) VALUES (1, 'app', '/tmp', 0);
+                 INSERT INTO cron_jobs (id, project_id, name, schedule, command, mode, enabled, next_run)
+                 VALUES (42, 1, 'check', 'every 5m', 'true', 0, 1, 12345);
+                 INSERT INTO cron_runs (id, job_id, started, finished, status, summary)
+                 VALUES (7, 42, 100, 101, 1, 'ok');
+                 COMMIT;"
+            ))?;
+        }
+
+        let store = Store::open(&db_path)?;
+        let jobs = store.cron_jobs()?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, trm_proto::CronJobId(42));
+        assert_eq!(jobs[0].project, Some(ProjectId(1)));
+        let runs = store.cron_runs(Some(trm_proto::CronJobId(42)), 10)?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, trm_proto::CronRunId(7));
+
+        let mut bak = db_path.as_os_str().to_owned();
+        bak.push(".bak-v5");
+        let bak_path = PathBuf::from(bak);
+        assert!(bak_path.exists());
+        assert_eq!(fs::metadata(&bak_path)?.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
 }

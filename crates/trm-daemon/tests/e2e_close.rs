@@ -358,7 +358,7 @@ fn repeat_job(command: &str) -> Result<(usize, Vec<CronRunInfo>), Box<dyn Error>
     let mut client = daemon.client()?;
     let project = client.project(daemon.dir.path())?;
     match client.call(&ClientMessage::CreateCronJob {
-        project,
+        project: Some(project),
         name: "often".to_owned(),
         schedule: "every 1s".to_owned(),
         command: command.to_owned(),

@@ -128,9 +128,9 @@ impl Client {
         }
     }
 
-    fn job(
+    fn job_opt(
         &mut self,
-        project: ProjectId,
+        project: Option<ProjectId>,
         name: &str,
         schedule: &str,
         command: &str,
@@ -143,6 +143,17 @@ impl Client {
             command: command.to_owned(),
             mode,
         })
+    }
+
+    fn job(
+        &mut self,
+        project: ProjectId,
+        name: &str,
+        schedule: &str,
+        command: &str,
+        mode: CronMode,
+    ) -> Result<ServerMessage, Box<dyn Error>> {
+        self.job_opt(Some(project), name, schedule, command, mode)
     }
 
     fn created(
@@ -371,5 +382,64 @@ fn bad_requests_get_typed_errors_and_leave_nothing_behind() -> TestResult {
         client.call(&ClientMessage::DeleteCronJob { job: job.id })?,
         ServerMessage::Error(ProtocolError::UnknownCronJob { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn global_cron_persists_updates_survives_project_removal_and_rejects_pane_mode() -> TestResult {
+    let mut daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let proj_dir = daemon.dir.path().join("proj-a");
+    std::fs::create_dir_all(&proj_dir)?;
+    let project = client.project("proj-a", &proj_dir.to_string_lossy())?;
+
+    // Global + PersistentPane must be refused.
+    let bad = client.job_opt(None, "bad-global", "every 5m", "true", CronMode::PersistentPane)?;
+    assert_eq!(bad, ServerMessage::Error(ProtocolError::GlobalCronCannotUsePane));
+
+    // Create a global background job and a project job.
+    let global = match client.job_opt(None, "global-clean", "every 10m", "pwd", CronMode::Background)? {
+        ServerMessage::CronJobCreated { job } => job,
+        other => return Err(format!("expected CronJobCreated, got {other:?}").into()),
+    };
+    assert_eq!(global.project, None);
+    let _proj_job = client.created(project, "proj-job", "every 10m", "true", CronMode::Background)?;
+
+    // Update global job: next_run moves and enabled stays true.
+    let updated = match client.call(&ClientMessage::UpdateCronJob {
+        job: global.id,
+        name: "global-clean-v2".to_owned(),
+        schedule: "every 1h".to_owned(),
+        command: "echo hi".to_owned(),
+        mode: CronMode::Background,
+    })? {
+        ServerMessage::CronJobUpdated { job } => job,
+        other => return Err(format!("expected CronJobUpdated, got {other:?}").into()),
+    };
+    assert_eq!(updated.name, "global-clean-v2");
+    assert!(updated.enabled);
+    assert_ne!(updated.next_run, global.next_run);
+
+    // Removing the project deletes only its own job, keeping the global job.
+    assert_eq!(
+        client.call(&ClientMessage::RemoveProject { project })?,
+        ServerMessage::ProjectRemoved { project }
+    );
+
+    // Restart daemon and verify the global job survived with updated fields.
+    drop(client);
+    daemon.stop();
+    daemon.launch()?;
+    let mut client = daemon.client()?;
+    match client.call(&ClientMessage::ListCronJobs)? {
+        ServerMessage::CronJobs { jobs } => {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, global.id);
+            assert_eq!(jobs[0].project, None);
+            assert_eq!(jobs[0].name, "global-clean-v2");
+        }
+        other => return Err(format!("expected CronJobs, got {other:?}").into()),
+    }
+
     Ok(())
 }

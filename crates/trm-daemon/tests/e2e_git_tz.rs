@@ -285,7 +285,7 @@ fn the_time_zone_defaults_to_madrid_is_validated_and_moves_daily_jobs() -> TestR
     ));
 
     let ServerMessage::CronJobCreated { job } = fx.call(&ClientMessage::CreateCronJob {
-        project,
+        project: Some(project),
         name: "morning".to_owned(),
         schedule: "daily 09:00".to_owned(),
         command: "true".to_owned(),

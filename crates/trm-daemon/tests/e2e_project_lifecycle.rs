@@ -146,7 +146,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
 
     // Create two cron jobs: one enabled, one disabled; save a project layout.
     let job_enabled = match fx.call(&ClientMessage::CreateCronJob {
-        project: project.id,
+        project: Some(project.id),
         name: "tick".to_owned(),
         schedule: "every 5s".to_owned(),
         command: "true".to_owned(),
@@ -156,7 +156,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         other => return Err(format!("expected CronJobCreated, got {other:?}").into()),
     };
     let job_disabled = match fx.call(&ClientMessage::CreateCronJob {
-        project: project.id,
+        project: Some(project.id),
         name: "off".to_owned(),
         schedule: "every 5s".to_owned(),
         command: "true".to_owned(),

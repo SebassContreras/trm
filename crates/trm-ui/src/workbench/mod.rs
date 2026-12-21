@@ -32,12 +32,12 @@ use gpui_kit::{
 use self::{
     agents_panel::AgentsPanel,
     catalogue::{
-        AGENTS_PANEL_NAME, CENTRE_PANEL_NAME, CRON_PROJECT_PANEL_NAME, DefaultDock,
-        FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME,
+        AGENTS_PANEL_NAME, CENTRE_PANEL_NAME, CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME,
+        DefaultDock, FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME,
         PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME, default_dock_panels, validate_catalogue,
     },
     centre::CentrePanel,
-    cron_panel::{CronFormRequest, CronPanel},
+    cron_panel::{CronFormRequest, CronPanel, CronScope},
     files_panel::FilesPanel,
     git_panel::GitPanel,
     layout_math::{DEFAULT_LEFT_DOCK_WIDTH, clamp_dock_extent},
@@ -77,6 +77,7 @@ pub struct Workbench {
     pub files: Entity<FilesPanel>,
     pub git: Entity<GitPanel>,
     pub cron_project: Entity<CronPanel>,
+    pub cron_global: Entity<CronPanel>,
     pub processes: Entity<ProcessesPanel>,
     pub settings: Entity<SettingsPanel>,
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
@@ -98,6 +99,7 @@ impl Workbench {
             FILES_PANEL_NAME => Some(panel_handle(self.files.clone())),
             GIT_PANEL_NAME => Some(panel_handle(self.git.clone())),
             CRON_PROJECT_PANEL_NAME => Some(panel_handle(self.cron_project.clone())),
+            CRON_GLOBAL_PANEL_NAME => Some(panel_handle(self.cron_global.clone())),
             PROCESSES_PANEL_NAME => Some(panel_handle(self.processes.clone())),
             SETTINGS_PANEL_NAME => Some(panel_handle(self.settings.clone())),
             _ => None,
@@ -131,6 +133,10 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
     register_panel(cx, CRON_PROJECT_PANEL_NAME, move |_, _, _| {
         panel_handle(cron_project.clone())
     });
+    let cron_global = wb.cron_global.clone();
+    register_panel(cx, CRON_GLOBAL_PANEL_NAME, move |_, _, _| {
+        panel_handle(cron_global.clone())
+    });
     let processes = wb.processes.clone();
     register_panel(cx, PROCESSES_PANEL_NAME, move |_, _, _| {
         panel_handle(processes.clone())
@@ -160,7 +166,22 @@ pub fn create_workbench(
     let agents = cx.new(|cx| AgentsPanel::new(handle.clone(), cx));
     let files = cx.new(|cx| FilesPanel::new(handle.clone(), cx));
     let git = cx.new(|cx| GitPanel::new(handle.clone(), cx));
-    let cron_project = cx.new(|cx| CronPanel::new(handle.clone(), cron_form_request.clone(), cx));
+    let cron_project = cx.new(|cx| {
+        CronPanel::new(
+            CronScope::Project,
+            handle.clone(),
+            cron_form_request.clone(),
+            cx,
+        )
+    });
+    let cron_global = cx.new(|cx| {
+        CronPanel::new(
+            CronScope::Global,
+            handle.clone(),
+            cron_form_request.clone(),
+            cx,
+        )
+    });
     let processes = cx.new(|cx| ProcessesPanel::new(handle.clone(), cx));
     let settings = cx.new(|cx| {
         SettingsPanel::new(
@@ -183,6 +204,7 @@ pub fn create_workbench(
         files,
         git,
         cron_project,
+        cron_global,
         processes,
         settings,
         cron_form_request,
@@ -417,6 +439,7 @@ pub fn close_panel(
         FILES_PANEL_NAME => area.remove_panel(workbench.files.clone(), window, cx),
         GIT_PANEL_NAME => area.remove_panel(workbench.git.clone(), window, cx),
         CRON_PROJECT_PANEL_NAME => area.remove_panel(workbench.cron_project.clone(), window, cx),
+        CRON_GLOBAL_PANEL_NAME => area.remove_panel(workbench.cron_global.clone(), window, cx),
         PROCESSES_PANEL_NAME => area.remove_panel(workbench.processes.clone(), window, cx),
         SETTINGS_PANEL_NAME => area.remove_panel(workbench.settings.clone(), window, cx),
         _ => {}

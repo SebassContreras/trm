@@ -72,7 +72,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct RunningCron {
-    project: ProjectId,
+    project: Option<ProjectId>,
     marker: Marker,
     killed: Arc<AtomicBool>,
 }
@@ -106,7 +106,7 @@ impl CronRegistry {
         let markers: Vec<Marker> = {
             let runs = lock(&self.runs);
             runs.values()
-                .filter(|entry| entry.project == project)
+                .filter(|entry| entry.project == Some(project))
                 .map(|entry| {
                     entry.killed.store(true, Ordering::Release);
                     entry.marker.clone()
@@ -126,7 +126,7 @@ impl CronRegistry {
     pub fn has_running_for(&self, project: ProjectId) -> bool {
         lock(&self.runs)
             .values()
-            .any(|entry| entry.project == project)
+            .any(|entry| entry.project == Some(project))
     }
 }
 
@@ -210,7 +210,7 @@ pub fn reschedule_daily(sessions: &Sessions) -> Result<(), StoreError> {
 pub fn reschedule_project(sessions: &Sessions, project: ProjectId) -> Result<(), StoreError> {
     let now = unix_now();
     for job in sessions.store().cron_jobs()? {
-        if job.project == project && job.enabled {
+        if job.project == Some(project) && job.enabled {
             advance(sessions, &job, now)?;
         }
     }
@@ -322,8 +322,9 @@ impl Scheduler {
 
     /// A new tab named after the job, with one pane that is typed the command.
     fn open_pane(&self, job: &CronJobInfo) -> Result<SessionId, ProtocolError> {
+        let project = job.project.ok_or(ProtocolError::GlobalCronCannotUsePane)?;
         let store = self.sessions.store();
-        let tab = store.create_tab(job.project, &job.name)?;
+        let tab = store.create_tab(project, &job.name)?;
         let (session, pane) = self.sessions.spawn_detached_pane(NewPane {
             tab: tab.id,
             name: Some(&job.name),
@@ -361,10 +362,11 @@ impl Scheduler {
     }
 
     fn job_root(&self, job: &CronJobInfo) -> Option<String> {
+        let project_id = job.project?;
         match self.sessions.store().projects() {
             Ok(projects) => projects
                 .into_iter()
-                .find(|p| p.id == job.project)
+                .find(|p| p.id == project_id)
                 .map(|p| p.root),
             Err(e) => {
                 eprintln!(
@@ -387,7 +389,7 @@ struct Finished {
 fn execute(
     command: &str,
     root: Option<&str>,
-    tracked: Option<(CronRunId, ProjectId, &CronRegistry)>,
+    tracked: Option<(CronRunId, Option<ProjectId>, &CronRegistry)>,
 ) -> std::io::Result<Finished> {
     let token = reaper::new_token()?;
     let mut shell = Command::new(login_shell());

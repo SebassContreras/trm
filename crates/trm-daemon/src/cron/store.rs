@@ -48,7 +48,7 @@ fn status_of(code: i64) -> CronRunStatus {
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobInfo> {
     Ok(CronJobInfo {
         id: CronJobId(uid(row, 0)?),
-        project: ProjectId(uid(row, 1)?),
+        project: row.get::<_, Option<i64>>(1)?.map(|id| ProjectId(row_id(id))),
         name: row.get(2)?,
         schedule: row.get(3)?,
         command: row.get(4)?,
@@ -75,7 +75,7 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronRunInfo> {
 
 /// A job to store.
 pub struct NewJob<'a> {
-    pub project: ProjectId,
+    pub project: Option<ProjectId>,
     pub name: &'a str,
     pub schedule: &'a str,
     pub command: &'a str,
@@ -85,15 +85,20 @@ pub struct NewJob<'a> {
 
 impl Store {
     pub fn create_cron_job(&self, job: &NewJob<'_>) -> Result<CronJobInfo, StoreError> {
-        if !self.projects()?.iter().any(|p| p.id == job.project) {
-            return Err(StoreError::UnknownProject(job.project));
+        if job.project.is_none() && job.mode == CronMode::PersistentPane {
+            return Err(StoreError::GlobalCronCannotUsePane);
+        }
+        if let Some(project) = job.project
+            && !self.projects()?.iter().any(|p| p.id == project)
+        {
+            return Err(StoreError::UnknownProject(project));
         }
         let conn = self.conn();
         conn.execute(
             "INSERT INTO cron_jobs (project_id, name, schedule, command, mode, enabled, next_run)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
             params![
-                sql(job.project.0),
+                job.project.map(|p| sql(p.0)),
                 job.name,
                 job.schedule,
                 job.command,
@@ -111,6 +116,36 @@ impl Store {
             enabled: true,
             next_run: Some(job.next_run),
         })
+    }
+
+    pub fn update_cron_job(
+        &self,
+        id: CronJobId,
+        name: &str,
+        schedule: &str,
+        command: &str,
+        mode: CronMode,
+        next_run: u64,
+    ) -> Result<CronJobInfo, StoreError> {
+        let existing = self.cron_job(id)?.ok_or(StoreError::UnknownCronJob(id))?;
+        if existing.project.is_none() && mode == CronMode::PersistentPane {
+            return Err(StoreError::GlobalCronCannotUsePane);
+        }
+        let next_run_sql = existing.enabled.then_some(sql(next_run));
+        self.conn().execute(
+            "UPDATE cron_jobs
+             SET name = ?1, schedule = ?2, command = ?3, mode = ?4, next_run = ?5
+             WHERE id = ?6",
+            params![
+                name,
+                schedule,
+                command,
+                mode_code(mode),
+                next_run_sql,
+                sql(id.0)
+            ],
+        )?;
+        self.cron_job(id)?.ok_or(StoreError::UnknownCronJob(id))
     }
 
     pub fn cron_jobs(&self) -> Result<Vec<CronJobInfo>, StoreError> {
@@ -173,7 +208,7 @@ impl Store {
         let mut statement = conn.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM cron_jobs
              WHERE enabled = 1 AND next_run IS NOT NULL AND next_run <= ?1
-               AND EXISTS (SELECT 1 FROM projects WHERE projects.id = cron_jobs.project_id AND projects.closed = 0)
+               AND (project_id IS NULL OR EXISTS (SELECT 1 FROM projects WHERE projects.id = cron_jobs.project_id AND projects.closed = 0))
              ORDER BY next_run, id"
         ))?;
         let rows = statement.query_map([sql(now)], job_row)?;
@@ -287,7 +322,7 @@ mod tests {
     fn job(store: &Store, next_run: u64) -> Result<CronJobInfo, StoreError> {
         let project = store.create_project("p", "/tmp")?;
         store.create_cron_job(&NewJob {
-            project: project.id,
+            project: Some(project.id),
             name: "nightly",
             schedule: "every 1h",
             command: "true",
