@@ -815,6 +815,35 @@ pub enum ClientMessage {
         session: SessionId,
         cells: Option<u16>,
     },
+    /// Renames an existing tab. Answers with `TabUpdated`.
+    RenameTab {
+        tab: TabId,
+        title: String,
+    },
+    /// Reports structured status-line telemetry from an agent running in `session`.
+    AgentStatusLine {
+        session: SessionId,
+        token: String,
+        status_line: AgentStatusLine,
+    },
+}
+
+/// Structured status-line info reported by `trm statusline` for `claude` and `agy`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentStatusLine {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_pct: Option<u8>,
+    pub cycle_mode: Option<String>,
+    pub cwd: Option<String>,
+    pub repo: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+    pub has_upstream: bool,
+    pub stash: u32,
 }
 
 /// Scope of a persisted workbench layout.
@@ -1087,6 +1116,11 @@ pub enum ServerMessage {
     PanePinned {
         session: SessionId,
         cells: Option<u16>,
+    },
+    /// Broadcast whenever an agent reports updated status-line telemetry.
+    AgentStatusLineChanged {
+        session: SessionId,
+        status_line: AgentStatusLine,
     },
 }
 

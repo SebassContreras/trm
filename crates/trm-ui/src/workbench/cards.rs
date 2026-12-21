@@ -5,7 +5,7 @@ use alacritty_terminal::{
     grid::Dimensions as _,
     index::{Column, Line, Point},
 };
-use trm_proto::{AgentKind, AgentStatus, SessionId};
+use trm_proto::{AgentKind, AgentStatus, AgentStatusLine, SessionId};
 
 use crate::client::Model;
 
@@ -17,13 +17,7 @@ pub struct AgentCard {
     pub pane_name: String,
     pub cwd: String,
     pub tail_lines: Vec<String>,
-}
-
-pub fn agent_label(agent: AgentKind) -> &'static str {
-    match agent {
-        AgentKind::Claude => "Claude",
-        AgentKind::Agy => "Agy",
-    }
+    pub status_line: Option<AgentStatusLine>,
 }
 
 pub fn status_label(status: AgentStatus) -> &'static str {
@@ -102,6 +96,7 @@ pub fn cards_for_tab(model: &Model) -> Vec<AgentCard> {
                 pane_name: pane.info.name.clone(),
                 cwd: cwd.clone(),
                 tail_lines: screen_tail(pane, 4),
+                status_line: model.status_lines.get(&session).cloned(),
             })
         })
         .collect();

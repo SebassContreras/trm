@@ -1,3 +1,5 @@
+mod statusline;
+
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -68,6 +70,14 @@ enum Command {
     /// Report an agent lifecycle hook event to the daemon (always exits 0).
     #[command(hide = true)]
     Hook { event: String },
+    /// Report agent status-line telemetry to the daemon and optionally wrap an existing command.
+    #[command(hide = true)]
+    Statusline {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        wrap: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -86,9 +96,16 @@ struct Until {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Hook { event } = cli.command {
-        send_hook(cli.socket, &event);
-        return ExitCode::SUCCESS;
+    match cli.command {
+        Command::Hook { event } => {
+            send_hook(cli.socket, &event);
+            return ExitCode::SUCCESS;
+        }
+        Command::Statusline { agent, wrap } => {
+            statusline::run(cli.socket, agent, wrap);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -149,7 +166,9 @@ fn run(cli: Cli) -> Result<(), CtlError> {
             until,
             timeout,
         } => wait(conn, &pane, &until, timeout.map(Duration::from_secs)),
-        Command::Hook { .. } => unreachable!("handled before connecting"),
+        Command::Hook { .. } | Command::Statusline { .. } => {
+            unreachable!("handled before connecting")
+        }
     }
 }
 

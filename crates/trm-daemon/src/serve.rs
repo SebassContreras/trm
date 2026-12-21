@@ -414,6 +414,18 @@ fn serve_requests(
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
+            ClientMessage::AgentStatusLine {
+                session,
+                token,
+                status_line,
+            } => {
+                let res = sessions
+                    .get(session)
+                    .and_then(|s| s.apply_status_line(&token, status_line));
+                if let Err(e) = res {
+                    send(queue, ServerMessage::Error(e))?;
+                }
+            }
             ClientMessage::ResolveWindowsPath { path } => enqueue_slow(
                 slow_tx,
                 queue,
@@ -479,6 +491,13 @@ fn serve_requests(
                     .and_then(|()| Ok(sessions.store().create_tab(project, &title)?))
                     .map(|tab| ServerMessage::TabCreated { tab });
                 reply(queue, created)?;
+            }
+            ClientMessage::RenameTab { tab, title } => {
+                let trimmed = title.trim();
+                let updated = check_name(Some(trimmed))
+                    .and_then(|()| Ok(sessions.store().rename_tab(tab, trimmed)?))
+                    .map(|tab| ServerMessage::TabUpdated { tab });
+                reply(queue, updated)?;
             }
             ClientMessage::ListTabs => reply(
                 queue,

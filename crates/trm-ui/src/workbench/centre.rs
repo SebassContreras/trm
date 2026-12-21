@@ -18,11 +18,7 @@ use gpui_kit::{
 };
 use trm_proto::{Layout, MAX_TERMINAL_DIMENSION, MoveEdge, SessionId, SplitAxis, TabId};
 
-use super::{
-    cards::agent_label,
-    catalogue::CENTRE_PANEL_NAME,
-    layout_math::centre_pane_area,
-};
+use super::{catalogue::CENTRE_PANEL_NAME, layout_math::centre_pane_area};
 use crate::{
     AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, LINE_HEIGHT, MIN_COLS,
     MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
@@ -112,6 +108,11 @@ fn sibling_is_pinned(layout: &Layout, target: SessionId, pinned: &HashMap<Sessio
     }
 }
 
+struct TabRenameState {
+    tab: TabId,
+    text: String,
+}
+
 pub struct CentrePanel {
     handle: Handle,
     focus: FocusHandle,
@@ -119,6 +120,7 @@ pub struct CentrePanel {
     drag: Option<Drag>,
     selecting: Option<SessionId>,
     pane_menu: Option<PaneMenuState>,
+    renaming_tab: Option<TabRenameState>,
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
     pane_area_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -134,6 +136,7 @@ impl CentrePanel {
             drag: None,
             selecting: None,
             pane_menu: None,
+            renaming_tab: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
             pane_area_bounds: Rc::new(Cell::new(Bounds::new(
@@ -195,6 +198,37 @@ impl CentrePanel {
     }
 
     pub fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if let Some(rename) = &mut self.renaming_tab {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.renaming_tab = None;
+                }
+                "enter" => {
+                    let tab = rename.tab;
+                    let text = rename.text.trim().to_owned();
+                    self.renaming_tab = None;
+                    if !text.is_empty() {
+                        self.handle.rename_tab(tab, text);
+                    }
+                }
+                "backspace" => {
+                    rename.text.pop();
+                }
+                _ => {
+                    let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
+                    if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
+                        for ch in text.chars() {
+                            if !ch.is_control() {
+                                rename.text.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
         let Some(menu) = &mut self.pane_menu else {
             return false;
         };
@@ -247,6 +281,7 @@ impl CentrePanel {
     /// A click starts a selection: by character, by word (double) or by line (triple).
     fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
         self.pane_menu = None;
+        self.renaming_tab = None;
         self.handle.focus(pane);
         if let Some(spot) = self.spot(pane, event.position) {
             let kind = match event.click_count {
@@ -446,19 +481,11 @@ impl Render for CentrePanel {
             .map(|place| {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
-                let (pane_name, agent, rows_data) = self.handle.read(|m| {
-                    let agent = m.agents.get(&id).copied();
-                    let (name, rows_data) = m
-                        .panes
+                let rows_data = self.handle.read(|m| {
+                    m.panes
                         .get(&id)
-                        .map(|pane| {
-                            (
-                                pane.info.name.clone(),
-                                crate::capture_grid(pane, is_focused),
-                            )
-                        })
-                        .unwrap_or_default();
-                    (name, agent, rows_data)
+                        .map(|pane| crate::capture_grid(pane, is_focused))
+                        .unwrap_or_default()
                 });
                 let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
                 let menu_selected = self.pane_menu.as_ref().map_or(0, |m| m.selected);
@@ -539,42 +566,8 @@ impl Render for CentrePanel {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(if is_focused {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_COLOR
-                                    }))
-                                    .whitespace_nowrap()
-                                    .child(pane_name),
-                            )
-                            .children(agent.map(|(kind, status)| {
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(status_dot(status))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(TEXT_COLOR))
-                                            .child(agent_label(kind)),
-                                    )
-                            })),
-                    )
                     .child(
                         div()
                             .flex_none()
@@ -748,7 +741,24 @@ impl Render for CentrePanel {
                     .bg(rgb(if active { TAB_ACTIVE_COLOR } else { BAR_COLOR }))
                     .cursor_pointer()
                     .gap(px(6.0))
-                    .child(title)
+                    .child(if let Some(rename) = self.renaming_tab.as_ref().filter(|r| r.tab == id) {
+                        div()
+                            .min_w(px(48.0))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(SIDEBAR_COLOR))
+                            .border_1()
+                            .border_color(rgb(FOCUS_COLOR))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(rename.text.clone())
+                            .child(div().w(px(1.0)).h(px(13.0)).bg(rgb(FOCUS_COLOR)))
+                    } else {
+                        div().child(title.clone())
+                    })
                     .children(agent.map(|state| status_dot(state.1)))
                     .child(
                         div()
@@ -765,6 +775,7 @@ impl Render for CentrePanel {
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    this.renaming_tab = None;
                                     focus_close.focus(window, cx);
                                     this.handle.close_tab(id);
                                     cx.notify();
@@ -773,8 +784,16 @@ impl Render for CentrePanel {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             focus_select.focus(window, cx);
+                            if event.click_count >= 2 {
+                                this.renaming_tab = Some(TabRenameState {
+                                    tab: id,
+                                    text: title.clone(),
+                                });
+                            } else if this.renaming_tab.as_ref().is_some_and(|r| r.tab != id) {
+                                this.renaming_tab = None;
+                            }
                             this.handle.select_tab(id);
                             cx.notify();
                         }),
@@ -805,6 +824,7 @@ impl Render for CentrePanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.renaming_tab = None;
                             focus_new_tab.focus(window, cx);
                             this.handle.new_tab();
                             cx.notify();

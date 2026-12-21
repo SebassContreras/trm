@@ -27,10 +27,10 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
-    CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo, ProjectId,
-    ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
-    WorkbenchScope, WorkspaceTemplate, read_frame, write_frame,
+    AgentKind, AgentStatus, AgentStatusLine, ClientMessage, CronJobId, CronJobInfo, CronMode,
+    CronRunId, CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo,
+    ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest,
+    TabId, TabInfo, WorkbenchScope, WorkspaceTemplate, read_frame, write_frame,
 };
 
 use crate::{
@@ -160,6 +160,8 @@ pub struct Model {
     pub focused: Option<SessionId>,
     /// The agent running in each pane, if any, as last announced by the daemon.
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
+    /// Latest structured status-line telemetry reported by `trm statusline` per pane.
+    pub status_lines: HashMap<SessionId, AgentStatusLine>,
     pub cron_jobs: Vec<CronJobInfo>,
     /// The latest runs of all jobs, newest first.
     pub cron_runs: Vec<CronRunInfo>,
@@ -230,6 +232,7 @@ impl Model {
             closing: None,
             focused: None,
             agents: HashMap::new(),
+            status_lines: HashMap::new(),
             cron_jobs: Vec::new(),
             cron_runs: Vec::new(),
             previewing: false,
@@ -1122,6 +1125,22 @@ impl Handle {
         self.shared.post(request);
     }
 
+    pub fn rename_tab(&self, tab: TabId, title: String) {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut model = lock(&self.shared.model);
+            if let Some(slot) = model.tabs.iter_mut().find(|t| t.id == tab) {
+                slot.title = trimmed.clone();
+            }
+        }
+        self.shared.touch(DirtyFlags::TERMINAL);
+        self.shared
+            .post(ClientMessage::RenameTab { tab, title: trimmed });
+    }
+
     /// Closes a tab with everything running in it. The user is asked first if that is more
     /// than idle shells.
     pub fn close_tab(&self, tab: TabId) {
@@ -1557,6 +1576,15 @@ impl Shared {
                     .union(DirtyFlags::AGENTS)
                     .union(DirtyFlags::PROCESSES)
             }
+            ServerMessage::AgentStatusLineChanged {
+                session,
+                status_line,
+            } => {
+                lock(&self.model)
+                    .status_lines
+                    .insert(session, status_line);
+                DirtyFlags::AGENTS
+            }
             ServerMessage::FsListing {
                 project,
                 path,
@@ -1831,6 +1859,7 @@ impl Shared {
             let mut model = lock(&self.model);
             model.panes.remove(&session);
             model.agents.remove(&session);
+            model.status_lines.remove(&session);
         }
         sync.processors.remove(&session);
         sync.attached.remove(&session);

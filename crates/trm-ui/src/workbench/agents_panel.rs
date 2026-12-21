@@ -1,11 +1,9 @@
-//! Dockable Agents panel: collapsible disclosure cards for the agents
-//! (`claude`, `agy`) of the active tab only.
-
-use std::collections::HashSet;
+//! Dockable Agents panel: compact cards for the agents (`claude`, `agy`)
+//! running in the active tab, showing their live status and status-line telemetry.
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Render, Window,
+    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
+    MouseDownEvent, Render, Window,
     component::dock::{BasePanel, Panel, PanelEvent},
     div,
     prelude::{
@@ -13,22 +11,20 @@ use gpui_kit::{
     },
     px, rgb,
 };
-use trm_proto::SessionId;
+use trm_proto::AgentStatusLine;
 
 use super::{
-    cards::{agent_label, cards_for_tab, status_label},
+    cards::{cards_for_tab, status_label},
     catalogue::AGENTS_PANEL_NAME,
-    small_button,
 };
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DANGER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR,
-    TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle, status_dot,
+    BAR_COLOR, BORDER_COLOR, DANGER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
+    TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, client::Handle, status_dot,
 };
 
 pub struct AgentsPanel {
     handle: Handle,
     focus: FocusHandle,
-    expanded: HashSet<SessionId>,
 }
 
 impl AgentsPanel {
@@ -36,18 +32,11 @@ impl AgentsPanel {
         Self {
             handle,
             focus: cx.focus_handle(),
-            expanded: HashSet::new(),
         }
     }
 
     pub fn has_expanded(&self) -> bool {
-        !self.expanded.is_empty()
-    }
-
-    fn toggle_card(&mut self, session: SessionId) {
-        if !self.expanded.remove(&session) {
-            self.expanded.insert(session);
-        }
+        false
     }
 }
 
@@ -81,9 +70,7 @@ impl Focusable for AgentsPanel {
 
 impl Render for AgentsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (cards, focused_session) = self
-            .handle
-            .read(|m| (cards_for_tab(m), m.focused));
+        let (cards, focused_session) = self.handle.read(|m| (cards_for_tab(m), m.focused));
 
         if cards.is_empty() {
             return div()
@@ -102,38 +89,27 @@ impl Render for AgentsPanel {
             .into_iter()
             .map(|card| {
                 let session = card.session;
-                let is_expanded = self.expanded.contains(&session);
                 let is_focused = focused_session == Some(session);
-                let chevron = if is_expanded { "▾" } else { "▸" };
-                let kind_name = agent_label(card.agent);
                 let status_text = status_label(card.status);
 
-                let chevron_btn = div()
-                    .id(("agent-chevron", session.0))
+                let close_btn = div()
+                    .id(("agent-close", session.0))
                     .flex_none()
-                    .size(px(24.0))
-                    .rounded(px(4.0))
+                    .size(px(20.0))
+                    .rounded(px(3.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .hover(|d| d.bg(rgb(BAR_COLOR)))
-                    .focus(|d| d.border_1().border_color(rgb(FOCUS_COLOR)))
+                    .text_size(px(14.0))
+                    .text_color(rgb(DANGER_COLOR))
+                    .hover(|d| d.bg(rgb(DANGER_COLOR)).text_color(rgb(0xffffff)))
                     .cursor_pointer()
-                    .child(chevron)
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            this.toggle_card(session);
-                            cx.notify();
-                        }
-                    }))
+                    .child("×")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                             cx.stop_propagation();
-                            this.toggle_card(session);
+                            this.handle.kill_session(session);
                             cx.notify();
                         }),
                     );
@@ -143,7 +119,6 @@ impl Render for AgentsPanel {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(chevron_btn)
                     .child(status_dot(card.status))
                     .child(
                         div()
@@ -153,17 +128,20 @@ impl Render for AgentsPanel {
                             .whitespace_nowrap()
                             .text_size(px(12.0))
                             .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("{kind_name} · {}", card.pane_name)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
                             .child(status_text),
-                    );
+                    )
+                    .child(close_btn);
 
-                let mut card_box = div()
+                let body = match &card.status_line {
+                    Some(sl) => status_line_view(sl),
+                    None => div()
+                        .pl(px(14.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Waiting for status line…"),
+                };
+
+                div()
                     .flex_none()
                     .mx(px(8.0))
                     .my(px(4.0))
@@ -182,7 +160,7 @@ impl Render for AgentsPanel {
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -191,80 +169,8 @@ impl Render for AgentsPanel {
                             cx.notify();
                         }),
                     )
-                    .child(header);
-
-                if is_expanded {
-                    let tail = if card.tail_lines.is_empty() {
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .child("(no output yet)")
-                    } else {
-                        div()
-                            .p(px(6.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(SIDEBAR_COLOR))
-                            .font_family(FONT_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xcccccc))
-                            .flex()
-                            .flex_col()
-                            .children(card.tail_lines.into_iter().map(|line| {
-                                div().overflow_hidden().whitespace_nowrap().child(line)
-                            }))
-                    };
-
-                    card_box = card_box
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(card.cwd),
-                        )
-                        .child(tail)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .gap(px(6.0))
-                                .child(small_button("Focus").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.handle.focus(session);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(6.0))
-                                        .h(px(20.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0xffffff))
-                                        .bg(rgb(DANGER_COLOR))
-                                        .cursor_pointer()
-                                        .child("Close")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |this, _: &MouseDownEvent, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.handle.kill_session(session);
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        ),
-                                ),
-                        );
-                }
-
-                card_box
+                    .child(header)
+                    .child(body)
             })
             .collect();
 
@@ -279,4 +185,153 @@ impl Render for AgentsPanel {
             .flex_col()
             .children(card_divs)
     }
+}
+
+fn effort_color(effort: &str) -> u32 {
+    match effort {
+        "low" => 0x4caf50,
+        "medium" => 0xe0b84c,
+        "high" => 0xe88940,
+        "xhigh" => 0xe05252,
+        "max" => 0xb374e0,
+        _ => TEXT_COLOR,
+    }
+}
+
+fn ctx_color(pct: u8) -> u32 {
+    if pct >= 80 {
+        0xe05252
+    } else if pct >= 50 {
+        0xe0b84c
+    } else {
+        0x4caf50
+    }
+}
+
+fn status_line_view(sl: &AgentStatusLine) -> Div {
+    let mut row1 = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.0))
+        .overflow_hidden();
+
+    if let Some(model) = &sl.model {
+        row1 = row1.child(
+            div()
+                .flex_none()
+                .text_color(rgb(0xb374e0))
+                .child(model.clone()),
+        );
+    }
+
+    if let Some(effort) = &sl.effort {
+        row1 = row1.child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(effort_color(effort))),
+                )
+                .child(div().text_color(rgb(TEXT_COLOR)).child(effort.clone())),
+        );
+    }
+
+    if let Some(pct) = sl.context_pct {
+        row1 = row1.child(
+            div()
+                .flex_none()
+                .text_color(rgb(ctx_color(pct)))
+                .child(format!("{pct}%")),
+        );
+    }
+
+    if let Some(mode) = &sl.cycle_mode {
+        let color = if mode == "plan" { 0x4caf50 } else { 0xb374e0 };
+        row1 = row1.child(
+            div()
+                .flex_none()
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(SIDEBAR_COLOR))
+                .text_size(px(10.0))
+                .text_color(rgb(color))
+                .child(mode.clone()),
+        );
+    }
+
+    let mut row2 = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.0))
+        .overflow_hidden();
+
+    if let Some(repo) = &sl.repo {
+        row2 = row2.child(div().flex_none().text_color(rgb(0x4ec9b0)).child(repo.clone()));
+    }
+    if let Some(wt) = &sl.worktree {
+        row2 = row2
+            .child(div().flex_none().text_color(rgb(BORDER_COLOR)).child("·"))
+            .child(div().flex_none().text_color(rgb(0xb374e0)).child(wt.clone()));
+    }
+    if let Some(branch) = &sl.branch {
+        let mut branch_el = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(div().text_color(rgb(0x4caf50)).child(branch.clone()));
+        if sl.dirty {
+            branch_el = branch_el.child(div().text_color(rgb(0xe0b84c)).child("*"));
+        }
+        row2 = row2
+            .child(div().flex_none().text_color(rgb(BORDER_COLOR)).child("·"))
+            .child(branch_el);
+    }
+
+    if sl.has_upstream {
+        let mut sync = String::new();
+        if let Some(a) = sl.ahead {
+            sync.push_str(&format!("↑{a}"));
+        }
+        if let Some(b) = sl.behind {
+            if !sync.is_empty() {
+                sync.push(' ');
+            }
+            sync.push_str(&format!("↓{b}"));
+        }
+        if !sync.is_empty() {
+            row2 = row2.child(div().flex_none().text_color(rgb(0x6aa3e8)).child(sync));
+        }
+    } else if sl.branch.is_some() {
+        row2 = row2.child(div().flex_none().text_color(rgb(0xe05252)).child("⊘"));
+    }
+
+    if sl.stash > 0 {
+        row2 = row2.child(
+            div()
+                .flex_none()
+                .text_color(rgb(0xe0b84c))
+                .child(format!("stash:{}", sl.stash)),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .pl(px(14.0))
+        .child(row1)
+        .child(row2)
 }

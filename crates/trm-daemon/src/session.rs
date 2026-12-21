@@ -149,6 +149,10 @@ pub struct Session {
     subscribers: Mutex<Vec<Subscriber>>,
     /// The agent (`claude`, `agy`) running in the foreground of this pane, if any.
     agent: Mutex<Tracker>,
+    /// Latest status-line telemetry reported by `trm statusline` or parsed passively from screen.
+    status_line: Mutex<Option<trm_proto::AgentStatusLine>>,
+    /// True once `trm statusline` has pushed structured JSON for this session.
+    status_line_from_hook: Mutex<bool>,
 }
 
 impl Session {
@@ -218,6 +222,15 @@ impl Session {
             lagging: true,
         });
         self.resync_lagging(&mut emulator, &mut subscribers);
+        if let Some(status_line) = lock(&self.status_line).clone() {
+            let message = ServerMessage::AgentStatusLineChanged {
+                session: self.id,
+                status_line,
+            };
+            if let Some(sub) = subscribers.iter().find(|s| s.connection == connection) {
+                let _ = sub.queue.try_send(message);
+            }
+        }
     }
 
     pub fn detach(&self, connection: u64) {
@@ -311,9 +324,9 @@ impl Session {
     /// Looks at the pane's foreground process and screen, and announces a change of agent
     /// state to the attached clients.
     fn refresh_agent(&self) {
-        let seen = self
-            .foreground_agent()
-            .map(|kind| (kind, agents::classify(&self.screen_lines())));
+        let screen = self.screen_lines();
+        let fg = self.foreground_agent();
+        let seen = fg.map(|kind| (kind, agents::classify(&screen)));
         let event = lock(&self.agent).observe(seen);
         if let Some((agent, status)) = event {
             let message = ServerMessage::AgentStatus {
@@ -322,6 +335,23 @@ impl Session {
                 status,
             };
             Self::broadcast(&mut lock(&self.subscribers), &message);
+        }
+        if fg.is_none() {
+            *lock(&self.status_line) = None;
+            *lock(&self.status_line_from_hook) = false;
+        } else if !*lock(&self.status_line_from_hook)
+            && let Some(parsed) = agents::parse_status_line_from_screen(&screen)
+        {
+            let mut slot = lock(&self.status_line);
+            if slot.as_ref() != Some(&parsed) {
+                *slot = Some(parsed.clone());
+                drop(slot);
+                let message = ServerMessage::AgentStatusLineChanged {
+                    session: self.id,
+                    status_line: parsed,
+                };
+                Self::broadcast(&mut lock(&self.subscribers), &message);
+            }
         }
     }
 
@@ -385,6 +415,27 @@ impl Session {
             };
             Self::broadcast(&mut lock(&self.subscribers), &message);
         }
+        Ok(())
+    }
+
+    /// Broadcasts updated status-line telemetry from an agent running in this session.
+    pub fn apply_status_line(
+        &self,
+        token: &str,
+        status_line: trm_proto::AgentStatusLine,
+    ) -> Result<(), ProtocolError> {
+        if token != self.token {
+            return Err(ProtocolError::InvalidCommand {
+                reason: "invalid session token".to_owned(),
+            });
+        }
+        *lock(&self.status_line_from_hook) = true;
+        *lock(&self.status_line) = Some(status_line.clone());
+        let message = ServerMessage::AgentStatusLineChanged {
+            session: self.id,
+            status_line,
+        };
+        Self::broadcast(&mut lock(&self.subscribers), &message);
         Ok(())
     }
 
@@ -973,6 +1024,8 @@ impl Sessions {
                 seq: 0,
             }),
             agent: Mutex::new(Tracker::default()),
+            status_line: Mutex::new(None),
+            status_line_from_hook: Mutex::new(false),
             subscribers: Mutex::new(
                 subscriber
                     .map(|(connection, queue)| Subscriber {
@@ -1306,12 +1359,26 @@ fn spawn_shell(
     let mut command = Command::new(login_shell());
     if let Some(argv) = &pane.command {
         let mut args = argv.clone();
-        let is_claude = args
-            .first()
-            .is_some_and(|p| p.rsplit('/').next() == Some("claude"));
-        if is_claude && let Some(trm) = trm_ctl_exe() {
+        let program = args.first().and_then(|p| p.rsplit('/').next());
+        let is_claude = program == Some("claude");
+        let is_agy = program == Some("agy");
+        if (is_claude || is_agy)
+            && let Some(trm) = trm_ctl_exe()
+        {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let settings = if is_claude {
+                let orig = home
+                    .as_ref()
+                    .and_then(|h| agents::read_statusline_command(&h.join(".claude/settings.json")));
+                agents::claude_hooks_settings(&trm, orig.as_deref())
+            } else {
+                let orig = home.as_ref().and_then(|h| {
+                    agents::read_statusline_command(&h.join(".gemini/antigravity-cli/settings.json"))
+                });
+                agents::agy_statusline_settings(&trm, orig.as_deref())
+            };
             args.push("--settings".to_owned());
-            args.push(agents::claude_hooks_settings(&trm));
+            args.push(settings);
         }
         command.args(["-lc", "exec \"$@\"", "trm"]).args(&args);
     } else {

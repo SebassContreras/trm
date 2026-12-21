@@ -411,6 +411,19 @@ impl Store {
         })
     }
 
+    pub fn rename_tab(&self, tab: TabId, title: &str) -> Result<TabInfo, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let (mut info, _) = load_tab(&tx, tab)?;
+        tx.execute(
+            "UPDATE tabs SET title = ?1 WHERE id = ?2",
+            params![title, sql(tab.0)],
+        )?;
+        tx.commit()?;
+        info.title = title.to_owned();
+        Ok(info)
+    }
+
     pub fn tabs(&self) -> Result<Vec<TabInfo>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
@@ -1259,6 +1272,24 @@ mod tests {
         let bak_path = PathBuf::from(bak);
         assert!(bak_path.exists());
         assert_eq!(fs::metadata(&bak_path)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_tab_persists_and_rejects_unknown_tab() -> TestResult {
+        let store = Store::in_memory()?;
+        let project = store.create_project("app", "/tmp")?;
+        let tab = store.create_tab(project.id, "tab 1")?;
+
+        let renamed = store.rename_tab(tab.id, "backend")?;
+        assert_eq!(renamed.title, "backend");
+        let tabs = store.tabs()?;
+        assert_eq!(tabs[0].title, "backend");
+
+        assert!(matches!(
+            store.rename_tab(TabId(999), "nope"),
+            Err(StoreError::UnknownTab(TabId(999)))
+        ));
         Ok(())
     }
 }
