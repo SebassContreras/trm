@@ -33,9 +33,25 @@ impl StdioTransport {
     /// `socket` selects a daemon other than the default one.
     pub fn spawn_wsl(daemon_path: &str, socket: Option<&str>) -> Result<Self, TransportError> {
         let mut command = Command::new("wsl.exe");
+        if daemon_path.contains('/') {
+            command
+                .args(["-e", daemon_path, "connect"])
+                .args(socket.into_iter().flat_map(|path| ["--socket", path]));
+        } else {
+            // `wsl.exe -e` skips ~/.cargo/bin and ~/.local/bin; include them via POSIX sh.
+            command
+                .args([
+                    "-e",
+                    "sh",
+                    "-c",
+                    r#"PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH" exec "$@""#,
+                    "_",
+                    daemon_path,
+                    "connect",
+                ])
+                .args(socket.into_iter().flat_map(|path| ["--socket", path]));
+        }
         command
-            .args(["-e", daemon_path, "connect"])
-            .args(socket.into_iter().flat_map(|path| ["--socket", path]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
