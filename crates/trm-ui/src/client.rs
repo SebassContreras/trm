@@ -110,6 +110,11 @@ pub struct PaneView {
 }
 
 impl PaneView {
+    #[cfg(test)]
+    pub(crate) fn for_test(info: PaneInfo, cols: u16, rows: u16) -> Self {
+        Self::new(info, cols, rows)
+    }
+
     fn new(info: PaneInfo, cols: u16, rows: u16) -> Self {
         let term = Term::new(
             Config::default(),
@@ -198,6 +203,11 @@ pub fn most_urgent(
 }
 
 impl Model {
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         Self {
             status: Status::Connecting,
@@ -250,6 +260,7 @@ impl Model {
     }
 
     /// The states the agents of `project` are in, each once, the most urgent first.
+    #[cfg(test)]
     pub fn project_states(&self, project: ProjectId) -> Vec<AgentStatus> {
         let states: Vec<AgentStatus> = self
             .tabs

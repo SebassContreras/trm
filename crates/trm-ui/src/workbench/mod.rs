@@ -1,5 +1,7 @@
 //! Workbench shell built on `gpui-component` `DockArea` + `DockSkin`.
 
+pub mod agents_panel;
+pub mod cards;
 pub mod catalogue;
 pub mod centre;
 pub mod cron_panel;
@@ -28,10 +30,11 @@ use gpui_kit::{
 };
 
 use self::{
+    agents_panel::AgentsPanel,
     catalogue::{
-        CENTRE_PANEL_NAME, CRON_PROJECT_PANEL_NAME, DefaultDock, FILES_PANEL_NAME,
-        GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME,
-        SETTINGS_PANEL_NAME, default_dock_panels, validate_catalogue,
+        AGENTS_PANEL_NAME, CENTRE_PANEL_NAME, CRON_PROJECT_PANEL_NAME, DefaultDock,
+        FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME,
+        PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME, default_dock_panels, validate_catalogue,
     },
     centre::CentrePanel,
     cron_panel::{CronFormRequest, CronPanel},
@@ -70,6 +73,7 @@ pub struct Workbench {
     pub _dock_skin: Rc<DockSkin>,
     pub centre: Entity<CentrePanel>,
     pub projects: Entity<ProjectsPanel>,
+    pub agents: Entity<AgentsPanel>,
     pub files: Entity<FilesPanel>,
     pub git: Entity<GitPanel>,
     pub cron_project: Entity<CronPanel>,
@@ -90,6 +94,7 @@ impl Workbench {
     fn panel_handle_for(&self, panel_name: &str) -> Option<Arc<dyn BasePanelView>> {
         match panel_name {
             PROJECTS_PANEL_NAME => Some(panel_handle(self.projects.clone())),
+            AGENTS_PANEL_NAME => Some(panel_handle(self.agents.clone())),
             FILES_PANEL_NAME => Some(panel_handle(self.files.clone())),
             GIT_PANEL_NAME => Some(panel_handle(self.git.clone())),
             CRON_PROJECT_PANEL_NAME => Some(panel_handle(self.cron_project.clone())),
@@ -109,6 +114,10 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
     let projects = wb.projects.clone();
     register_panel(cx, PROJECTS_PANEL_NAME, move |_, _, _| {
         panel_handle(projects.clone())
+    });
+    let agents = wb.agents.clone();
+    register_panel(cx, AGENTS_PANEL_NAME, move |_, _, _| {
+        panel_handle(agents.clone())
     });
     let files = wb.files.clone();
     register_panel(cx, FILES_PANEL_NAME, move |_, _, _| {
@@ -148,6 +157,7 @@ pub fn create_workbench(
     let layout_dirty = Rc::new(Cell::new(false));
     let centre = cx.new(|cx| CentrePanel::new(handle.clone(), cell_width, cx));
     let projects = cx.new(|cx| ProjectsPanel::new(handle.clone(), cx));
+    let agents = cx.new(|cx| AgentsPanel::new(handle.clone(), cx));
     let files = cx.new(|cx| FilesPanel::new(handle.clone(), cx));
     let git = cx.new(|cx| GitPanel::new(handle.clone(), cx));
     let cron_project = cx.new(|cx| CronPanel::new(handle.clone(), cron_form_request.clone(), cx));
@@ -169,6 +179,7 @@ pub fn create_workbench(
         _dock_skin: dock_skin,
         centre: centre.clone(),
         projects,
+        agents,
         files,
         git,
         cron_project,
@@ -211,10 +222,19 @@ pub fn reset_to_default_layout(workbench: &Workbench, window: &mut Window, cx: &
         area.remove_dock(DockPlacement::Right, window, cx);
         area.remove_dock(DockPlacement::Bottom, window, cx);
         if !left_panels.is_empty() {
-            let mut left_layout = DockLayout::tabs();
-            for panel in left_panels {
-                left_layout = left_layout.panel_view(panel, cx);
-            }
+            let left_layout = if left_panels.len() == 1 {
+                let mut tabs = DockLayout::tabs();
+                for panel in left_panels {
+                    tabs = tabs.panel_view(panel, cx);
+                }
+                tabs
+            } else {
+                let mut split = DockLayout::v_split();
+                for panel in left_panels {
+                    split = split.child(DockLayout::tabs().panel_view(panel, cx), None);
+                }
+                split
+            };
             area.set_dock(DockPlacement::Left, left_layout, window, cx);
             area.set_dock_size(DockPlacement::Left, px(left_width), window, cx);
         } else {
@@ -393,6 +413,7 @@ pub fn close_panel(
 ) {
     workbench.dock_area.update(cx, |area, cx| match panel_name {
         PROJECTS_PANEL_NAME => area.remove_panel(workbench.projects.clone(), window, cx),
+        AGENTS_PANEL_NAME => area.remove_panel(workbench.agents.clone(), window, cx),
         FILES_PANEL_NAME => area.remove_panel(workbench.files.clone(), window, cx),
         GIT_PANEL_NAME => area.remove_panel(workbench.git.clone(), window, cx),
         CRON_PROJECT_PANEL_NAME => area.remove_panel(workbench.cron_project.clone(), window, cx),

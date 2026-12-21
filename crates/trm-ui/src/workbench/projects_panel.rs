@@ -17,7 +17,7 @@ use trm_proto::ProjectId;
 use super::catalogue::PROJECTS_PANEL_NAME;
 use crate::{
     SIDEBAR_COLOR, TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
-    pick_project_folder_with_handle, status_dot,
+    pick_project_folder_with_handle,
 };
 
 pub struct ProjectsPanel {
@@ -108,14 +108,6 @@ impl Render for ProjectsPanel {
                 .into_iter()
                 .map(|(id, name)| {
                     let active = active_project == Some(id);
-                    let states = self.handle.read(|m| m.project_states(id));
-                    let dots = div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .gap(px(4.0))
-                        .pl(px(8.0))
-                        .children(states.into_iter().map(status_dot));
                     div()
                         .flex_none()
                         .h(px(28.0))
@@ -133,7 +125,6 @@ impl Render for ProjectsPanel {
                         }))
                         .cursor_pointer()
                         .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name))
-                        .child(dots)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {

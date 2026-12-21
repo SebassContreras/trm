@@ -14,6 +14,7 @@ use super::layout_math::{
 /// Stable panel names. Never change them once chosen.
 pub const CENTRE_PANEL_NAME: &str = "trm.centre";
 pub const PROJECTS_PANEL_NAME: &str = "trm.projects";
+pub const AGENTS_PANEL_NAME: &str = "trm.agents";
 pub const FILES_PANEL_NAME: &str = "trm.files";
 pub const GIT_PANEL_NAME: &str = "trm.git";
 pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
@@ -65,6 +66,14 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "folder",
         default_dock: DefaultDock::Left,
         default_order: 0,
+        default_open: true,
+    },
+    PanelEntry {
+        panel_name: AGENTS_PANEL_NAME,
+        title: "Agents",
+        icon: "bot",
+        default_dock: DefaultDock::Left,
+        default_order: 1,
         default_open: true,
     },
     PanelEntry {
@@ -178,10 +187,10 @@ mod tests {
     #[test]
     fn catalogue_has_unique_names_and_default_places() {
         assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
-        assert_eq!(PANEL_CATALOGUE.len(), 6);
+        assert_eq!(PANEL_CATALOGUE.len(), 7);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
-            vec![PROJECTS_PANEL_NAME]
+            vec![PROJECTS_PANEL_NAME, AGENTS_PANEL_NAME]
         );
     }
 
