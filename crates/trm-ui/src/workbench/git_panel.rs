@@ -64,6 +64,7 @@ impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = |text: String| {
             div()
+                .track_focus(&self.focus)
                 .size_full()
                 .bg(rgb(SIDEBAR_COLOR))
                 .px(px(12.0))
@@ -212,6 +213,7 @@ impl Render for GitPanel {
         }
 
         let mut panel = div()
+            .track_focus(&self.focus)
             .size_full()
             .bg(rgb(SIDEBAR_COLOR))
             .flex()

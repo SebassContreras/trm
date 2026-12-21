@@ -84,6 +84,7 @@ impl Render for AgentsPanel {
         if cards.is_empty() {
             return div()
                 .id("agents-panel")
+                .track_focus(&self.focus)
                 .size_full()
                 .bg(rgb(SIDEBAR_COLOR))
                 .px(px(12.0))
@@ -265,6 +266,7 @@ impl Render for AgentsPanel {
 
         div()
             .id("agents-panel")
+            .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(SIDEBAR_COLOR))

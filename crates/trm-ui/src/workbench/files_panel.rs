@@ -14,7 +14,7 @@ use trm_proto::FsKind;
 
 use super::{catalogue::FILES_PANEL_NAME, small_button};
 use crate::{
-    BAR_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TEXT_COLOR,
+    BAR_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TEXT_COLOR, TEXT_MUTED,
     client::Handle,
     files::{self, human_size, preview_lines},
 };
@@ -65,6 +65,7 @@ impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = |text: &'static str| {
             div()
+                .track_focus(&self.focus)
                 .size_full()
                 .bg(rgb(SIDEBAR_COLOR))
                 .px(px(12.0))
@@ -124,7 +125,7 @@ impl Render for FilesPanel {
                     line.child(
                         div()
                             .flex_none()
-                            .text_color(rgb(0x666666))
+                            .text_color(rgb(TEXT_MUTED))
                             .child(human_size(row.size)),
                     )
                 };
@@ -143,6 +144,7 @@ impl Render for FilesPanel {
             .collect();
 
         let mut panel = div()
+            .track_focus(&self.focus)
             .size_full()
             .bg(rgb(SIDEBAR_COLOR))
             .flex()

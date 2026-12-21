@@ -26,7 +26,7 @@ use super::{
 use crate::{
     AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, LINE_HEIGHT, MIN_COLS,
     MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
-    TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_PRIMARY, absolute_box,
+    TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
     client::{Handle, Status},
     geometry::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
@@ -326,10 +326,13 @@ impl CentrePanel {
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { 0x6b7280 }))
+                .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }))
                 .child(format!("+ {label}"));
             if enabled {
-                btn = btn.cursor_pointer().on_mouse_down(
+                btn = btn
+                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                    .cursor_pointer()
+                    .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                         this.handle.launch_bottom(cmd.clone());
@@ -363,7 +366,7 @@ impl CentrePanel {
                     .flex_1()
                     .pl(px(8.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(TEXT_MUTED))
                     .child(hint),
             )
     }

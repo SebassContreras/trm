@@ -25,7 +25,7 @@ use gpui_kit::{
         BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, panel_handle, register_panel,
     },
     div,
-    prelude::{ParentElement as _, Styled as _},
+    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
 
@@ -46,7 +46,7 @@ use self::{
     projects_panel::ProjectsPanel,
     settings_panel::{SettingsAction, SettingsPanel},
 };
-use crate::{BAR_COLOR, TEXT_COLOR, client::Handle, keymap::Keymap};
+use crate::{BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle, keymap::Keymap};
 
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -57,13 +57,17 @@ pub(crate) fn unix_now() -> u64 {
 pub(crate) fn small_button(label: &'static str) -> Div {
     div()
         .flex_none()
-        .px(px(6.0))
+        .px(px(8.0))
         .h(px(20.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(BORDER_COLOR))
         .flex()
         .items_center()
         .text_size(px(11.0))
         .text_color(rgb(TEXT_COLOR))
         .bg(rgb(BAR_COLOR))
+        .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
         .cursor_pointer()
         .child(label)
 }

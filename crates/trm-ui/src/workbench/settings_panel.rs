@@ -16,7 +16,8 @@ use trm_proto::WorkbenchScope;
 
 use super::{catalogue::SETTINGS_PANEL_NAME, small_button};
 use crate::{
-    BAR_COLOR, BORDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_PRIMARY,
+    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_MUTED,
+    TEXT_PRIMARY,
     client::Handle,
     keymap::{Action, Keymap},
 };
@@ -118,10 +119,13 @@ impl Render for SettingsPanel {
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { 0x6b7280 }))
+                .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }))
                 .child(label);
             if enabled {
-                btn = btn.cursor_pointer().on_mouse_down(
+                btn = btn
+                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                    .cursor_pointer()
+                    .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                         this.pending_action.set(Some(action));
@@ -162,6 +166,7 @@ impl Render for SettingsPanel {
 
         div()
             .id("settings-panel")
+            .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(SIDEBAR_COLOR))

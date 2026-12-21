@@ -77,6 +77,8 @@ const UNFOCUSED_BORDER: u32 = 0x28282d;
 pub(crate) const DIVIDER_COLOR: u32 = 0x2a2a30;
 pub(crate) const TEXT_PRIMARY: u32 = 0xe4e4e7;
 pub(crate) const TEXT_COLOR: u32 = 0x9ca3af;
+/// Muted text meeting WCAG AA (>= 4.5:1) against dark zinc surfaces.
+pub(crate) const TEXT_MUTED: u32 = 0x8e95a2;
 pub(crate) const DANGER_COLOR: u32 = 0xdc2626;
 const SELECTION_COLOR: Rgb = Rgb {
     r: 0x26,
