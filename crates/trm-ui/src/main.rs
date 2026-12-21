@@ -53,6 +53,7 @@ pub(crate) const LINE_HEIGHT: f32 = 19.0;
 /// Space between a pane's border and its text.
 pub(crate) const PANE_PADDING: f32 = 6.0;
 pub(crate) const PANE_BORDER: f32 = 1.0;
+pub(crate) const PANE_HEADER_HEIGHT: f32 = 22.0;
 const STATUS_HEIGHT: f32 = 24.0;
 pub(crate) const TAB_BAR_HEIGHT: f32 = 32.0;
 const PALETTE_WIDTH: f32 = 560.0;
@@ -538,6 +539,14 @@ impl TerminalView {
             return;
         }
         if self.on_palette_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self
+            .workbench
+            .centre
+            .update(cx, |centre, cx| centre.on_menu_key(event, cx))
+        {
             cx.stop_propagation();
             return;
         }
@@ -1116,7 +1125,6 @@ pub(crate) fn pane_box(rect: Rect, focused: bool) -> Div {
         } else {
             UNFOCUSED_BORDER
         }))
-        .p(px(PANE_PADDING))
         .flex()
         .flex_col()
 }

@@ -224,6 +224,12 @@ pub const MAX_LAYOUT_DEPTH: usize = 16;
 /// Size of the first child of a split, in thousandths of the whole.
 pub const MAX_SPLIT_RATIO: u16 = 999;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MoveEdge {
+    Bottom,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Pane(SessionId),
@@ -306,6 +312,92 @@ impl Layout {
                 first: Box::new(other),
                 second: Box::new(Layout::Pane(new)),
             },
+        }
+    }
+
+    /// Places `new` in a full-height column at the right of the tab. If a right column
+    /// already exists (a `Horizontal` split whose right branch is a pane or a `Vertical`
+    /// stack), `new` shares that column stacked vertically.
+    pub fn insert_at_right(self, new: SessionId) -> Layout {
+        match self {
+            Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio,
+                first,
+                second,
+            } if matches!(
+                second.as_ref(),
+                Layout::Pane(_)
+                    | Layout::Split {
+                        axis: SplitAxis::Vertical,
+                        ..
+                    }
+            ) =>
+            {
+                Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio,
+                    first,
+                    second: Box::new(Layout::Split {
+                        axis: SplitAxis::Vertical,
+                        ratio: 500,
+                        first: second,
+                        second: Box::new(Layout::Pane(new)),
+                    }),
+                }
+            }
+            other => Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 650,
+                first: Box::new(other),
+                second: Box::new(Layout::Pane(new)),
+            },
+        }
+    }
+
+    /// Swaps the positions of panes `a` and `b`. No-op if `a == b` or either pane is absent.
+    pub fn swap(&self, a: SessionId, b: SessionId) -> Layout {
+        if a == b {
+            return self.clone();
+        }
+        let panes = self.panes();
+        if !panes.contains(&a) || !panes.contains(&b) {
+            return self.clone();
+        }
+        self.replace_pair(a, b)
+    }
+
+    fn replace_pair(&self, a: SessionId, b: SessionId) -> Layout {
+        match self {
+            Layout::Pane(id) if *id == a => Layout::Pane(b),
+            Layout::Pane(id) if *id == b => Layout::Pane(a),
+            Layout::Pane(id) => Layout::Pane(*id),
+            Layout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => Layout::Split {
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(first.replace_pair(a, b)),
+                second: Box::new(second.replace_pair(a, b)),
+            },
+        }
+    }
+
+    /// Moves `pane` to the bottom row or right column. No-op if `pane` is absent or alone.
+    pub fn move_to_edge(&self, pane: SessionId, edge: MoveEdge) -> Layout {
+        let panes = self.panes();
+        if panes.len() <= 1 || !panes.contains(&pane) {
+            return self.clone();
+        }
+        let Some(rest) = self.clone().without(pane) else {
+            return self.clone();
+        };
+        match edge {
+            MoveEdge::Bottom => rest.insert_at_bottom(pane),
+            MoveEdge::Right => rest.insert_at_right(pane),
         }
     }
 
@@ -1181,5 +1273,72 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn swap_handles_single_two_nested_same_and_invalid_panes() {
+        let single = Layout::Pane(SessionId(1));
+        assert_eq!(single.swap(SessionId(1), SessionId(1)), single);
+        assert_eq!(single.swap(SessionId(1), SessionId(99)), single);
+
+        let two = Layout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 500,
+            first: Box::new(Layout::Pane(SessionId(1))),
+            second: Box::new(Layout::Pane(SessionId(2))),
+        };
+        let swapped_two = two.swap(SessionId(1), SessionId(2));
+        assert_eq!(swapped_two.panes(), vec![SessionId(2), SessionId(1)]);
+
+        let nested = Layout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 500,
+            first: Box::new(Layout::Pane(SessionId(1))),
+            second: Box::new(Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 500,
+                first: Box::new(Layout::Pane(SessionId(2))),
+                second: Box::new(Layout::Pane(SessionId(3))),
+            }),
+        };
+        let swapped_nested = nested.swap(SessionId(1), SessionId(3));
+        assert_eq!(
+            swapped_nested.panes(),
+            vec![SessionId(3), SessionId(2), SessionId(1)]
+        );
+        assert!(swapped_nested.validate(&[SessionId(1), SessionId(2), SessionId(3)]).is_ok());
+    }
+
+    #[test]
+    fn move_to_edge_handles_single_two_nested_and_invalid_panes() {
+        let single = Layout::Pane(SessionId(1));
+        assert_eq!(single.move_to_edge(SessionId(1), MoveEdge::Bottom), single);
+
+        let nested = Layout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 500,
+            first: Box::new(Layout::Pane(SessionId(1))),
+            second: Box::new(Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 500,
+                first: Box::new(Layout::Pane(SessionId(2))),
+                second: Box::new(Layout::Pane(SessionId(3))),
+            }),
+        };
+        let moved_bottom = nested.move_to_edge(SessionId(1), MoveEdge::Bottom);
+        assert_eq!(
+            moved_bottom.panes(),
+            vec![SessionId(2), SessionId(3), SessionId(1)]
+        );
+        assert!(moved_bottom.validate(&[SessionId(1), SessionId(2), SessionId(3)]).is_ok());
+
+        let moved_right = nested.move_to_edge(SessionId(2), MoveEdge::Right);
+        assert_eq!(
+            moved_right.panes(),
+            vec![SessionId(1), SessionId(3), SessionId(2)]
+        );
+        assert!(moved_right.validate(&[SessionId(1), SessionId(2), SessionId(3)]).is_ok());
+
+        assert_eq!(nested.move_to_edge(SessionId(99), MoveEdge::Right), nested);
     }
 }

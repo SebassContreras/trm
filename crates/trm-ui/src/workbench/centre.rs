@@ -1,13 +1,13 @@
 //! Centre panel of the workbench: hosts the terminal tab bar, split panes,
-//! dividers, and footer launchers while keeping daemon-owned ratio layout.
+//! pane headers with swap/move menu, dividers, and footer launchers.
 
 use std::{cell::Cell, rc::Rc};
 
 use alacritty_terminal::selection::SelectionType;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Size,
-    Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    Size, Window,
     component::{
         ElementExt as _,
         dock::{BasePanel, Panel, PanelEvent},
@@ -16,17 +16,72 @@ use gpui_kit::{
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
-use trm_proto::{MAX_TERMINAL_DIMENSION, SessionId, SplitAxis, TabId};
+use trm_proto::{Layout, MAX_TERMINAL_DIMENSION, MoveEdge, SessionId, SplitAxis, TabId};
 
-use super::{catalogue::CENTRE_PANEL_NAME, layout_math::centre_pane_area};
+use super::{
+    cards::agent_label,
+    catalogue::CENTRE_PANEL_NAME,
+    layout_math::centre_pane_area,
+};
 use crate::{
-    AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, LINE_HEIGHT, MIN_COLS, MIN_ROWS,
-    PANE_BORDER, PANE_PADDING, SIDEBAR_COLOR, TAB_ACTIVE_COLOR, TAB_BAR_HEIGHT, TEXT_COLOR,
-    TEXT_PRIMARY, absolute_box,
+    AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, LINE_HEIGHT, MIN_COLS,
+    MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
+    TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_PRIMARY, absolute_box,
     client::{Handle, Status},
-    geometry::{self, DividerPlace, GridSpot, PanePlace, Rect, grid_spot, ratio_for, with_ratio},
+    geometry::{
+        self, Direction, DividerPlace, GridSpot, PanePlace, Rect, grid_spot, neighbor, ratio_for,
+        with_ratio,
+    },
     grid_lines, palette, pane_box, status_dot,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneMenuAction {
+    Swap(SessionId),
+    MoveToEdge(MoveEdge),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneMenuItem {
+    pub label: &'static str,
+    pub action: PaneMenuAction,
+}
+
+struct PaneMenuState {
+    pane: SessionId,
+    selected: usize,
+}
+
+/// Builds the non-destructive swap/move menu items for `pane`.
+pub fn pane_menu_items(pane: SessionId, placed_panes: &[PanePlace]) -> Vec<PaneMenuItem> {
+    let mut items = Vec::new();
+    for (dir, label) in [
+        (Direction::Left, "Swap with left"),
+        (Direction::Right, "Swap with right"),
+        (Direction::Up, "Swap with above"),
+        (Direction::Down, "Swap with below"),
+    ] {
+        if let Some(target) = neighbor(placed_panes, pane, dir)
+            && target != pane
+        {
+            items.push(PaneMenuItem {
+                label,
+                action: PaneMenuAction::Swap(target),
+            });
+        }
+    }
+    if placed_panes.len() > 1 {
+        items.push(PaneMenuItem {
+            label: "Move to bottom row",
+            action: PaneMenuAction::MoveToEdge(MoveEdge::Bottom),
+        });
+        items.push(PaneMenuItem {
+            label: "Move to right column",
+            action: PaneMenuAction::MoveToEdge(MoveEdge::Right),
+        });
+    }
+    items
+}
 
 pub struct CentrePanel {
     handle: Handle,
@@ -34,6 +89,7 @@ pub struct CentrePanel {
     cell_width: Pixels,
     drag: Option<Drag>,
     selecting: Option<SessionId>,
+    pane_menu: Option<PaneMenuState>,
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
     pane_area_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -48,6 +104,7 @@ impl CentrePanel {
             cell_width,
             drag: None,
             selecting: None,
+            pane_menu: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
             pane_area_bounds: Rc::new(Cell::new(Bounds::new(
@@ -61,11 +118,12 @@ impl CentrePanel {
         &self.placed_panes
     }
 
-    /// Grid size that fits a pane of this pixel size.
+    /// Grid size that fits a pane of this pixel size (accounting for the pane header).
     fn fit(&self, rect: Rect) -> (u16, u16) {
-        let inner = 2.0 * (PANE_PADDING + PANE_BORDER);
-        let cols = ((rect.w - inner) / f32::from(self.cell_width)).floor();
-        let rows = ((rect.h - inner) / LINE_HEIGHT).floor();
+        let inner_w = 2.0 * (PANE_PADDING + PANE_BORDER);
+        let inner_h = inner_w + PANE_HEADER_HEIGHT;
+        let cols = ((rect.w - inner_w) / f32::from(self.cell_width)).floor();
+        let rows = ((rect.h - inner_h) / LINE_HEIGHT).floor();
         let clamp =
             |value: f32, min: u16| (value.max(0.0) as u16).clamp(min, MAX_TERMINAL_DIMENSION);
         (clamp(cols, MIN_COLS), clamp(rows, MIN_ROWS))
@@ -81,14 +139,75 @@ impl CentrePanel {
         let origin = self.pane_area_bounds.get().origin;
         let pointer = (
             f32::from(position.x - origin.x) - rect.x - inset,
-            f32::from(position.y - origin.y) - rect.y - inset,
+            f32::from(position.y - origin.y) - rect.y - inset - PANE_HEADER_HEIGHT,
         );
         let cell = (f32::from(self.cell_width), LINE_HEIGHT);
         Some(grid_spot(pointer, cell, cols, rows))
     }
 
+    fn apply_menu_action(&mut self, pane: SessionId, action: PaneMenuAction) {
+        let Some((tab, layout)) = self
+            .handle
+            .read(|m| Some((m.active_tab?, m.active_layout()?.clone())))
+        else {
+            return;
+        };
+        let next: Layout = match action {
+            PaneMenuAction::Swap(target) => layout.swap(pane, target),
+            PaneMenuAction::MoveToEdge(edge) => layout.move_to_edge(pane, edge),
+        };
+        self.handle.preview_layout(tab, next);
+        self.handle.commit_layout(tab);
+        self.pane_menu = None;
+    }
+
+    pub fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = &mut self.pane_menu else {
+            return false;
+        };
+        let items = pane_menu_items(menu.pane, &self.placed_panes);
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.pane_menu = None;
+                cx.notify();
+                true
+            }
+            "up" => {
+                if !items.is_empty() {
+                    menu.selected = if menu.selected == 0 {
+                        items.len() - 1
+                    } else {
+                        menu.selected - 1
+                    };
+                    cx.notify();
+                }
+                true
+            }
+            "down" => {
+                if !items.is_empty() {
+                    menu.selected = (menu.selected + 1) % items.len();
+                    cx.notify();
+                }
+                true
+            }
+            "enter" => {
+                let pane = menu.pane;
+                if let Some(item) = items.get(menu.selected) {
+                    let action = item.action;
+                    self.apply_menu_action(pane, action);
+                } else {
+                    self.pane_menu = None;
+                }
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A click starts a selection: by character, by word (double) or by line (triple).
     fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
+        self.pane_menu = None;
         self.handle.focus(pane);
         if let Some(spot) = self.spot(pane, event.position) {
             let kind = match event.click_count {
@@ -272,12 +391,168 @@ impl Render for CentrePanel {
             .map(|place| {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
-                let lines = self.handle.read(|m| {
-                    m.panes
+                let (pane_name, agent, lines) = self.handle.read(|m| {
+                    let agent = m.agents.get(&id).copied();
+                    let (name, lines) = m
+                        .panes
                         .get(&id)
-                        .map(|pane| grid_lines(pane, is_focused, self.cell_width))
-                        .unwrap_or_default()
+                        .map(|pane| {
+                            (
+                                pane.info.name.clone(),
+                                grid_lines(pane, is_focused, self.cell_width),
+                            )
+                        })
+                        .unwrap_or_default();
+                    (name, agent, lines)
                 });
+                let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
+                let menu_selected = self.pane_menu.as_ref().map_or(0, |m| m.selected);
+
+                let header = div()
+                    .flex_none()
+                    .h(px(PANE_HEADER_HEIGHT))
+                    .px(px(8.0))
+                    .bg(rgb(if is_focused {
+                        TAB_ACTIVE_COLOR
+                    } else {
+                        SIDEBAR_COLOR
+                    }))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_COLOR))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if is_focused {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_COLOR
+                                    }))
+                                    .whitespace_nowrap()
+                                    .child(pane_name),
+                            )
+                            .children(agent.map(|(kind, status)| {
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(status_dot(status))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(TEXT_COLOR))
+                                            .child(agent_label(kind)),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                            .cursor_pointer()
+                            .child("⋯")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.pane_menu = if this
+                                        .pane_menu
+                                        .as_ref()
+                                        .is_some_and(|m| m.pane == id)
+                                    {
+                                        None
+                                    } else {
+                                        Some(PaneMenuState {
+                                            pane: id,
+                                            selected: 0,
+                                        })
+                                    };
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+
+                let menu_overlay = menu_open.then(|| {
+                    let items = pane_menu_items(id, &panes);
+                    let rows: Vec<Div> = if items.is_empty() {
+                        vec![
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .text_size(px(11.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .child("No split neighbours"),
+                        ]
+                    } else {
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, item)| {
+                                let action = item.action;
+                                let selected = ix == menu_selected;
+                                div()
+                                    .flex_none()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(rgb(if selected {
+                                        FOCUS_COLOR
+                                    } else {
+                                        BAR_COLOR
+                                    }))
+                                    .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
+                                    .cursor_pointer()
+                                    .child(item.label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.apply_menu_action(id, action);
+                                            cx.notify();
+                                        }),
+                                    )
+                            })
+                            .collect()
+                    };
+                    div()
+                        .absolute()
+                        .top(px(PANE_HEADER_HEIGHT + 2.0))
+                        .right(px(6.0))
+                        .w(px(176.0))
+                        .py(px(4.0))
+                        .bg(rgb(BAR_COLOR))
+                        .border_1()
+                        .border_color(rgb(BORDER_COLOR))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(rows)
+                });
+
                 let focus_handle = focus.clone();
                 pane_box(place.rect, is_focused)
                     .on_mouse_down(
@@ -288,7 +563,17 @@ impl Render for CentrePanel {
                             cx.notify();
                         }),
                     )
-                    .children(lines)
+                    .child(header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(PANE_PADDING))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .children(lines),
+                    )
+                    .children(menu_overlay)
             })
             .collect();
 
@@ -456,4 +741,37 @@ impl Render for CentrePanel {
 fn palette_background() -> gpui_kit::Rgba {
     let c = palette::BACKGROUND;
     rgb(((u32::from(c.r)) << 16) | ((u32::from(c.g)) << 8) | u32::from(c.b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_menu_items_lists_neighbours_and_edge_moves() {
+        let placed = vec![
+            PanePlace {
+                id: SessionId(1),
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            },
+            PanePlace {
+                id: SessionId(2),
+                rect: Rect::new(100.0, 0.0, 100.0, 100.0),
+            },
+        ];
+        let items = pane_menu_items(SessionId(1), &placed);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].action, PaneMenuAction::Swap(SessionId(2)));
+        assert_eq!(
+            items[1].action,
+            PaneMenuAction::MoveToEdge(MoveEdge::Bottom)
+        );
+        assert_eq!(items[2].action, PaneMenuAction::MoveToEdge(MoveEdge::Right));
+
+        let single = vec![PanePlace {
+            id: SessionId(1),
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        }];
+        assert!(pane_menu_items(SessionId(1), &single).is_empty());
+    }
 }

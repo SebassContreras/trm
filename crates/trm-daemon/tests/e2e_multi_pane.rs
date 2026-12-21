@@ -683,3 +683,70 @@ fn a_flooding_pane_does_not_slow_the_other_panes() -> TestResult {
     client.wait_for(ws.a1, "flood-done-42")?;
     Ok(())
 }
+
+#[test]
+fn set_layout_accepts_swapped_and_moved_trees_and_rejects_invalid_ones() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let mut client = fx.client()?;
+    let dir = fx.dir.path().join("swap-move");
+    std::fs::create_dir_all(&dir)?;
+
+    let project = match client.call(&ClientMessage::CreateProject {
+        name: "swap-move".to_owned(),
+        root: dir.to_string_lossy().into_owned(),
+    })? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
+    };
+    let tab = match client.call(&ClientMessage::CreateTab {
+        project: project.id,
+        title: "main".to_owned(),
+    })? {
+        ServerMessage::TabCreated { tab } => tab,
+        other => return Err(format!("expected TabCreated, got {other:?}").into()),
+    };
+
+    let p1 = client.pane(tab.id, None, None)?.0.id;
+    let p2 = client
+        .pane(
+            tab.id,
+            None,
+            Some(SplitRequest {
+                target: p1,
+                axis: SplitAxis::Horizontal,
+            }),
+        )?
+        .0
+        .id;
+
+    let initial = Layout::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 500,
+        first: Box::new(Layout::Pane(p1)),
+        second: Box::new(Layout::Pane(p2)),
+    };
+    let swapped = initial.swap(p1, p2);
+    let reply = client.call(&ClientMessage::SetLayout {
+        tab: tab.id,
+        layout: swapped.clone(),
+    })?;
+    assert!(matches!(reply, ServerMessage::TabUpdated { .. }), "{reply:?}");
+
+    let moved = swapped.move_to_edge(p2, trm_proto::MoveEdge::Bottom);
+    let reply = client.call(&ClientMessage::SetLayout {
+        tab: tab.id,
+        layout: moved,
+    })?;
+    assert!(matches!(reply, ServerMessage::TabUpdated { .. }), "{reply:?}");
+
+    let invalid = Layout::Pane(p1); // missing p2
+    let err = client.call(&ClientMessage::SetLayout {
+        tab: tab.id,
+        layout: invalid,
+    })?;
+    assert!(
+        matches!(err, ServerMessage::Error(ProtocolError::InvalidLayout { .. })),
+        "{err:?}"
+    );
+    Ok(())
+}
