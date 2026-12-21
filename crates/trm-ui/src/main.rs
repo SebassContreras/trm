@@ -166,6 +166,8 @@ struct TerminalView {
     palette: Option<Palette>,
     /// Whether the Panels menu popover is open.
     panels_menu_open: bool,
+    /// Last (active_project, workbench_layout_revision) whose layout was applied.
+    applied_layout_key: Option<(Option<ProjectId>, u64)>,
 }
 
 impl TerminalView {
@@ -208,7 +210,13 @@ impl TerminalView {
             .map_or(px(FONT_SIZE * 0.6), |size| size.width);
 
         let focus = cx.focus_handle();
-        let mut workbench = workbench::create_workbench(handle.clone(), cell_width, window, cx);
+        let mut workbench = workbench::create_workbench(
+            handle.clone(),
+            keymap.clone(),
+            cell_width,
+            window,
+            cx,
+        );
         let centre_focus = workbench.centre.read(cx).focus_handle(cx);
         let centre_for_toggle = workbench.centre.clone();
         let toggle_sub = cx.subscribe_in(
@@ -283,6 +291,7 @@ impl TerminalView {
             keymap_problems,
             palette: None,
             panels_menu_open: false,
+            applied_layout_key: None,
         }
     }
 
@@ -563,7 +572,7 @@ impl TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.workbench.cron_form_request.take() {
             Some(workbench::cron_panel::CronFormRequest::NewJob(project)) => {
                 self.open_cron_form(project);
@@ -574,14 +583,91 @@ impl Render for TerminalView {
             None => {}
         }
 
-        let (active_project, status, notice) = self.handle.read(|m| {
+        if let Some(action) = self.workbench.settings_action.take() {
+            let active_project = self.handle.read(|m| m.active_project());
+            match action {
+                workbench::settings_panel::SettingsAction::SaveGlobal => {
+                    if let Ok(json) = workbench::dump_side_docks_json(&self.workbench, cx) {
+                        *self.workbench.last_saved_layout_json.borrow_mut() = Some(json.clone());
+                        self.handle
+                            .save_workbench_layout(trm_proto::WorkbenchScope::Global, json);
+                        self.handle
+                            .set_notice("Saved global workbench layout.".to_owned());
+                    }
+                }
+                workbench::settings_panel::SettingsAction::SaveProject => {
+                    if let Some(project) = active_project
+                        && let Ok(json) = workbench::dump_side_docks_json(&self.workbench, cx)
+                    {
+                        *self.workbench.last_saved_layout_json.borrow_mut() = Some(json.clone());
+                        self.handle.save_workbench_layout(
+                            trm_proto::WorkbenchScope::Project(project),
+                            json,
+                        );
+                        self.handle
+                            .set_notice("Saved project workbench layout.".to_owned());
+                    }
+                }
+                workbench::settings_panel::SettingsAction::ResetToDefault => {
+                    if let Some(project) = active_project {
+                        let has_override = self.handle.read(|m| {
+                            m.workbench_projects
+                                .get(&project)
+                                .is_some_and(Option::is_some)
+                        });
+                        let scope = if has_override {
+                            trm_proto::WorkbenchScope::Project(project)
+                        } else {
+                            trm_proto::WorkbenchScope::Global
+                        };
+                        self.handle.reset_workbench_layout(scope);
+                    } else {
+                        self.handle
+                            .reset_workbench_layout(trm_proto::WorkbenchScope::Global);
+                    }
+                    workbench::reset_to_default_layout(&self.workbench, window, cx);
+                    self.handle
+                        .set_notice("Reset workbench layout to default.".to_owned());
+                }
+                workbench::settings_panel::SettingsAction::ChangeTimezone => {
+                    self.open_timezone_form();
+                }
+            }
+        }
+
+        let (active_project, status, notice, layout_rev, chosen_layout) = self.handle.read(|m| {
+            let proj = m.active_project();
+            let chosen = proj
+                .and_then(|id| m.workbench_projects.get(&id).and_then(|v| v.clone()))
+                .or_else(|| m.workbench_global.as_ref().and_then(|v| v.clone()));
             (
-                m.active_project(),
+                proj,
                 m.status.clone(),
                 m.notice.clone(),
+                m.workbench_layout_revision,
+                chosen,
             )
         });
+        if let Some(proj) = active_project {
+            self.handle.ensure_project_workbench_layout(proj);
+        }
+        let layout_key = (active_project, layout_rev);
+        if self.applied_layout_key != Some(layout_key) && layout_rev > 0 {
+            self.applied_layout_key = Some(layout_key);
+            if let Some(json) = chosen_layout {
+                if let Err(err) = workbench::apply_saved_layout(&self.workbench, &json, window, cx)
+                {
+                    workbench::reset_to_default_layout(&self.workbench, window, cx);
+                    self.handle.set_notice(format!(
+                        "Saved workbench layout could not be loaded ({err}); using default."
+                    ));
+                }
+            } else {
+                workbench::reset_to_default_layout(&self.workbench, window, cx);
+            }
+        }
         let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
+        workbench::refresh_layout_dirty(&self.workbench, cx);
 
         let git_visible = workbench::is_panel_visible(
             &self.workbench.dock_area,
@@ -757,19 +843,49 @@ impl TerminalView {
             .child(div().text_color(rgb(*color)).child(text.clone()))
             .child(
                 div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                    .cursor_pointer()
-                    .child("Panels")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                            this.panels_menu_open = !this.panels_menu_open;
-                            cx.notify();
-                        }),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                            .cursor_pointer()
+                            .child("Panels")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.panels_menu_open = !this.panels_menu_open;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                            .cursor_pointer()
+                            .child("Settings")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    workbench::open_or_focus_panel(
+                                        &this.workbench,
+                                        workbench::catalogue::SETTINGS_PANEL_NAME,
+                                        window,
+                                        cx,
+                                    );
+                                    this.panels_menu_open = false;
+                                    cx.notify();
+                                }),
+                            ),
                     ),
             )
     }

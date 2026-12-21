@@ -7586,6 +7586,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustix-openpty",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "trm-proto",
@@ -7606,6 +7607,7 @@ version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
  "gpui-kit",
+ "serde_json",
  "thiserror 2.0.21",
  "trm-proto",
 ]

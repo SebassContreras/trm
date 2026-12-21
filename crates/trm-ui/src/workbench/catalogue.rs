@@ -18,6 +18,7 @@ pub const FILES_PANEL_NAME: &str = "trm.files";
 pub const GIT_PANEL_NAME: &str = "trm.git";
 pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
 pub const PROCESSES_PANEL_NAME: &str = "trm.processes";
+pub const SETTINGS_PANEL_NAME: &str = "trm.settings";
 
 /// Which side dock a tool panel belongs to by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +99,14 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         default_order: 0,
         default_open: false,
     },
+    PanelEntry {
+        panel_name: SETTINGS_PANEL_NAME,
+        title: "Settings",
+        icon: "settings",
+        default_dock: DefaultDock::Right,
+        default_order: 3,
+        default_open: false,
+    },
 ];
 
 /// A palette command generated from the catalogue (`"Show <title>"`).
@@ -169,7 +178,7 @@ mod tests {
     #[test]
     fn catalogue_has_unique_names_and_default_places() {
         assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
-        assert_eq!(PANEL_CATALOGUE.len(), 5);
+        assert_eq!(PANEL_CATALOGUE.len(), 6);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
             vec![PROJECTS_PANEL_NAME]

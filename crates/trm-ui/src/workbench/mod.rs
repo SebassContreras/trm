@@ -6,10 +6,16 @@ pub mod cron_panel;
 pub mod files_panel;
 pub mod git_panel;
 pub mod layout_math;
+pub mod layout_persistence;
 pub mod processes_panel_view;
 pub mod projects_panel;
+pub mod settings_panel;
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     App, AppContext as _, Div, Entity, Focusable as _, Subscription, Window,
@@ -25,17 +31,19 @@ use self::{
     catalogue::{
         CENTRE_PANEL_NAME, CRON_PROJECT_PANEL_NAME, DefaultDock, FILES_PANEL_NAME,
         GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME,
-        default_dock_panels, validate_catalogue,
+        SETTINGS_PANEL_NAME, default_dock_panels, validate_catalogue,
     },
     centre::CentrePanel,
     cron_panel::{CronFormRequest, CronPanel},
     files_panel::FilesPanel,
     git_panel::GitPanel,
     layout_math::{DEFAULT_LEFT_DOCK_WIDTH, clamp_dock_extent},
+    layout_persistence::{WORKBENCH_LAYOUT_VERSION, parse_side_docks, serialize_side_docks},
     processes_panel_view::ProcessesPanel,
     projects_panel::ProjectsPanel,
+    settings_panel::{SettingsAction, SettingsPanel},
 };
-use crate::{BAR_COLOR, TEXT_COLOR, client::Handle};
+use crate::{BAR_COLOR, TEXT_COLOR, client::Handle, keymap::Keymap};
 
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -66,7 +74,11 @@ pub struct Workbench {
     pub git: Entity<GitPanel>,
     pub cron_project: Entity<CronPanel>,
     pub processes: Entity<ProcessesPanel>,
+    pub settings: Entity<SettingsPanel>,
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
+    pub settings_action: Rc<Cell<Option<SettingsAction>>>,
+    pub last_saved_layout_json: Rc<RefCell<Option<String>>>,
+    pub layout_dirty: Rc<Cell<bool>>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -82,44 +94,48 @@ impl Workbench {
             GIT_PANEL_NAME => Some(panel_handle(self.git.clone())),
             CRON_PROJECT_PANEL_NAME => Some(panel_handle(self.cron_project.clone())),
             PROCESSES_PANEL_NAME => Some(panel_handle(self.processes.clone())),
+            SETTINGS_PANEL_NAME => Some(panel_handle(self.settings.clone())),
             _ => None,
         }
     }
 }
 
 /// Registers all workbench panels in `PanelRegistry`.
-fn register_workbench_panels(
-    centre: Entity<CentrePanel>,
-    projects: Entity<ProjectsPanel>,
-    files: Entity<FilesPanel>,
-    git: Entity<GitPanel>,
-    cron_project: Entity<CronPanel>,
-    processes: Entity<ProcessesPanel>,
-    cx: &mut App,
-) {
+fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
+    let centre = wb.centre.clone();
     register_panel(cx, CENTRE_PANEL_NAME, move |_, _, _| {
         panel_handle(centre.clone())
     });
+    let projects = wb.projects.clone();
     register_panel(cx, PROJECTS_PANEL_NAME, move |_, _, _| {
         panel_handle(projects.clone())
     });
+    let files = wb.files.clone();
     register_panel(cx, FILES_PANEL_NAME, move |_, _, _| {
         panel_handle(files.clone())
     });
+    let git = wb.git.clone();
     register_panel(cx, GIT_PANEL_NAME, move |_, _, _| {
         panel_handle(git.clone())
     });
+    let cron_project = wb.cron_project.clone();
     register_panel(cx, CRON_PROJECT_PANEL_NAME, move |_, _, _| {
         panel_handle(cron_project.clone())
     });
+    let processes = wb.processes.clone();
     register_panel(cx, PROCESSES_PANEL_NAME, move |_, _, _| {
         panel_handle(processes.clone())
+    });
+    let settings = wb.settings.clone();
+    register_panel(cx, SETTINGS_PANEL_NAME, move |_, _, _| {
+        panel_handle(settings.clone())
     });
 }
 
 /// Creates the `DockArea` with `CentrePanel` and default docks from `PANEL_CATALOGUE`.
 pub fn create_workbench(
     handle: Handle,
+    keymap: Keymap,
     cell_width: gpui_kit::Pixels,
     window: &mut Window,
     cx: &mut App,
@@ -127,27 +143,29 @@ pub fn create_workbench(
     debug_assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
 
     let cron_form_request = Rc::new(Cell::new(None));
+    let settings_action = Rc::new(Cell::new(None));
+    let last_saved_layout_json = Rc::new(RefCell::new(None));
+    let layout_dirty = Rc::new(Cell::new(false));
     let centre = cx.new(|cx| CentrePanel::new(handle.clone(), cell_width, cx));
     let projects = cx.new(|cx| ProjectsPanel::new(handle.clone(), cx));
     let files = cx.new(|cx| FilesPanel::new(handle.clone(), cx));
     let git = cx.new(|cx| GitPanel::new(handle.clone(), cx));
     let cron_project = cx.new(|cx| CronPanel::new(handle.clone(), cron_form_request.clone(), cx));
-    let processes = cx.new(|cx| ProcessesPanel::new(handle, cx));
+    let processes = cx.new(|cx| ProcessesPanel::new(handle.clone(), cx));
+    let settings = cx.new(|cx| {
+        SettingsPanel::new(
+            handle,
+            keymap,
+            layout_dirty.clone(),
+            settings_action.clone(),
+            cx,
+        )
+    });
 
-    register_workbench_panels(
-        centre.clone(),
-        projects.clone(),
-        files.clone(),
-        git.clone(),
-        cron_project.clone(),
-        processes.clone(),
-        cx,
-    );
-
-    let (dock_area, dock_skin) = DockSkin::dock_area("trm-workbench", Some(1), window, cx);
-    let centre_handle = panel_handle(centre.clone());
+    let (dock_area, dock_skin) =
+        DockSkin::dock_area("trm-workbench", Some(WORKBENCH_LAYOUT_VERSION), window, cx);
     let wb = Workbench {
-        dock_area: dock_area.clone(),
+        dock_area,
         _dock_skin: dock_skin,
         centre: centre.clone(),
         projects,
@@ -155,21 +173,43 @@ pub fn create_workbench(
         git,
         cron_project,
         processes,
+        settings,
         cron_form_request,
+        settings_action,
+        last_saved_layout_json,
+        layout_dirty,
         subscriptions: Vec::new(),
     };
+    register_workbench_panels(&wb, cx);
 
+    reset_to_default_layout(&wb, window, cx);
+
+    // Focus the centre terminal on startup.
+    let centre_focus = centre.read(cx).focus_handle(cx);
+    centre_focus.focus(window, cx);
+
+    wb
+}
+
+/// Resets `dock_area` to the default layout defined by `PANEL_CATALOGUE`, preserving
+/// the existing `centre` entity and its focus if it was focused.
+pub fn reset_to_default_layout(workbench: &Workbench, window: &mut Window, cx: &mut App) {
+    let centre_focus = workbench.centre.read(cx).focus_handle(cx);
+    let was_focused = centre_focus.is_focused(window);
+    let centre_handle = panel_handle(workbench.centre.clone());
     let left_panels: Vec<Arc<dyn BasePanelView>> =
         default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left)
             .into_iter()
-            .filter_map(|name| wb.panel_handle_for(name))
+            .filter_map(|name| workbench.panel_handle_for(name))
             .collect();
 
     let window_width = f32::from(window.viewport_size().width);
     let left_width = clamp_dock_extent(DEFAULT_LEFT_DOCK_WIDTH, window_width);
 
-    dock_area.update(cx, |area, cx| {
+    workbench.dock_area.update(cx, |area, cx| {
         area.set_center(DockLayout::tabs().panel_view(centre_handle, cx), window, cx);
+        area.remove_dock(DockPlacement::Right, window, cx);
+        area.remove_dock(DockPlacement::Bottom, window, cx);
         if !left_panels.is_empty() {
             let mut left_layout = DockLayout::tabs();
             for panel in left_panels {
@@ -177,14 +217,58 @@ pub fn create_workbench(
             }
             area.set_dock(DockPlacement::Left, left_layout, window, cx);
             area.set_dock_size(DockPlacement::Left, px(left_width), window, cx);
+        } else {
+            area.remove_dock(DockPlacement::Left, window, cx);
         }
     });
 
-    // Focus the centre terminal on startup.
-    let centre_focus = centre.read(cx).focus_handle(cx);
-    centre_focus.focus(window, cx);
+    if let Ok(json) = serialize_side_docks(&workbench.dock_area.read(cx).dump(cx)) {
+        *workbench.last_saved_layout_json.borrow_mut() = Some(json);
+    }
+    if was_focused {
+        centre_focus.focus(window, cx);
+    }
+}
 
-    wb
+/// Applies a saved side-dock layout JSON to `dock_area`, preserving the existing
+/// `centre` entity and its focus.
+pub fn apply_saved_layout(
+    workbench: &Workbench,
+    json: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let state = parse_side_docks(json)?;
+    let centre_focus = workbench.centre.read(cx).focus_handle(cx);
+    let was_focused = centre_focus.is_focused(window);
+
+    workbench
+        .dock_area
+        .update(cx, |area, cx| area.load(state, window, cx))
+        .map_err(|e| format!("failed to load workbench layout: {e}"))?;
+
+    if let Ok(canonical) = serialize_side_docks(&workbench.dock_area.read(cx).dump(cx)) {
+        *workbench.last_saved_layout_json.borrow_mut() = Some(canonical);
+    }
+    if was_focused {
+        centre_focus.focus(window, cx);
+    }
+    Ok(())
+}
+
+/// Dumps the current side docks of `dock_area` as JSON.
+pub fn dump_side_docks_json(workbench: &Workbench, cx: &App) -> Result<String, String> {
+    serialize_side_docks(&workbench.dock_area.read(cx).dump(cx))
+}
+
+/// Refreshes the `layout_dirty` flag by comparing the live side-dock layout against
+/// `last_saved_layout_json`. Safe to call from the root view's render (never inside
+/// a panel's own render).
+pub fn refresh_layout_dirty(workbench: &Workbench, cx: &App) {
+    let dirty = dump_side_docks_json(workbench, cx)
+        .map(|current| workbench.last_saved_layout_json.borrow().as_deref() != Some(current.as_str()))
+        .unwrap_or(false);
+    workbench.layout_dirty.set(dirty);
 }
 
 /// Returns whether a panel with `panel_name` is currently placed in `dock_area`.
@@ -313,6 +397,7 @@ pub fn close_panel(
         GIT_PANEL_NAME => area.remove_panel(workbench.git.clone(), window, cx),
         CRON_PROJECT_PANEL_NAME => area.remove_panel(workbench.cron_project.clone(), window, cx),
         PROCESSES_PANEL_NAME => area.remove_panel(workbench.processes.clone(), window, cx),
+        SETTINGS_PANEL_NAME => area.remove_panel(workbench.settings.clone(), window, cx),
         _ => {}
     });
     let centre_focus = workbench.centre.read(cx).focus_handle(cx);
@@ -367,7 +452,7 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let mut wb = create_workbench(handle.clone(), px(9.0), window, cx);
+            let mut wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
             let centre_for_toggle = wb.centre.clone();
             let sub = cx.subscribe_in(
                 &wb.dock_area,
@@ -431,7 +516,7 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let wb = create_workbench(handle.clone(), px(9.0), window, cx);
+            let wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
             TestWorkbenchView { wb }
         });
         window_cx.run_until_parked();
@@ -455,7 +540,7 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let wb = create_workbench(handle.clone(), px(9.0), window, cx);
+            let wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
             TestWorkbenchView { wb }
         });
         window_cx.run_until_parked();
@@ -475,6 +560,67 @@ mod gpui_tests {
                 area.toggle_dock(DockPlacement::Right, window, cx);
             });
             assert!(!is_panel_visible(&area, GIT_PANEL_NAME, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn applying_saved_layout_preserves_centre_entity_and_focus_and_allows_opening_omitted_panels(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+        });
+
+        let handle = Handle::disconnected_for_test();
+        let (view, window_cx) = cx.add_window_view(|window, cx| {
+            let wb = create_workbench(
+                handle.clone(),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
+            TestWorkbenchView { wb }
+        });
+        window_cx.run_until_parked();
+
+        window_cx.update(|window, cx| {
+            let (centre_before, saved_json) = {
+                let v = view.read(cx);
+                let json = match dump_side_docks_json(&v.wb, cx) {
+                    Ok(json) => json,
+                    Err(err) => panic!("dump failed: {err}"),
+                };
+                (v.wb.centre.clone(), json)
+            };
+
+            assert!(centre_before.read(cx).focus_handle(cx).is_focused(window));
+
+            // Apply the saved layout (which omits Settings / Files / Git / Cron / Processes).
+            view.update(cx, |v, cx| {
+                if let Err(err) = apply_saved_layout(&v.wb, &saved_json, window, cx) {
+                    panic!("apply failed: {err}");
+                }
+            });
+
+            let (centre_after, area) = {
+                let v = view.read(cx);
+                (v.wb.centre.clone(), v.wb.dock_area.clone())
+            };
+            assert_eq!(centre_before.entity_id(), centre_after.entity_id());
+            assert!(centre_after.read(cx).focus_handle(cx).is_focused(window));
+            assert!(!is_panel_open(&area, SETTINGS_PANEL_NAME, cx));
+
+            // A panel omitted from the saved layout can still be opened afterwards.
+            view.update(cx, |v, cx| {
+                open_or_focus_panel(&v.wb, SETTINGS_PANEL_NAME, window, cx);
+            });
+            assert!(is_panel_open(&area, SETTINGS_PANEL_NAME, cx));
         });
     }
 }

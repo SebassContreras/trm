@@ -309,6 +309,12 @@ fn serve_requests(
                 resolve_windows_path(&path)
                     .map(|linux_path| ServerMessage::WindowsPathResolved { linux_path }),
             )?,
+            ClientMessage::GetWorkbenchLayout { scope } => {
+                reply(queue, get_workbench_layout(sessions, scope))?;
+            }
+            ClientMessage::SetWorkbenchLayout { scope, json } => {
+                reply(queue, set_workbench_layout(sessions, scope, json))?;
+            }
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
                     .and_then(|()| check_root(&root))
@@ -669,4 +675,62 @@ fn resolve_windows_path(win_path: &str) -> Result<String, ProtocolError> {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(translated);
     Ok(canonical)
+}
+
+fn workbench_setting_key(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+) -> Result<String, ProtocolError> {
+    match scope {
+        trm_proto::WorkbenchScope::Global => Ok("workbench.global".to_owned()),
+        trm_proto::WorkbenchScope::Project(project) => {
+            if !sessions.store().project_exists(project)? {
+                return Err(ProtocolError::UnknownProject { project });
+            }
+            Ok(format!("workbench.project.{}", project.0))
+        }
+    }
+}
+
+fn get_workbench_layout(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+) -> Result<ServerMessage, ProtocolError> {
+    let key = workbench_setting_key(sessions, scope)?;
+    let json = sessions.store().setting(&key)?;
+    Ok(ServerMessage::WorkbenchLayout { scope, json })
+}
+
+fn set_workbench_layout(
+    sessions: &Sessions,
+    scope: trm_proto::WorkbenchScope,
+    json: Option<String>,
+) -> Result<ServerMessage, ProtocolError> {
+    let key = workbench_setting_key(sessions, scope)?;
+    match &json {
+        Some(raw) => {
+            if raw.len() > trm_proto::MAX_WORKBENCH_LAYOUT_BYTES {
+                return Err(ProtocolError::InvalidWorkbenchLayout {
+                    reason: format!(
+                        "layout exceeds {} byte limit",
+                        trm_proto::MAX_WORKBENCH_LAYOUT_BYTES
+                    ),
+                });
+            }
+            let parsed: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| ProtocolError::InvalidWorkbenchLayout {
+                    reason: format!("invalid JSON: {e}"),
+                })?;
+            if !parsed.is_object() {
+                return Err(ProtocolError::InvalidWorkbenchLayout {
+                    reason: "layout must be a JSON object".to_owned(),
+                });
+            }
+            sessions.store().set_setting(&key, raw)?;
+        }
+        None => {
+            sessions.store().delete_setting(&key)?;
+        }
+    }
+    Ok(ServerMessage::WorkbenchLayout { scope, json })
 }

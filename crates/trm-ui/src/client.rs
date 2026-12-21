@@ -28,7 +28,7 @@ use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
     CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo, ProjectId,
     ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
-    read_frame, write_frame,
+    WorkbenchScope, read_frame, write_frame,
 };
 
 use crate::{
@@ -174,6 +174,12 @@ pub struct Model {
     /// Whether the process control panel is open; `/proc` is scanned only while it is.
     pub processes_wanted: bool,
     pub processes: Vec<ProcessInfo>,
+    /// Saved global workbench layout JSON (`None` = not fetched yet, `Some(None)` = none saved).
+    pub workbench_global: Option<Option<String>>,
+    /// Saved per-project workbench layout overrides.
+    pub workbench_projects: HashMap<ProjectId, Option<String>>,
+    /// Monotonically incremented whenever a workbench layout response arrives.
+    pub workbench_layout_revision: u64,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -217,6 +223,9 @@ impl Model {
             git_diff: None,
             processes_wanted: false,
             processes: Vec::new(),
+            workbench_global: None,
+            workbench_projects: HashMap::new(),
+            workbench_layout_revision: 0,
         }
     }
 
@@ -509,6 +518,30 @@ impl Handle {
     pub fn new_project(&self, name: String, root: String) {
         self.shared
             .post(ClientMessage::CreateProject { name, root });
+    }
+
+    /// Requests the saved workbench layout for `project` if not yet cached.
+    pub fn ensure_project_workbench_layout(&self, project: ProjectId) {
+        let cached = lock(&self.shared.model)
+            .workbench_projects
+            .contains_key(&project);
+        if !cached {
+            self.shared.post(ClientMessage::GetWorkbenchLayout {
+                scope: WorkbenchScope::Project(project),
+            });
+        }
+    }
+
+    pub fn save_workbench_layout(&self, scope: WorkbenchScope, json: String) {
+        self.shared.post(ClientMessage::SetWorkbenchLayout {
+            scope,
+            json: Some(json),
+        });
+    }
+
+    pub fn reset_workbench_layout(&self, scope: WorkbenchScope) {
+        self.shared
+            .post(ClientMessage::SetWorkbenchLayout { scope, json: None });
     }
 
     pub fn resolve_windows_path(&self, path: String) {
@@ -996,6 +1029,16 @@ impl Shared {
                     root: linux_path,
                 });
             }
+            ServerMessage::WorkbenchLayout { scope, json } => {
+                let mut model = lock(&self.model);
+                match scope {
+                    WorkbenchScope::Global => model.workbench_global = Some(json),
+                    WorkbenchScope::Project(id) => {
+                        model.workbench_projects.insert(id, json);
+                    }
+                }
+                model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
+            }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
@@ -1008,6 +1051,9 @@ impl Shared {
         self.post(ClientMessage::ListProjects);
         self.post(ClientMessage::ListTabs);
         self.post(ClientMessage::ListPanes);
+        self.post(ClientMessage::GetWorkbenchLayout {
+            scope: WorkbenchScope::Global,
+        });
         self.post(ClientMessage::ListCronJobs);
         self.post(ClientMessage::ListCronRuns {
             job: None,
@@ -1316,6 +1362,16 @@ impl Shared {
                     name,
                     root: linux_path,
                 });
+            }
+            ServerMessage::WorkbenchLayout { scope, json } => {
+                let mut model = lock(&self.model);
+                match scope {
+                    WorkbenchScope::Global => model.workbench_global = Some(json),
+                    WorkbenchScope::Project(id) => {
+                        model.workbench_projects.insert(id, json);
+                    }
+                }
+                model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }

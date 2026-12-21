@@ -30,6 +30,9 @@ pub const DEFAULT_TIMEZONE: &str = "Europe/Madrid";
 /// Most runs a `ListCronRuns` answer carries.
 pub const MAX_CRON_RUNS: u32 = 200;
 
+/// Maximum byte size of a persisted workbench layout JSON document.
+pub const MAX_WORKBENCH_LAYOUT_BYTES: usize = 256 * 1024;
+
 /// Most scrollback lines `ReadScreen` can return.
 pub const MAX_SCREEN_HISTORY: u32 = 10_000;
 
@@ -546,6 +549,22 @@ pub enum ClientMessage {
     ResolveWindowsPath {
         path: String,
     },
+    /// Reads the saved workbench dock layout for `scope`.
+    GetWorkbenchLayout {
+        scope: WorkbenchScope,
+    },
+    /// Saves or clears (`None`) the workbench dock layout for `scope`.
+    SetWorkbenchLayout {
+        scope: WorkbenchScope,
+        json: Option<String>,
+    },
+}
+
+/// Scope of a persisted workbench layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkbenchScope {
+    Global,
+    Project(ProjectId),
 }
 
 /// The coding agents trm knows how to follow.
@@ -774,6 +793,11 @@ pub enum ServerMessage {
     WindowsPathResolved {
         linux_path: String,
     },
+    /// Answer to `GetWorkbenchLayout` / `SetWorkbenchLayout`.
+    WorkbenchLayout {
+        scope: WorkbenchScope,
+        json: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -832,6 +856,8 @@ pub enum ProtocolError {
     DuplicateProject { name: String },
     #[error("cannot resolve Windows path {path:?}: {reason}")]
     InvalidWindowsPath { path: String, reason: String },
+    #[error("invalid workbench layout: {reason}")]
+    InvalidWorkbenchLayout { reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]
