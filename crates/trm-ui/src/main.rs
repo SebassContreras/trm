@@ -29,14 +29,16 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::Rgb,
 };
-use client::{Handle, Model, PaneView, Status};
+use client::{DirtyFlags, Handle, Model, PaneView, Status};
 use commands::{Entry, Mode, Palette, items, project_name};
 use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, FocusHandle, Focusable as _, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Render, TaskExt as _, TitlebarOptions, Window, WindowOptions, div, font,
-    prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
+    App, AppContext as _, Bounds, Context, Div, FocusHandle, Focusable as _, FontStyle, FontWeight,
+    Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point as GpuiPoint, Render, SharedString, Size, StrikethroughStyle,
+    TaskExt as _, TextAlign, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowOptions,
+    canvas, div, fill, font,
+    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
 use keymap::{Action, Keymap};
@@ -63,7 +65,6 @@ const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
 pub(crate) const MIN_COLS: u16 = 10;
 pub(crate) const MIN_ROWS: u16 = 3;
-const REFRESH: Duration = Duration::from_millis(8);
 /// How often the view asks the daemon what changed behind its back.
 const SYNC_EVERY: Duration = Duration::from_secs(3);
 
@@ -184,24 +185,26 @@ impl TerminalView {
     ) -> Self {
         let handle = Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS);
 
-        // The daemon threads cannot notify GPUI directly, so poll their dirty flag.
+        // Wake GPUI immediately when the daemon thread mutates the model (zero polling) and
+        // notify only the cached panel(s) whose data actually changed.
         let watched = handle.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let mut last_sync = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(REFRESH).await;
-                if last_sync.elapsed() >= SYNC_EVERY {
-                    watched.refresh();
-                    last_sync = std::time::Instant::now();
-                }
-                let dirty = watched.take_dirty();
-                if !dirty {
-                    continue;
-                }
-                let updated = this.update(cx, |_, cx| cx.notify());
+                let dirty = watched.wait_dirty().await;
+                let updated = this.update(cx, |view, cx| view.apply_dirty(dirty, cx));
                 if updated.is_err() {
                     break;
                 }
+            }
+        })
+        .detach();
+
+        // Background sync for out-of-band daemon changes (cron runs, CLI tabs, git/proc panels).
+        let sync_handle = handle.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            loop {
+                cx.background_executor().timer(SYNC_EVERY).await;
+                sync_handle.refresh();
             }
         })
         .detach();
@@ -235,10 +238,12 @@ impl TerminalView {
         workbench.push_subscription(toggle_sub);
 
         // Shortcuts are matched before GPUI sees the key: Tab never reaches `on_key_down`
-        // because GPUI consumes it for focus traversal. A plain Tab is forwarded to the shell.
+        // because GPUI consumes it for focus traversal. Forward Tab and cursor arrows
+        // directly to the shell when the terminal owns focus and no overlay/menu is open.
         let view = cx.entity();
         let tab_handle = handle.clone();
         let tab_focus = focus.clone();
+        let menu_centre = workbench.centre.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
             if !(tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
                 return;
@@ -265,20 +270,28 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
-            if palette_open {
+            if palette_open || menu_centre.read(cx).has_menu_open() {
                 return;
             }
-            if keystroke.key == "tab" && !modifiers.control {
+            let forward = (keystroke.key == "tab" && !modifiers.control)
+                || matches!(keystroke.key.as_str(), "up" | "down" | "left" | "right");
+            if forward {
                 let key = Key {
-                    name: "tab",
+                    name: &keystroke.key,
                     text: None,
-                    control: false,
+                    control: modifiers.control,
                     alt: modifiers.alt,
                     shift: modifiers.shift,
                 };
-                if let (Some(bytes), Some(session)) =
-                    (key_bytes(&key, false), tab_handle.read(|m| m.focused))
+                let target = tab_handle.read(|m| {
+                    let id = m.focused?;
+                    let app_cursor = m.panes.get(&id)?.term.mode().contains(TermMode::APP_CURSOR);
+                    Some((id, app_cursor))
+                });
+                if let Some((session, app_cursor)) = target
+                    && let Some(bytes) = key_bytes(&key, app_cursor)
                 {
+                    tab_handle.clear_selection(session);
                     tab_handle.send_input(session, bytes);
                     cx.stop_propagation();
                 }
@@ -295,6 +308,43 @@ impl TerminalView {
             palette: None,
             panels_menu_open: false,
             applied_layout_key: None,
+        }
+    }
+
+    /// Notifies only the cached workbench panel(s) affected by `dirty`. On `PtyOutput`,
+    /// only `CentrePanel` is invalidated (plus `AgentsPanel` when an agent tail card is open),
+    /// leaving `TerminalView` and all other docked panels untouched.
+    fn apply_dirty(&mut self, dirty: DirtyFlags, cx: &mut Context<Self>) {
+        if dirty.contains(DirtyFlags::TERMINAL) {
+            self.workbench.centre.update(cx, |_, cx| cx.notify());
+            if self.workbench.agents.read(cx).has_expanded() {
+                self.workbench.agents.update(cx, |_, cx| cx.notify());
+            }
+        }
+        if dirty.contains(DirtyFlags::PROJECTS) {
+            self.workbench.projects.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::AGENTS) {
+            self.workbench.agents.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::FILES) {
+            self.workbench.files.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::GIT) {
+            self.workbench.git.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::CRON) {
+            self.workbench.cron_project.update(cx, |_, cx| cx.notify());
+            self.workbench.cron_global.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::PROCESSES) {
+            self.workbench.processes.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::SETTINGS) {
+            self.workbench.settings.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::CHROME) {
+            cx.notify();
         }
     }
 
@@ -1159,14 +1209,15 @@ enum CellKind {
     BoxDrawing(&'static [[u8; 4]]),
 }
 
-struct Run {
+pub(crate) struct Run {
+    col: usize,
     look: Look,
     text: String,
     cells: usize,
     kind: CellKind,
 }
 
-pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> Vec<Div> {
+pub(crate) fn capture_grid(pane: &PaneView, focused: bool) -> Vec<Vec<Run>> {
     let term = &pane.term;
     let colors = term.colors();
     let grid = term.grid();
@@ -1177,16 +1228,46 @@ pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> 
 
     (0..rows)
         .map(|row| {
+            let line = Line(row as i32);
+            let cursor_col = (show_cursor && cursor.line == line).then_some(cursor.column.0);
+            // Skip trailing default-background blank cells to avoid allocating empty runs.
+            let mut end_col = cols;
+            while end_col > 0 {
+                let col = end_col - 1;
+                let point = Point::new(line, Column(col));
+                if cursor_col == Some(col) || selection.is_some_and(|range| range.contains(point)) {
+                    break;
+                }
+                let cell = &grid[point];
+                if cell.c != ' '
+                    || cell.zerowidth().is_some()
+                    || cell.flags.intersects(
+                        Flags::INVERSE
+                            | Flags::ALL_UNDERLINES
+                            | Flags::STRIKEOUT
+                            | Flags::WIDE_CHAR
+                            | Flags::WIDE_CHAR_SPACER,
+                    )
+                    || palette::resolve(cell.bg, colors) != palette::BACKGROUND
+                {
+                    break;
+                }
+                end_col -= 1;
+            }
+            if end_col == 0 {
+                return Vec::new();
+            }
+
             let mut runs: Vec<Run> = Vec::new();
-            for col in 0..cols {
-                let point = Point::new(Line(row as i32), Column(col));
+            for col in 0..end_col {
+                let point = Point::new(line, Column(col));
                 let cell = &grid[point];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
                 let mut foreground = palette::resolve(cell.fg, colors);
                 let mut background = palette::resolve(cell.bg, colors);
-                if cell.flags.intersects(Flags::INVERSE) != (show_cursor && point == cursor) {
+                if cell.flags.intersects(Flags::INVERSE) != (cursor_col == Some(col)) {
                     std::mem::swap(&mut foreground, &mut background);
                 }
                 if selection.is_some_and(|range| range.contains(point)) {
@@ -1227,6 +1308,7 @@ pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> 
                     }
                     _ => {
                         let mut run = Run {
+                            col,
                             look,
                             text: String::new(),
                             cells: 0,
@@ -1237,7 +1319,7 @@ pub(crate) fn grid_lines(pane: &PaneView, focused: bool, cell_width: Pixels) -> 
                     }
                 }
             }
-            row_element(runs, cell_width)
+            runs
         })
         .collect()
 }
@@ -1250,103 +1332,222 @@ fn push_cell(run: &mut Run, cell: &alacritty_terminal::term::cell::Cell, width: 
     run.cells += width;
 }
 
-fn row_element(runs: Vec<Run>, cell_width: Pixels) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .h(px(LINE_HEIGHT))
-        .children(runs.into_iter().map(|run| {
-            let look = run.look;
-            match &run.kind {
-                CellKind::Block(block) => {
-                    return quad_cell(block.rects, 8, block.coverage, look, cell_width);
-                }
-                CellKind::BoxDrawing(rects) => {
-                    return quad_cell(rects, 16, 100, look, cell_width);
-                }
-                CellKind::Isolated => {
-                    return div()
-                        .flex_none()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .w(cell_width * run.cells as f32)
-                        .h(px(LINE_HEIGHT))
-                        .line_height(px(LINE_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(to_color(look.background))
-                        .text_color(to_color(look.foreground))
-                        .when(look.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
-                        .when(look.italic, |d| d.italic())
-                        .when(look.underline, |d| d.underline())
-                        .when(look.strikeout, |d| d.line_through())
-                        .child(run.text);
-                }
-                CellKind::Text => {}
-            }
-            div()
-                .flex_none()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .w(cell_width * run.cells as f32)
-                .h(px(LINE_HEIGHT))
-                .line_height(px(LINE_HEIGHT))
-                .bg(to_color(look.background))
-                .text_color(to_color(look.foreground))
-                .when(look.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
-                .when(look.italic, |d| d.italic())
-                .when(look.underline, |d| d.underline())
-                .when(look.strikeout, |d| d.line_through())
-                .child(run.text)
-        }))
+fn build_text_run(base_font: &gpui_kit::Font, look: Look, len: usize) -> TextRun {
+    let fg = to_color(look.foreground);
+    let mut run_font = base_font.clone();
+    if look.bold {
+        run_font.weight = FontWeight::BOLD;
+    }
+    if look.italic {
+        run_font.style = FontStyle::Italic;
+    }
+    TextRun {
+        len,
+        font: run_font,
+        color: fg,
+        background_color: None,
+        underline: look.underline.then_some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(fg),
+            wavy: false,
+        }),
+        strikethrough: look.strikeout.then_some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: Some(fg),
+        }),
+    }
 }
 
-/// One cell painted as exact rectangles on an `n x n` cell grid, snapping edges at `n` to the
-/// exact cell boundary so adjacent cells never show subpixel seams.
-fn quad_cell(
+pub(crate) fn grid_canvas(rows: Vec<Vec<Run>>, cell_width: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let base_font = font(FONT_FAMILY);
+            let font_size = px(FONT_SIZE);
+            let line_height = px(LINE_HEIGHT);
+            let mut seg_text = String::new();
+            let mut seg_runs: Vec<TextRun> = Vec::new();
+            let mut seg_start_col: Option<usize> = None;
+
+            let flush_segment = |seg_text: &mut String,
+                                 seg_runs: &mut Vec<TextRun>,
+                                 seg_start_col: &mut Option<usize>,
+                                 y: Pixels,
+                                 window: &mut Window,
+                                 cx: &mut App| {
+                let Some(start_col) = seg_start_col.take() else {
+                    return;
+                };
+                if seg_runs.is_empty() {
+                    seg_text.clear();
+                    return;
+                }
+                let x = bounds.origin.x + cell_width * start_col as f32;
+                let text = std::mem::take(seg_text);
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(text),
+                    font_size,
+                    seg_runs,
+                    None,
+                );
+                let _ = shaped.paint(
+                    GpuiPoint::new(x, y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                seg_runs.clear();
+            };
+
+            for (row_idx, runs) in rows.into_iter().enumerate() {
+                if runs.is_empty() {
+                    continue;
+                }
+                let y = bounds.origin.y + px(row_idx as f32 * LINE_HEIGHT);
+                for run in runs {
+                    let x = bounds.origin.x + cell_width * run.col as f32;
+                    let run_w = cell_width * run.cells as f32;
+                    let look = run.look;
+
+                    if look.background != palette::BACKGROUND {
+                        window.paint_quad(fill(
+                            Bounds::new(GpuiPoint::new(x, y), Size::new(run_w, line_height)),
+                            to_color(look.background),
+                        ));
+                    }
+
+                    match run.kind {
+                        CellKind::Block(block) => {
+                            flush_segment(
+                                &mut seg_text,
+                                &mut seg_runs,
+                                &mut seg_start_col,
+                                y,
+                                window,
+                                cx,
+                            );
+                            paint_quad_cell(
+                                x,
+                                y,
+                                block.rects,
+                                8,
+                                block.coverage,
+                                look,
+                                cell_width,
+                                window,
+                            );
+                        }
+                        CellKind::BoxDrawing(rects) => {
+                            flush_segment(
+                                &mut seg_text,
+                                &mut seg_runs,
+                                &mut seg_start_col,
+                                y,
+                                window,
+                                cx,
+                            );
+                            paint_quad_cell(x, y, rects, 16, 100, look, cell_width, window);
+                        }
+                        CellKind::Isolated => {
+                            flush_segment(
+                                &mut seg_text,
+                                &mut seg_runs,
+                                &mut seg_start_col,
+                                y,
+                                window,
+                                cx,
+                            );
+                            if !look.underline
+                                && !look.strikeout
+                                && run.text.bytes().all(|b| b == b' ')
+                            {
+                                continue;
+                            }
+                            let text_run = build_text_run(&base_font, look, run.text.len());
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(run.text),
+                                font_size,
+                                &[text_run],
+                                None,
+                            );
+                            let _ = shaped.paint(
+                                GpuiPoint::new(x, y),
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        CellKind::Text => {
+                            let blank = !look.underline
+                                && !look.strikeout
+                                && run.text.bytes().all(|b| b == b' ');
+                            if seg_start_col.is_none() {
+                                if blank {
+                                    continue;
+                                }
+                                seg_start_col = Some(run.col);
+                            }
+                            let text_run = build_text_run(&base_font, look, run.text.len());
+                            seg_text.push_str(&run.text);
+                            seg_runs.push(text_run);
+                        }
+                    }
+                }
+                flush_segment(
+                    &mut seg_text,
+                    &mut seg_runs,
+                    &mut seg_start_col,
+                    y,
+                    window,
+                    cx,
+                );
+            }
+        },
+    )
+    .size_full()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_quad_cell(
+    cell_x: Pixels,
+    cell_y: Pixels,
     rects: &'static [[u8; 4]],
     grid_units: u8,
     coverage: u8,
     look: Look,
     cell_width: Pixels,
-) -> Div {
+    window: &mut Window,
+) {
     let ink = if coverage >= 100 {
         look.foreground
     } else {
         blend(look.foreground, look.background, coverage)
     };
+    let ink_color = to_color(ink);
     let step_x = cell_width / f32::from(grid_units);
     let step_y = px(LINE_HEIGHT / f32::from(grid_units));
-    div()
-        .flex_none()
-        .relative()
-        .overflow_hidden()
-        .w(cell_width)
-        .h(px(LINE_HEIGHT))
-        .bg(to_color(look.background))
-        .children(rects.iter().map(move |&[x0, y0, x1, y1]| {
-            let left = step_x * f32::from(x0);
-            let top = step_y * f32::from(y0);
-            let w = if x1 >= grid_units {
-                cell_width - left
-            } else {
-                step_x * f32::from(x1 - x0)
-            };
-            let h = if y1 >= grid_units {
-                px(LINE_HEIGHT) - top
-            } else {
-                step_y * f32::from(y1 - y0)
-            };
-            div()
-                .absolute()
-                .left(left)
-                .top(top)
-                .w(w)
-                .h(h)
-                .bg(to_color(ink))
-        }))
+    for &[x0, y0, x1, y1] in rects {
+        let left = step_x * f32::from(x0);
+        let top = step_y * f32::from(y0);
+        let w = if x1 >= grid_units {
+            cell_width - left
+        } else {
+            step_x * f32::from(x1 - x0)
+        };
+        let h = if y1 >= grid_units {
+            px(LINE_HEIGHT) - top
+        } else {
+            step_y * f32::from(y1 - y0)
+        };
+        window.paint_quad(fill(
+            Bounds::new(GpuiPoint::new(cell_x + left, cell_y + top), Size::new(w, h)),
+            ink_color,
+        ));
+    }
 }
 
 /// `foreground` over `background` with the given coverage in percent.

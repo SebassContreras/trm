@@ -9,7 +9,13 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 
 - Check / test (WSL/Linux crates): `cargo test -p trm-proto -p trm-daemon`
 - Lint (WSL/Linux crates): `cargo clippy -p trm-proto -p trm-daemon --all-targets -- -D warnings`
-- Check / build UI (Windows native): `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'` / `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'`
+- Check / test / clippy / build / run UI (Windows native):
+  - `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'`
+  - `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'`
+  - `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings`
+  - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` (use `--release` for daily use)
+  - `cargo.exe run -p trm-ui --target-dir 'C:\cargo-target\trm'`
+- Clean rebuild & relaunch (kills previous `trm-ui.exe` + `trm-daemon`, rebuilds both, launches UI): `./scripts/dev-restart.sh` (or `--release`)
 - E2E (daemon + protocol): `cargo test -p trm-daemon --test '*'`
 - Hygiene (on-demand): `cargo machete`
 
@@ -49,5 +55,6 @@ Stop and report before writing code if fulfilling a task would require:
 ## Gotchas
 
 - `trm-ui` targets Windows native GPU (`GPUI` + DirectX); run `trm-daemon`/`trm-proto` cargo commands in WSL Linux and `trm-ui` cargo builds from Windows (`cargo.exe` or Windows shell).
+- From a non-interactive or sandboxed WSL shell, invoke `/mnt/c/Users/scontreras/.cargo/bin/cargo.exe ... </dev/null` (redirecting stdin from `/dev/null` prevents Windows `.exe` binaries from hanging on an open pipe).
 - WSL does not pass env vars to Windows processes unless listed in `WSLENV`, so `CARGO_TARGET_DIR=... cargo.exe` is silently ignored; use `--target-dir` with a Windows-disk path.
 - Pin exact `gpui` / `gpui-component` versions and upgrade them together; `gpui` is pre-1.0 and ships breaking changes.

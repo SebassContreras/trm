@@ -40,6 +40,10 @@ impl AgentsPanel {
         }
     }
 
+    pub fn has_expanded(&self) -> bool {
+        !self.expanded.is_empty()
+    }
+
     fn toggle_card(&mut self, session: SessionId) {
         if !self.expanded.remove(&session) {
             self.expanded.insert(session);

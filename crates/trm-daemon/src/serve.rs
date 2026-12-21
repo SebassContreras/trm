@@ -9,7 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
 };
@@ -34,6 +34,25 @@ const MAX_COMMAND_LEN: usize = 4096;
 
 /// Messages queued per connection before producers (PTY pumps) must wait for the client.
 const OUTBOUND_QUEUE: usize = 64;
+
+/// Bounded queue for slow background RPCs (git subprocesses, `/proc` scan, `wslpath`) so they
+/// never head-of-line block interactive `PtyInput` frames on the connection reader thread.
+const SLOW_RPC_QUEUE: usize = 32;
+
+enum SlowRpc {
+    ListProcesses,
+    ResolveWindowsPath {
+        path: String,
+    },
+    GitStatus {
+        project: ProjectId,
+    },
+    GitDiff {
+        project: ProjectId,
+        path: String,
+        staged: bool,
+    },
+}
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
@@ -101,6 +120,11 @@ fn handle_connection(
     let (queue, outbound) = sync_channel::<ServerMessage>(OUTBOUND_QUEUE);
     let writer = thread::spawn(move || write_loop(write_half, &outbound));
 
+    let (slow_tx, slow_rx) = sync_channel::<SlowRpc>(SLOW_RPC_QUEUE);
+    let slow_sessions = Arc::clone(sessions);
+    let slow_queue = queue.clone();
+    let slow_worker = thread::spawn(move || slow_rpc_loop(&slow_sessions, &slow_queue, &slow_rx));
+
     let mut attached: Vec<Arc<Session>> = Vec::new();
     // Dropped with the connection, which stops every watcher it started.
     let mut watches = files::Watches::default();
@@ -110,6 +134,7 @@ fn handle_connection(
         cron,
         connection,
         &queue,
+        &slow_tx,
         &mut attached,
         &mut watches,
     );
@@ -118,11 +143,68 @@ fn handle_connection(
     for session in &attached {
         session.detach(connection);
     }
+    drop(slow_tx);
+    // Drop the request thread's outbound sender only after the slow worker finishes so any
+    // in-flight reply is still flushed when the client performed a half-close.
+    let _ = slow_worker.join();
     drop(queue);
     let written = writer.join().map_err(|_| ConnectionError::WriterPanic)?;
     match served {
         Err(ConnectionError::ClientGone) => written,
         other => other.and(written),
+    }
+}
+
+fn slow_rpc_loop(
+    sessions: &Arc<Sessions>,
+    queue: &SyncSender<ServerMessage>,
+    jobs: &Receiver<SlowRpc>,
+) {
+    for job in jobs {
+        let result = match job {
+            SlowRpc::ListProcesses => sessions
+                .list_processes()
+                .map(|processes| ServerMessage::Processes { processes }),
+            SlowRpc::ResolveWindowsPath { path } => resolve_windows_path(&path)
+                .map(|linux_path| ServerMessage::WindowsPathResolved { linux_path }),
+            SlowRpc::GitStatus { project } => project_root(sessions, project)
+                .and_then(|root| git::status(&root))
+                .map(|status| ServerMessage::GitStatus {
+                    project,
+                    branch: status.branch,
+                    changes: status.changes,
+                    truncated: status.truncated,
+                }),
+            SlowRpc::GitDiff {
+                project,
+                path,
+                staged,
+            } => project_root(sessions, project)
+                .and_then(|root| git::diff(&root, &path, staged))
+                .map(|diff| ServerMessage::GitDiff {
+                    project,
+                    path,
+                    staged,
+                    text: diff.text,
+                    truncated: diff.truncated,
+                }),
+        };
+        if reply(queue, result).is_err() {
+            return;
+        }
+    }
+}
+
+fn enqueue_slow(
+    slow_tx: &SyncSender<SlowRpc>,
+    queue: &SyncSender<ServerMessage>,
+    job: SlowRpc,
+    on_full: ProtocolError,
+) -> Result<(), ConnectionError> {
+    match slow_tx.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => send(queue, ServerMessage::Error(on_full)),
+        Err(TrySendError::Disconnected(_)) => Err(ConnectionError::ClientGone),
     }
 }
 
@@ -159,6 +241,7 @@ fn serve_requests(
     cron: &Arc<cron::CronRegistry>,
     connection: u64,
     queue: &SyncSender<ServerMessage>,
+    slow_tx: &SyncSender<SlowRpc>,
     attached: &mut Vec<Arc<Session>>,
     watches: &mut files::Watches,
 ) -> Result<(), ConnectionError> {
@@ -309,11 +392,13 @@ fn serve_requests(
                     .map(|()| ServerMessage::ProjectFolderDeleted { project });
                 reply(queue, deleted)?;
             }
-            ClientMessage::ListProcesses => reply(
+            ClientMessage::ListProcesses => enqueue_slow(
+                slow_tx,
                 queue,
-                sessions
-                    .list_processes()
-                    .map(|processes| ServerMessage::Processes { processes }),
+                SlowRpc::ListProcesses,
+                ProtocolError::ProcessLookupFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
             )?,
             ClientMessage::KillSession { session } => {
                 attached.retain(|s| s.id() != session);
@@ -341,10 +426,14 @@ fn serve_requests(
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
-            ClientMessage::ResolveWindowsPath { path } => reply(
+            ClientMessage::ResolveWindowsPath { path } => enqueue_slow(
+                slow_tx,
                 queue,
-                resolve_windows_path(&path)
-                    .map(|linux_path| ServerMessage::WindowsPathResolved { linux_path }),
+                SlowRpc::ResolveWindowsPath { path: path.clone() },
+                ProtocolError::InvalidWindowsPath {
+                    path,
+                    reason: "background request queue is full".to_owned(),
+                },
             )?,
             ClientMessage::GetWorkbenchLayout { scope } => {
                 reply(queue, get_workbench_layout(sessions, scope))?;
@@ -577,33 +666,30 @@ fn serve_requests(
                     });
                 reply(queue, file)?;
             }
-            ClientMessage::GitStatus { project } => {
-                let status = project_root(sessions, project)
-                    .and_then(|root| git::status(&root))
-                    .map(|status| ServerMessage::GitStatus {
-                        project,
-                        branch: status.branch,
-                        changes: status.changes,
-                        truncated: status.truncated,
-                    });
-                reply(queue, status)?;
-            }
+            ClientMessage::GitStatus { project } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::GitStatus { project },
+                ProtocolError::GitFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
             ClientMessage::GitDiff {
                 project,
                 path,
                 staged,
-            } => {
-                let diff = project_root(sessions, project)
-                    .and_then(|root| git::diff(&root, &path, staged))
-                    .map(|diff| ServerMessage::GitDiff {
-                        project,
-                        path,
-                        staged,
-                        text: diff.text,
-                        truncated: diff.truncated,
-                    });
-                reply(queue, diff)?;
-            }
+            } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::GitDiff {
+                    project,
+                    path,
+                    staged,
+                },
+                ProtocolError::GitFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
             ClientMessage::FsWatch { project, path } => {
                 let watching = project_root(sessions, project)
                     .and_then(|root| watches.add(project, &root, &path, queue))

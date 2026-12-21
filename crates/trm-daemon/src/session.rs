@@ -49,8 +49,20 @@ use crate::{
     storage::{PaneRecord, Store},
 };
 
-/// Output arriving within this window of the first byte is sent as one batch.
+/// Output arriving within this window during a sustained burst is sent as one batch.
 const BATCH_WINDOW: Duration = Duration::from_millis(6);
+
+/// Quiet gap after which the next output is treated as an interactive response (keystroke
+/// echo or TUI cursor update) and flushed immediately instead of waiting for `BATCH_WINDOW`.
+const INTERACTIVE_IDLE: Duration = Duration::from_millis(12);
+
+/// Number of consecutive small batches flushed immediately before switching to `BATCH_WINDOW`
+/// coalescing. Allowing two lets TUIs that wrap updates in synchronized-output markers flush
+/// both writes without waiting while sustained streams coalesce promptly.
+const INTERACTIVE_BURST_BATCHES: u32 = 2;
+
+/// A single read at or above this size immediately enters burst coalescing on the next read.
+const BURST_BYTES_THRESHOLD: usize = 4 * 1024;
 
 /// How long the pump sleeps when the shell is silent before it retries lagging clients.
 const IDLE_TICK: Duration = Duration::from_millis(100);
@@ -977,6 +989,8 @@ impl Sessions {
             sessions: Arc::clone(self),
             reader,
             child,
+            last_output: None,
+            consecutive_batches: 0,
         };
         Ok((session, pump))
     }
@@ -1083,6 +1097,8 @@ pub struct Pump {
     sessions: Arc<Sessions>,
     reader: File,
     child: Child,
+    last_output: Option<Instant>,
+    consecutive_batches: u32,
 }
 
 impl Pump {
@@ -1140,13 +1156,25 @@ impl Pump {
         self.session.announce_exit(exit_code);
     }
 
-    /// Waits for output, then keeps reading for [`BATCH_WINDOW`] or until `buf` is full.
+    /// Waits for output, using adaptive batching:
+    /// - After an idle gap (>= [`INTERACTIVE_IDLE`]), flushes the first interactive writes
+    ///   immediately after draining any already-buffered bytes (`wait_readable(ZERO)`).
+    /// - During sustained output bursts, coalesces bytes over [`BATCH_WINDOW`] or until `buf`
+    ///   is full.
     fn next_batch(&mut self, buf: &mut [u8]) -> io::Result<Batch> {
         if !self.wait_readable(IDLE_TICK)? {
             return Ok(Batch::Idle);
         }
+        let now = Instant::now();
+        if self
+            .last_output
+            .is_none_or(|last| now.saturating_duration_since(last) >= INTERACTIVE_IDLE)
+        {
+            self.consecutive_batches = 0;
+        }
+        let coalesce = self.consecutive_batches >= INTERACTIVE_BURST_BATCHES;
+        let deadline = coalesce.then(|| now + BATCH_WINDOW);
         let mut filled = 0;
-        let deadline = Instant::now() + BATCH_WINDOW;
         loop {
             match self.reader.read(&mut buf[filled..]) {
                 Ok(0) => return Ok(Batch::Closed(filled)),
@@ -1158,10 +1186,27 @@ impl Pump {
                 }
                 Err(e) => return Err(e),
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if filled == buf.len() || remaining.is_zero() || !self.wait_readable(remaining)? {
+            if filled == buf.len() {
+                self.record_flush(filled);
                 return Ok(Batch::Data(filled));
             }
+            let wait = match deadline {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => Duration::ZERO,
+            };
+            if (deadline.is_some() && wait.is_zero()) || !self.wait_readable(wait)? {
+                self.record_flush(filled);
+                return Ok(Batch::Data(filled));
+            }
+        }
+    }
+
+    fn record_flush(&mut self, bytes: usize) {
+        self.last_output = Some(Instant::now());
+        if bytes >= BURST_BYTES_THRESHOLD {
+            self.consecutive_batches = INTERACTIVE_BURST_BATCHES;
+        } else {
+            self.consecutive_batches = self.consecutive_batches.saturating_add(1);
         }
     }
 

@@ -6,13 +6,15 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::poll_fn,
     io::BufReader,
     process::{ChildStdin, ChildStdout},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU32, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
+    task::{Poll, Waker},
     thread,
 };
 
@@ -457,9 +459,82 @@ enum ClientError {
     Unexpected(Box<ServerMessage>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyFlags(u32);
+
+impl DirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const TERMINAL: Self = Self(1 << 0);
+    pub const CHROME: Self = Self(1 << 1);
+    pub const PROJECTS: Self = Self(1 << 2);
+    pub const AGENTS: Self = Self(1 << 3);
+    pub const FILES: Self = Self(1 << 4);
+    pub const GIT: Self = Self(1 << 5);
+    pub const CRON: Self = Self(1 << 6);
+    pub const PROCESSES: Self = Self(1 << 7);
+    pub const SETTINGS: Self = Self(1 << 8);
+    pub const ALL: Self = Self((1 << 9) - 1);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Coalescing, lock-free-fast-path async wakeup signal between the daemon reader thread and
+/// GPUI's UI task. Replaces fixed-interval timer polling with immediate push wakeups.
+struct DirtySignal {
+    flags: AtomicU32,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl DirtySignal {
+    fn new(initial: DirtyFlags) -> Self {
+        Self {
+            flags: AtomicU32::new(initial.0),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn mark(&self, flags: DirtyFlags) {
+        if flags.is_empty() {
+            return;
+        }
+        self.flags.fetch_or(flags.0, Ordering::SeqCst);
+        if let Some(waker) = lock(&self.waker).take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) -> DirtyFlags {
+        poll_fn(|cx| {
+            let bits = self.flags.swap(0, Ordering::SeqCst);
+            if bits != 0 {
+                return Poll::Ready(DirtyFlags(bits));
+            }
+            *lock(&self.waker) = Some(cx.waker().clone());
+            // Re-check after registering the waker so a concurrent `mark` can never be missed.
+            let bits = self.flags.swap(0, Ordering::SeqCst);
+            if bits != 0 {
+                let _ = lock(&self.waker).take();
+                return Poll::Ready(DirtyFlags(bits));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
 struct Shared {
     model: Mutex<Model>,
-    dirty: AtomicBool,
+    dirty: DirtySignal,
     requests: SyncSender<ClientMessage>,
     /// Size given to panes created before the view has measured them.
     default_size: (u16, u16),
@@ -480,7 +555,7 @@ impl Handle {
         let (requests, inbox) = sync_channel(REQUEST_QUEUE);
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
-            dirty: AtomicBool::new(true),
+            dirty: DirtySignal::new(DirtyFlags::ALL),
             requests,
             default_size: (cols, rows),
         });
@@ -494,7 +569,7 @@ impl Handle {
         let (requests, _inbox) = sync_channel(REQUEST_QUEUE);
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
-            dirty: AtomicBool::new(false),
+            dirty: DirtySignal::new(DirtyFlags::NONE),
             requests,
             default_size: (80, 24),
         });
@@ -505,9 +580,9 @@ impl Handle {
         f(&lock(&self.shared.model))
     }
 
-    /// True once per batch of changes; the view repaints only when it is.
-    pub fn take_dirty(&self) -> bool {
-        self.shared.dirty.swap(false, Ordering::AcqRel)
+    /// Waits until at least one model slice changes and returns the coalesced dirty flags.
+    pub async fn wait_dirty(&self) -> DirtyFlags {
+        self.shared.dirty.wait().await
     }
 
     pub fn send_input(&self, session: SessionId, data: Vec<u8>) {
@@ -524,7 +599,7 @@ impl Handle {
             pane.term.selection = Some(Selection::new(kind, at.point(), at.side()));
         }
         drop(model);
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::TERMINAL);
     }
 
     pub fn extend_selection(&self, session: SessionId, to: GridSpot) {
@@ -535,7 +610,7 @@ impl Handle {
             selection.update(to.point(), to.side());
         }
         drop(model);
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::TERMINAL);
     }
 
     /// Ends the drag: returns the selected text, or drops a selection that holds none.
@@ -547,13 +622,17 @@ impl Handle {
             term.selection = None;
         }
         drop(model);
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::TERMINAL);
         text
     }
 
     pub fn clear_selection(&self, session: SessionId) {
-        if let Some(pane) = lock(&self.shared.model).panes.get_mut(&session) {
-            pane.term.selection = None;
+        let cleared = lock(&self.shared.model)
+            .panes
+            .get_mut(&session)
+            .is_some_and(|pane| pane.term.selection.take().is_some());
+        if cleared {
+            self.shared.touch(DirtyFlags::TERMINAL);
         }
     }
 
@@ -577,7 +656,7 @@ impl Handle {
             }
             pane.resize_local(cols, rows);
         }
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::TERMINAL);
         self.shared.post(ClientMessage::Resize {
             session,
             cols,
@@ -600,7 +679,7 @@ impl Handle {
         model.focused = None;
         model.empty_project = Some(project);
         drop(model);
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::ALL);
     }
 
     /// Creates a project rooted at the WSL directory `root`, named after its last component.
@@ -616,7 +695,7 @@ impl Handle {
 
     pub fn set_apply_global_template(&self, enabled: bool) {
         lock(&self.shared.model).apply_global_template_on_add = enabled;
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::PROJECTS);
     }
 
     pub fn save_template(&self, scope: WorkbenchScope, from: ProjectId, include_commands: bool) {
@@ -675,6 +754,7 @@ impl Handle {
 
     pub fn set_notice(&self, notice: String) {
         lock(&self.shared.model).notice = Some(notice);
+        self.shared.touch(DirtyFlags::CHROME);
     }
 
     /// Opens a pane at the bottom of the focused tab, or creates a new tab in the active
@@ -728,7 +808,8 @@ impl Handle {
                 model.agents.remove(&session);
             }
             drop(model);
-            self.shared.touch();
+            self.shared
+                .touch(DirtyFlags::TERMINAL.union(DirtyFlags::AGENTS));
         }
     }
 
@@ -855,7 +936,7 @@ impl Handle {
 
     pub fn git_close_diff(&self) {
         lock(&self.shared.model).git_diff = None;
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::GIT);
     }
 
     pub fn set_timezone(&self, name: String) {
@@ -961,7 +1042,7 @@ impl Handle {
         } else {
             self.shared.post(ClientMessage::FsUnwatch { project, path });
         }
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::FILES);
     }
 
     pub fn fs_preview(&self, project: ProjectId, path: String) {
@@ -974,7 +1055,7 @@ impl Handle {
 
     pub fn fs_close_preview(&self) {
         lock(&self.shared.model).fs_preview = None;
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::FILES);
     }
 
     pub fn select_tab(&self, tab: TabId) {
@@ -985,7 +1066,7 @@ impl Handle {
             model.repair_selection();
             drop(model);
             self.shared.fill_active_tab();
-            self.shared.touch();
+            self.shared.touch(DirtyFlags::ALL);
         }
     }
 
@@ -1056,7 +1137,7 @@ impl Handle {
             self.shared
                 .post(ClientMessage::CloseTab { tab: closing.tab });
         }
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::CHROME);
     }
 
     /// Shows a layout while a divider is being dragged, without telling the daemon yet.
@@ -1067,7 +1148,7 @@ impl Handle {
         }
         model.previewing = true;
         drop(model);
-        self.shared.touch();
+        self.shared.touch(DirtyFlags::TERMINAL);
     }
 
     /// Persists the layout currently shown for `tab`.
@@ -1094,8 +1175,8 @@ impl Handle {
 }
 
 impl Shared {
-    fn touch(&self) {
-        self.dirty.store(true, Ordering::Release);
+    fn touch(&self, flags: DirtyFlags) {
+        self.dirty.mark(flags);
     }
 
     fn post(&self, message: ClientMessage) {
@@ -1111,7 +1192,7 @@ impl Shared {
 
     fn fail(&self, message: String) {
         lock(&self.model).status = Status::Failed(message);
-        self.touch();
+        self.touch(DirtyFlags::ALL);
     }
 
     fn run(
@@ -1237,7 +1318,7 @@ impl Shared {
         thread::spawn(move || write_requests(stdin, &inbox));
 
         lock(&self.model).status = Status::Connected;
-        self.touch();
+        self.touch(DirtyFlags::ALL);
         // The answers rebuild the workspace; panes found there are attached one by one.
         self.post(ClientMessage::ListProjects);
         self.post(ClientMessage::ListTabs);
@@ -1258,15 +1339,18 @@ impl Shared {
         let mut sync = Sync::default();
         loop {
             let message = read_message(&mut reader)?;
-            self.handle(&mut sync, message);
-            self.touch();
+            let dirty = self.handle(&mut sync, message);
+            self.touch(dirty);
         }
     }
 
-    fn handle(&self, sync: &mut Sync, message: ServerMessage) {
+    fn handle(&self, sync: &mut Sync, message: ServerMessage) -> DirtyFlags {
         let (cols, rows) = self.default_size;
         match message {
-            ServerMessage::Projects { projects } => lock(&self.model).projects = projects,
+            ServerMessage::Projects { projects } => {
+                lock(&self.model).projects = projects;
+                DirtyFlags::PROJECTS.union(DirtyFlags::CHROME)
+            }
             ServerMessage::ProjectCreated { project } => {
                 let id = project.id;
                 let apply_template = {
@@ -1287,11 +1371,22 @@ impl Shared {
                         title: "main".to_owned(),
                     });
                 }
+                DirtyFlags::PROJECTS.union(DirtyFlags::CHROME)
             }
             ServerMessage::Tabs { tabs } => {
                 lock(&self.model).replace_tabs(tabs);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::CHROME)
             }
-            ServerMessage::Panes { panes } => self.adopt_panes(sync, panes),
+            ServerMessage::Panes { panes } => {
+                self.adopt_panes(sync, panes);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
+            }
             ServerMessage::SessionCreated { session } => {
                 // The bootstrap pane: output may follow before the lists come back.
                 let info = PaneInfo {
@@ -1305,6 +1400,9 @@ impl Shared {
                 self.post(ClientMessage::ListProjects);
                 self.post(ClientMessage::ListTabs);
                 self.post(ClientMessage::ListPanes);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::PaneCreated { pane, tab } => {
                 let id = pane.id;
@@ -1314,6 +1412,10 @@ impl Shared {
                 model.replace_tab(tab);
                 model.active_tab = Some(tab_id);
                 model.focused = Some(id);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::PaneClosed { session, tab } => {
                 self.drop_pane(sync, session);
@@ -1324,6 +1426,10 @@ impl Shared {
                 } else {
                     model.remove_tab(tab.id);
                 }
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::TabCreated { tab } => {
                 let id = tab.id;
@@ -1350,16 +1456,24 @@ impl Shared {
                     placement: Placement::Beside,
                     command,
                 });
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::CHROME)
             }
             ServerMessage::TabUpdated { tab } => {
                 let mut model = lock(&self.model);
                 model.replace_tab(tab);
                 model.repair_selection();
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
             }
             ServerMessage::PanePinned { session, cells } => {
                 if let Some(pane) = lock(&self.model).panes.get_mut(&session) {
                     pane.info.pinned_cells = cells;
                 }
+                DirtyFlags::TERMINAL
             }
             ServerMessage::PtyOutput { session, data, .. } => {
                 if let (Some(pane), Some(processor)) = (
@@ -1368,6 +1482,7 @@ impl Shared {
                 ) {
                     processor.advance(&mut pane.term, &data);
                 }
+                DirtyFlags::TERMINAL
             }
             // A full state transfer: the data starts with a terminal reset.
             ServerMessage::Snapshot {
@@ -1384,6 +1499,7 @@ impl Shared {
                     pane.resize_local(cols, rows);
                     processor.advance(&mut pane.term, &data);
                 }
+                DirtyFlags::TERMINAL
             }
             ServerMessage::TabActivity {
                 tab,
@@ -1399,6 +1515,7 @@ impl Shared {
                         self.post(ClientMessage::CloseTab { tab });
                     }
                 }
+                DirtyFlags::CHROME
             }
             ServerMessage::TabClosed { tab } => {
                 let panes = lock(&self.model).remove_tab(tab);
@@ -1407,16 +1524,27 @@ impl Shared {
                     sync.closed.insert(session);
                 }
                 self.fill_active_tab();
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::CHROME)
             }
             ServerMessage::ProcessesSurvived { processes } => {
                 lock(&self.model).notice = Some(closing::survivors(&processes));
+                DirtyFlags::CHROME.union(DirtyFlags::PROCESSES)
             }
             // The shell of a closed tab ended, as it should: nothing to replace.
-            ServerMessage::SessionExited { session, .. } if sync.closed.remove(&session) => {}
+            ServerMessage::SessionExited { session, .. } if sync.closed.remove(&session) => {
+                DirtyFlags::PROCESSES
+            }
             ServerMessage::SessionExited { session, .. } => {
                 // The daemon already removed the pane, and its tab if it was the last one.
                 self.drop_pane(sync, session);
                 self.post(ClientMessage::ListTabs);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::AgentStatus {
                 session,
@@ -1425,6 +1553,9 @@ impl Shared {
             } => {
                 let mut model = lock(&self.model);
                 model.agents.insert(session, (agent, status));
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::FsListing {
                 project,
@@ -1435,6 +1566,7 @@ impl Shared {
                 lock(&self.model)
                     .fs_listings
                     .insert((project, path), Listing { entries, truncated });
+                DirtyFlags::FILES
             }
             ServerMessage::FsFile {
                 project,
@@ -1452,6 +1584,7 @@ impl Shared {
                     binary,
                     text,
                 });
+                DirtyFlags::FILES
             }
             ServerMessage::FsChanged { project, path } => {
                 // Something in this directory changed: list it again, and re-read the
@@ -1469,29 +1602,48 @@ impl Shared {
                         max_bytes: PREVIEW_BYTES,
                     });
                 }
+                DirtyFlags::NONE
             }
-            ServerMessage::FsWatching { .. } | ServerMessage::FsUnwatched { .. } => {}
-            ServerMessage::CronJobs { jobs } => lock(&self.model).cron_jobs = jobs,
-            ServerMessage::CronJobCreated { job } => lock(&self.model).cron_jobs.push(job),
+            ServerMessage::FsWatching { .. } | ServerMessage::FsUnwatched { .. } => {
+                DirtyFlags::NONE
+            }
+            ServerMessage::CronJobs { jobs } => {
+                lock(&self.model).cron_jobs = jobs;
+                DirtyFlags::CRON
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::PROCESSES)
+            }
+            ServerMessage::CronJobCreated { job } => {
+                lock(&self.model).cron_jobs.push(job);
+                DirtyFlags::CRON
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::PROCESSES)
+            }
             ServerMessage::CronJobUpdated { job } => {
                 let mut model = lock(&self.model);
                 match model.cron_jobs.iter_mut().find(|j| j.id == job.id) {
                     Some(slot) => *slot = job,
                     None => model.cron_jobs.push(job),
                 }
+                DirtyFlags::CRON.union(DirtyFlags::PROCESSES)
             }
             ServerMessage::CronJobDeleted { job } => {
                 let mut model = lock(&self.model);
                 model.cron_jobs.retain(|j| j.id != job);
                 model.cron_runs.retain(|r| r.job != job);
+                DirtyFlags::CRON
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::CronRuns { runs } => {
                 lock(&self.model).cron_runs = runs;
+                DirtyFlags::CRON.union(DirtyFlags::PROCESSES)
             }
             ServerMessage::Timezone { name } => {
                 lock(&self.model).timezone = Some(name);
                 // Daily jobs may have moved.
                 self.post(ClientMessage::ListCronJobs);
+                DirtyFlags::CRON.union(DirtyFlags::SETTINGS)
             }
             ServerMessage::GitStatus {
                 project,
@@ -1507,6 +1659,7 @@ impl Shared {
                         truncated,
                     },
                 ));
+                DirtyFlags::GIT
             }
             ServerMessage::GitDiff {
                 project,
@@ -1530,6 +1683,7 @@ impl Shared {
                         truncated,
                     });
                 }
+                DirtyFlags::GIT
             }
             // Not a failure: the panel says so instead of raising a notice every poll.
             ServerMessage::Error(ProtocolError::NotAGitRepository { .. }) => {
@@ -1537,6 +1691,7 @@ impl Shared {
                 if let Some(project) = model.git_wanted {
                     model.git = Some((project, GitView::NotARepository));
                 }
+                DirtyFlags::GIT
             }
             ServerMessage::Error(e) => {
                 let mut model = lock(&self.model);
@@ -1545,12 +1700,15 @@ impl Shared {
                     model.closing.take_if(|c| c.tab == tab);
                 }
                 model.notice = Some(e.to_string());
+                DirtyFlags::CHROME
             }
             ServerMessage::Processes { processes } => {
                 lock(&self.model).processes = processes;
+                DirtyFlags::PROCESSES
             }
             ServerMessage::SessionKilled { session } => {
                 lock(&self.model).processes.retain(|p| p.session != session);
+                DirtyFlags::PROCESSES
             }
             ServerMessage::CronRunKilled { run } => {
                 let mut model = lock(&self.model);
@@ -1558,6 +1716,7 @@ impl Shared {
                     entry.status = trm_proto::CronRunStatus::Failed;
                     entry.summary = "killed by the user".to_owned();
                 }
+                DirtyFlags::PROCESSES.union(DirtyFlags::CRON)
             }
             ServerMessage::LaunchFailed {
                 exit_code, tail, ..
@@ -1570,19 +1729,23 @@ impl Shared {
                     .unwrap_or("command failed")
                     .trim();
                 lock(&self.model).notice = Some(format!("Launch failed ({code}): {last}"));
+                DirtyFlags::CHROME
             }
             ServerMessage::WindowsPathResolved { linux_path } => {
                 let name = wsl_path::folder_name(&linux_path);
+                let mut dirty = DirtyFlags::NONE;
                 if wsl_path::is_windows_drive_mount(&linux_path) {
                     lock(&self.model).notice = Some(
                         "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files."
                             .to_owned(),
                     );
+                    dirty = DirtyFlags::CHROME;
                 }
                 self.post(ClientMessage::CreateProject {
                     name,
                     root: linux_path,
                 });
+                dirty
             }
             ServerMessage::WorkbenchLayout { scope, json } => {
                 let mut model = lock(&self.model);
@@ -1593,15 +1756,19 @@ impl Shared {
                     }
                 }
                 model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
+                DirtyFlags::CHROME.union(DirtyFlags::SETTINGS)
             }
             ServerMessage::ProjectClosed { project } => {
                 lock(&self.model).purge_project(project, false);
+                DirtyFlags::ALL
             }
             ServerMessage::ProjectRemoved { project } => {
                 lock(&self.model).purge_project(project, true);
+                DirtyFlags::ALL
             }
             ServerMessage::ProjectFolderDeleted { .. } => {
                 lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
+                DirtyFlags::CHROME
             }
             ServerMessage::TemplateSaved { scope, template } => {
                 let mut model = lock(&self.model);
@@ -1609,11 +1776,15 @@ impl Shared {
                     model.global_template = Some(template);
                 }
                 model.notice = Some("Saved workspace template.".to_owned());
+                DirtyFlags::CHROME
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::SETTINGS)
             }
             ServerMessage::Template { scope, template } => {
                 if scope == WorkbenchScope::Global {
                     lock(&self.model).global_template = template;
                 }
+                DirtyFlags::PROJECTS.union(DirtyFlags::SETTINGS)
             }
             ServerMessage::TemplateApplied { tabs, panes, .. } => {
                 let first_tab = tabs.first().map(|t| t.id);
@@ -1628,13 +1799,14 @@ impl Shared {
                 for pane in panes {
                     self.add_pane(sync, pane, self.default_size.0, self.default_size.1);
                 }
+                DirtyFlags::ALL
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::Sessions { .. }
             | ServerMessage::Attached { .. }
             // Only the `trm` CLI asks for screen text.
-            | ServerMessage::ScreenText { .. } => {}
+            | ServerMessage::ScreenText { .. } => DirtyFlags::NONE,
         }
     }
 
@@ -1873,7 +2045,7 @@ mod tab_tests {
         let handle = Handle {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
-                dirty: AtomicBool::new(false),
+                dirty: DirtySignal::new(DirtyFlags::NONE),
                 requests,
                 default_size: (80, 24),
             }),
@@ -1924,6 +2096,62 @@ mod tab_tests {
         });
         m.repair_selection();
         assert_eq!(m.active_tab, Some(TabId(10)));
+    }
+
+    #[test]
+    fn dirty_signal_coalesces_flags_and_wakes_across_threads() {
+        let signal = Arc::new(DirtySignal::new(DirtyFlags::NONE));
+        signal.mark(DirtyFlags::TERMINAL);
+        signal.mark(DirtyFlags::GIT);
+
+        // Pre-marked flags resolve immediately and coalesce into a single bitmask.
+        let mut pinned = std::pin::pin!(signal.wait());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert_eq!(
+            pinned.as_mut().poll(&mut cx),
+            Poll::Ready(DirtyFlags::TERMINAL.union(DirtyFlags::GIT))
+        );
+
+        // Calling wait when clean parks until another OS thread calls mark().
+        let signal_bg = Arc::clone(&signal);
+        let t0 = std::time::Instant::now();
+        let producer = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(5));
+            signal_bg.mark(DirtyFlags::TERMINAL);
+        });
+
+        let notified = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        struct CondWaker(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl std::task::Wake for CondWaker {
+            fn wake(self: Arc<Self>) {
+                *lock(&self.0.0) = true;
+                self.0.1.notify_one();
+            }
+        }
+        let cond_waker = std::task::Waker::from(Arc::new(CondWaker(Arc::clone(&notified))));
+        let mut wait_cx = std::task::Context::from_waker(&cond_waker);
+        let mut fut = std::pin::pin!(signal.wait());
+        let first = fut.as_mut().poll(&mut wait_cx);
+        let flags = match first {
+            Poll::Ready(flags) => flags,
+            Poll::Pending => {
+                let mut ready = lock(&notified.0);
+                while !*ready {
+                    ready = notified
+                        .1
+                        .wait(ready)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                match fut.as_mut().poll(&mut wait_cx) {
+                    Poll::Ready(flags) => flags,
+                    Poll::Pending => panic!("signal woke without setting flags"),
+                }
+            }
+        };
+        assert_eq!(flags, DirtyFlags::TERMINAL);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        assert!(producer.join().is_ok());
     }
 
     #[test]

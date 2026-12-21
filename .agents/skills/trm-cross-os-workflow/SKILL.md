@@ -31,11 +31,25 @@ description: >-
    ```
 3. **Build and run `trm-ui` with the Windows toolchain (never cross-compile GPUI inside WSL Linux):**
    ```bash
-   cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'
-   cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings
-   cargo.exe run -p trm-ui --target-dir 'C:\cargo-target\trm'
+   /mnt/c/Users/scontreras/.cargo/bin/cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null
+   /mnt/c/Users/scontreras/.cargo/bin/cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null
+   /mnt/c/Users/scontreras/.cargo/bin/cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings </dev/null
+   /mnt/c/Users/scontreras/.cargo/bin/cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null
    ```
-   - Always pass `--target-dir` with a Windows-disk path: it keeps Linux and Windows artifacts apart and avoids building over the slow WSL file share.
+   - Always pass `--target-dir 'C:\cargo-target\trm'` and redirect `</dev/null` when invoking `.exe` binaries from a non-interactive WSL shell (otherwise Windows `.exe` processes hang waiting on stdin).
+   - To clean previous instances, rebuild both `trm-daemon` + `trm-ui`, and launch the latest window in one step:
+     ```bash
+     ./scripts/dev-restart.sh            # debug
+     ./scripts/dev-restart.sh --release  # release
+     ```
+   - Or manually:
+     ```bash
+     /mnt/c/Windows/System32/taskkill.exe /F /IM trm-ui.exe </dev/null || true
+     pkill -f "[t]rm-daemon serve" || true
+     rm -f ~/.local/state/trm/daemon.sock ~/.local/state/trm/dev.sock
+     cargo install --path crates/trm-daemon --force
+     /mnt/c/cargo-target/trm/debug/trm-ui.exe </dev/null
+     ```
 4. **Local Windows ↔ WSL transport (Zero ConPTY):**
    - `trm-ui` spawns `wsl.exe -e trm-daemon connect` with redirected stdin/stdout/stderr and no console window; `connect` bridges to the daemon's Unix socket and starts the daemon if needed.
    - Keep `connect` stdout protocol-only. `wsl.exe` can print its own errors, so validate the `Hello` handshake before parsing frames.

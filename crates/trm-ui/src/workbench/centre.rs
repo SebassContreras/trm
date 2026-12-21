@@ -32,7 +32,7 @@ use crate::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
         neighbor, ratio_for, with_ratio,
     },
-    grid_lines, palette, pane_box, status_dot,
+    palette, pane_box, status_dot,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,10 @@ impl CentrePanel {
 
     pub fn placed_panes(&self) -> &[PanePlace] {
         &self.placed_panes
+    }
+
+    pub fn has_menu_open(&self) -> bool {
+        self.pane_menu.is_some()
     }
 
     /// Grid size that fits a pane of this pixel size (accounting for the pane header).
@@ -332,12 +336,14 @@ impl CentrePanel {
                 }))
                 .child(format!("+ {label}"));
             if can_launch {
+                let focus_handle = self.focus.clone();
                 btn = btn
                     .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            focus_handle.focus(window, cx);
                             this.handle.launch_bottom(cmd.clone());
                             cx.notify();
                         }),
@@ -440,19 +446,19 @@ impl Render for CentrePanel {
             .map(|place| {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
-                let (pane_name, agent, lines) = self.handle.read(|m| {
+                let (pane_name, agent, rows_data) = self.handle.read(|m| {
                     let agent = m.agents.get(&id).copied();
-                    let (name, lines) = m
+                    let (name, rows_data) = m
                         .panes
                         .get(&id)
                         .map(|pane| {
                             (
                                 pane.info.name.clone(),
-                                grid_lines(pane, is_focused, self.cell_width),
+                                crate::capture_grid(pane, is_focused),
                             )
                         })
                         .unwrap_or_default();
-                    (name, agent, lines)
+                    (name, agent, rows_data)
                 });
                 let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
                 let menu_selected = self.pane_menu.as_ref().map_or(0, |m| m.selected);
@@ -688,10 +694,8 @@ impl Render for CentrePanel {
                         div()
                             .flex_1()
                             .p(px(PANE_PADDING))
-                            .flex()
-                            .flex_col()
                             .overflow_hidden()
-                            .children(lines),
+                            .child(crate::grid_canvas(rows_data, self.cell_width)),
                     )
                     .children(menu_overlay)
             })
@@ -731,6 +735,8 @@ impl Render for CentrePanel {
             .into_iter()
             .map(|(id, title, agent)| {
                 let active = active_tab == Some(id);
+                let focus_select = self.focus.clone();
+                let focus_close = self.focus.clone();
                 div()
                     .flex_none()
                     .px(px(12.0))
@@ -757,8 +763,9 @@ impl Render for CentrePanel {
                             .child("×")
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    focus_close.focus(window, cx);
                                     this.handle.close_tab(id);
                                     cx.notify();
                                 }),
@@ -766,7 +773,8 @@ impl Render for CentrePanel {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            focus_select.focus(window, cx);
                             this.handle.select_tab(id);
                             cx.notify();
                         }),
@@ -774,6 +782,7 @@ impl Render for CentrePanel {
             })
             .collect();
 
+        let focus_new_tab = self.focus.clone();
         let tab_bar = div()
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
@@ -795,7 +804,8 @@ impl Render for CentrePanel {
                     .child("+")
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            focus_new_tab.focus(window, cx);
                             this.handle.new_tab();
                             cx.notify();
                         }),
