@@ -108,7 +108,8 @@ impl Fixture {
                 name: Some(name.to_owned()),
                 cols: 100,
                 rows: 30,
-                split: None,
+                placement: trm_proto::Placement::Beside,
+                command: None,
             })?
         else {
             return Err("no PaneCreated".into());

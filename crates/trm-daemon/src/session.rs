@@ -37,11 +37,13 @@ use rustix::{
 };
 use trm_proto::{
     AgentKind, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
-    PaneInfo, ProtocolError, ServerMessage, SessionId, SplitRequest, TabId, TabInfo,
+    PaneInfo, Placement, ProcessInfo, ProcessState, ProtocolError, ServerMessage, SessionId, TabId,
+    TabInfo,
 };
 
 use crate::{
     agents::{self, Tracker},
+    cron::unix_now,
     reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
@@ -126,6 +128,10 @@ pub struct Session {
     id: SessionId,
     /// Recognizes the processes started from this pane.
     marker: Marker,
+    token: String,
+    started: u64,
+    /// Set when the pane was launched with an explicit command (`CreatePane.command`).
+    launched_at: Option<Instant>,
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -314,6 +320,30 @@ impl Session {
         agents::detect(&cmdline)
     }
 
+    /// Short description of the foreground process group for the process panel.
+    fn foreground_cmd(&self) -> Option<String> {
+        let group = tcgetpgrp(&*lock(&self.writer)).ok()?;
+        let pid = group.as_raw_nonzero();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let parts: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if let Some((first, rest)) = parts.split_first() {
+            let base = first.rsplit('/').next().unwrap_or(first);
+            if rest.is_empty() {
+                return Some(base.to_owned());
+            }
+            return Some(format!("{base} {}", rest.join(" ")));
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     fn screen_lines(&self) -> Vec<String> {
         match self.screen_text(0) {
             ServerMessage::ScreenText { lines, .. } => lines,
@@ -326,6 +356,41 @@ impl Session {
         let mut emulator = lock(&self.emulator);
         let mut subscribers = lock(&self.subscribers);
         self.resync_lagging(&mut emulator, &mut subscribers);
+    }
+
+    /// Applies a lifecycle hook event from an agent running in this session.
+    pub fn apply_hook(&self, token: &str, event: &str) -> Result<(), ProtocolError> {
+        if token != self.token {
+            return Err(ProtocolError::InvalidCommand {
+                reason: "invalid session token".to_owned(),
+            });
+        }
+        if let Some((agent, status)) = lock(&self.agent).apply_hook(event) {
+            let message = ServerMessage::AgentStatus {
+                session: self.id,
+                agent,
+                status,
+            };
+            Self::broadcast(&mut lock(&self.subscribers), &message);
+        }
+        Ok(())
+    }
+
+    fn announce_launch_failed(&self, exit_code: Option<i32>) {
+        let lines = self.screen_lines();
+        let non_empty: Vec<&str> = lines
+            .iter()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let tail_start = non_empty.len().saturating_sub(6);
+        let tail = non_empty[tail_start..].join("\n");
+        let message = ServerMessage::LaunchFailed {
+            session: self.id,
+            exit_code,
+            tail,
+        };
+        Self::broadcast(&mut lock(&self.subscribers), &message);
     }
 
     /// Final message to every client, delivered even if it has to wait for queue room.
@@ -345,11 +410,22 @@ impl Session {
     }
 }
 
+#[derive(Clone)]
+struct ClosingSession {
+    marker: Marker,
+    project: String,
+    tab: String,
+    pane_name: String,
+    started: u64,
+}
+
 pub struct Sessions {
     store: Arc<Store>,
     /// Exported to every shell as `TRM_SOCKET`, so tools inside a pane find the daemon.
     socket: PathBuf,
     map: Mutex<HashMap<SessionId, Arc<Session>>>,
+    /// Sessions already removed from `map` whose processes are still ending (or stuck).
+    closing: Arc<Mutex<HashMap<SessionId, ClosingSession>>>,
 }
 
 impl Sessions {
@@ -358,6 +434,7 @@ impl Sessions {
             store,
             socket,
             map: Mutex::new(HashMap::new()),
+            closing: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -379,10 +456,11 @@ impl Sessions {
         if let Some(session) = map.get(&id) {
             return Ok(Arc::clone(session));
         }
-        let record = self
+        let mut record = self
             .store
             .pane(id)?
             .ok_or(ProtocolError::UnknownSession { session: id })?;
+        record.command = restart_command(record.command);
         let (session, pump) = self.start(&record, DEFAULT_COLS, DEFAULT_ROWS, None)?;
         map.insert(id, Arc::clone(&session));
         pump.spawn();
@@ -420,13 +498,23 @@ impl Sessions {
         request: NewPane<'_>,
         subscriber: Option<(u64, SyncSender<ServerMessage>)>,
     ) -> Result<(Arc<Session>, Pump, PaneInfo, TabInfo), ProtocolError> {
-        // Checked first so an invalid size leaves nothing behind in the workspace.
+        // Checked first so an invalid size or command leaves nothing behind in the workspace.
         winsize(request.cols, request.rows)?;
+        if let Some(argv) = request.command {
+            if argv.is_empty() || argv.iter().any(|arg| arg.is_empty() || arg.contains('\0')) {
+                return Err(ProtocolError::InvalidCommand {
+                    reason: "command argv must be non-empty and contain no NUL bytes".to_owned(),
+                });
+            }
+        }
         // Held until the session is registered: a tab closed meanwhile would leave it behind.
         let mut map = lock(&self.map);
-        let (record, tab) = self
-            .store
-            .create_pane(request.tab, request.name, request.split)?;
+        let (record, tab) = self.store.create_pane(
+            request.tab,
+            request.name,
+            request.placement,
+            request.command,
+        )?;
         let started = self.start(&record, request.cols, request.rows, subscriber);
         let (session, pump) = match started {
             Ok(started) => started,
@@ -469,11 +557,22 @@ impl Sessions {
         survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
     ) -> Result<TabInfo, ProtocolError> {
         let mut map = lock(&self.map);
+        let meta = self.session_names(id);
         let tab = self
             .store
             .delete_pane(id)?
             .ok_or(ProtocolError::UnknownSession { session: id })?;
-        end_processes(map.remove(&id).into_iter().collect(), survived);
+        let removed: Vec<(Arc<Session>, (String, String, String))> = map
+            .remove(&id)
+            .into_iter()
+            .map(|s| (s, meta.clone()))
+            .collect();
+        self.begin_closing(&removed);
+        end_processes(
+            removed.into_iter().map(|(s, _)| s).collect(),
+            Arc::clone(&self.closing),
+            survived,
+        );
         Ok(tab)
     }
 
@@ -484,10 +583,201 @@ impl Sessions {
         survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
     ) -> Result<Vec<SessionId>, ProtocolError> {
         let mut map = lock(&self.map);
+        let pane_ids = self.store.panes_of_tab(tab)?;
+        let metas: HashMap<SessionId, (String, String, String)> = pane_ids
+            .iter()
+            .map(|id| (*id, self.session_names(*id)))
+            .collect();
         let panes = self.store.delete_tab(tab)?;
-        let sessions = panes.iter().filter_map(|id| map.remove(id)).collect();
-        end_processes(sessions, survived);
+        let removed: Vec<(Arc<Session>, (String, String, String))> = panes
+            .iter()
+            .filter_map(|id| {
+                let s = map.remove(id)?;
+                let meta = metas.get(id).cloned().unwrap_or_default();
+                Some((s, meta))
+            })
+            .collect();
+        self.begin_closing(&removed);
+        end_processes(
+            removed.into_iter().map(|(s, _)| s).collect(),
+            Arc::clone(&self.closing),
+            survived,
+        );
         Ok(panes)
+    }
+
+    fn session_names(&self, id: SessionId) -> (String, String, String) {
+        let Ok(panes) = self.store.panes() else {
+            return Default::default();
+        };
+        let Some(pane) = panes.into_iter().find(|p| p.id == id) else {
+            return Default::default();
+        };
+        let tab_title = self
+            .store
+            .tabs()
+            .ok()
+            .and_then(|tabs| tabs.into_iter().find(|t| t.id == pane.tab))
+            .map(|t| t.title)
+            .unwrap_or_default();
+        let project_name = self
+            .store
+            .project_of_tab(pane.tab)
+            .ok()
+            .flatten()
+            .map(|p| p.name)
+            .unwrap_or_default();
+        (project_name, tab_title, pane.name)
+    }
+
+    fn begin_closing(&self, removed: &[(Arc<Session>, (String, String, String))]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut closing = lock(&self.closing);
+        for (session, (project, tab, pane_name)) in removed {
+            closing.insert(
+                session.id(),
+                ClosingSession {
+                    marker: session.marker.clone(),
+                    project: project.clone(),
+                    tab: tab.clone(),
+                    pane_name: pane_name.clone(),
+                    started: session.started,
+                },
+            );
+        }
+    }
+
+    /// Lists every running session and any closed session whose processes are still alive.
+    pub fn list_processes(&self) -> Result<Vec<ProcessInfo>, ProtocolError> {
+        let projects: HashMap<_, _> = self
+            .store
+            .projects()?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+        let tabs: HashMap<_, _> = self
+            .store
+            .tabs()?
+            .into_iter()
+            .map(|t| {
+                let project = projects.get(&t.project).cloned().unwrap_or_default();
+                (t.id, (t.title, project))
+            })
+            .collect();
+        let panes: HashMap<_, _> = self
+            .store
+            .panes()?
+            .into_iter()
+            .map(|p| (p.id, (p.tab, p.name)))
+            .collect();
+
+        let running: Vec<Arc<Session>> = lock(&self.map).values().cloned().collect();
+        let mut out = Vec::with_capacity(running.len());
+        for session in running {
+            let (project, tab, pane_name) = panes
+                .get(&session.id())
+                .map(|(tab_id, pane_name)| {
+                    let (tab_title, project) =
+                        tabs.get(tab_id).cloned().unwrap_or_default();
+                    (project, tab_title, pane_name.clone())
+                })
+                .unwrap_or_default();
+            out.push(ProcessInfo {
+                session: session.id(),
+                pid: session.marker.leader(),
+                project,
+                tab,
+                pane_name,
+                started: session.started,
+                agent: lock(&session.agent).current(),
+                foreground_cmd: session.foreground_cmd(),
+                subscribers: u32::try_from(lock(&session.subscribers).len()).unwrap_or(u32::MAX),
+                state: ProcessState::Running,
+            });
+        }
+
+        let closing_entries: Vec<(SessionId, ClosingSession)> = lock(&self.closing)
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
+        let mut finished_closing = Vec::new();
+        for (id, entry) in closing_entries {
+            let alive = reaper::find(std::slice::from_ref(&entry.marker)).map_err(|e| {
+                ProtocolError::ProcessLookupFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+            if alive.is_empty() {
+                finished_closing.push(id);
+            } else {
+                out.push(ProcessInfo {
+                    session: id,
+                    pid: alive[0].pid,
+                    project: entry.project,
+                    tab: entry.tab,
+                    pane_name: entry.pane_name,
+                    started: entry.started,
+                    agent: None,
+                    foreground_cmd: Some(alive[0].name.clone()),
+                    subscribers: 0,
+                    state: ProcessState::Closing,
+                });
+            }
+        }
+        if !finished_closing.is_empty() {
+            let mut closing = lock(&self.closing);
+            for id in finished_closing {
+                closing.remove(&id);
+            }
+        }
+
+        out.sort_by_key(|p| p.session.0);
+        Ok(out)
+    }
+
+    /// Force-kills a session (running or stuck closing) and every process under it.
+    /// Succeeds if the session is already gone.
+    pub fn kill_session(&self, id: SessionId) -> Result<(), ProtocolError> {
+        let running = {
+            let mut map = lock(&self.map);
+            let meta = self.session_names(id);
+            let removed = map.remove(&id);
+            if removed.is_some() {
+                let _ = self.store.delete_pane(id);
+            }
+            removed.map(|s| (s, meta))
+        };
+
+        let marker = if let Some((session, (project, tab, pane_name))) = running {
+            let marker = session.marker.clone();
+            lock(&self.closing).insert(
+                id,
+                ClosingSession {
+                    marker: marker.clone(),
+                    project,
+                    tab,
+                    pane_name,
+                    started: session.started,
+                },
+            );
+            marker
+        } else if let Some(entry) = lock(&self.closing).get(&id).cloned() {
+            entry.marker
+        } else {
+            return Ok(());
+        };
+
+        let left = reaper::terminate_now(&[marker]).map_err(|e| {
+            ProtocolError::ProcessLookupFailed {
+                reason: e.to_string(),
+            }
+        })?;
+        if left.is_empty() {
+            lock(&self.closing).remove(&id);
+        }
+        Ok(())
     }
 
     /// How many shells run in `tab`, and the names of the other processes started from them.
@@ -563,6 +853,9 @@ impl Sessions {
             id: record.id,
             writer,
             marker: Marker::new(&token, child.id()),
+            token,
+            started: unix_now(),
+            launched_at: record.command.as_ref().map(|_| Instant::now()),
             emulator: Mutex::new(Emulator {
                 term,
                 processor: Processor::default(),
@@ -605,16 +898,33 @@ impl Sessions {
 /// PTYs end and finish on their own.
 fn end_processes(
     sessions: Vec<Arc<Session>>,
+    closing: Arc<Mutex<HashMap<SessionId, ClosingSession>>>,
     survived: impl FnOnce(Vec<reaper::Process>) + Send + 'static,
 ) {
     if sessions.is_empty() {
         return;
     }
     thread::spawn(move || {
+        let ids: Vec<SessionId> = sessions.iter().map(|s| s.id()).collect();
         let markers: Vec<Marker> = sessions.iter().map(|s| s.marker.clone()).collect();
         match reaper::terminate(&markers) {
-            Ok(left) if left.is_empty() => {}
+            Ok(left) if left.is_empty() => {
+                let mut map = lock(&closing);
+                for id in ids {
+                    map.remove(&id);
+                }
+            }
             Ok(left) => {
+                let mut map = lock(&closing);
+                for id in ids {
+                    let still_alive = map
+                        .get(&id)
+                        .and_then(|entry| reaper::find(std::slice::from_ref(&entry.marker)).ok())
+                        .is_some_and(|found| !found.is_empty());
+                    if !still_alive {
+                        map.remove(&id);
+                    }
+                }
                 eprintln!("trm-daemon: processes of a closed pane are still alive: {left:?}");
                 survived(left);
             }
@@ -638,7 +948,8 @@ pub struct NewPane<'a> {
     pub name: Option<&'a str>,
     pub cols: u16,
     pub rows: u16,
-    pub split: Option<SplitRequest>,
+    pub placement: Placement,
+    pub command: Option<&'a [String]>,
 }
 
 /// Reads the PTY until the shell is gone, mirroring every byte into the emulator and the
@@ -693,6 +1004,14 @@ impl Pump {
                 None
             }
         };
+        if self
+            .session
+            .launched_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && exit_code != Some(0)
+        {
+            self.session.announce_launch_failed(exit_code);
+        }
         self.sessions.finished(id);
         self.session.announce_exit(exit_code);
     }
@@ -789,8 +1108,26 @@ pub(crate) fn leave_pane(command: &mut Command) {
     }
 }
 
-/// Starts `$SHELL -l` (or `/bin/sh -l`) as the leader of a new session whose controlling
-/// terminal is a fresh PTY. Returns the child and the PTY master.
+/// After a daemon restart, only `claude` and `agy` are started again (fresh conversation);
+/// any other stored command opens a plain shell so side effects are never repeated.
+fn restart_command(command: Option<Vec<String>>) -> Option<Vec<String>> {
+    let argv = command?;
+    let program = argv.first()?.rsplit('/').next().unwrap_or(&argv[0]);
+    if matches!(program, "claude" | "agy") {
+        Some(vec![argv[0].clone()])
+    } else {
+        None
+    }
+}
+
+fn trm_ctl_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("trm");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Starts `$SHELL -l` (or `$SHELL -lc 'exec "$@"' trm <argv...>`) as the leader of a new
+/// session whose controlling terminal is a fresh PTY. Returns the child and the PTY master.
 fn spawn_shell(
     winsize: Winsize,
     pane: &PaneRecord,
@@ -798,8 +1135,20 @@ fn spawn_shell(
 ) -> io::Result<(Child, File)> {
     let pty = rustix_openpty::openpty(None, Some(&winsize))?;
     let mut command = Command::new(login_shell());
+    if let Some(argv) = &pane.command {
+        let mut args = argv.clone();
+        let is_claude = args
+            .first()
+            .is_some_and(|p| p.rsplit('/').next() == Some("claude"));
+        if is_claude && let Some(trm) = trm_ctl_exe() {
+            args.push("--settings".to_owned());
+            args.push(agents::claude_hooks_settings(&trm));
+        }
+        command.args(["-lc", "exec \"$@\"", "trm"]).args(&args);
+    } else {
+        command.arg("-l");
+    }
     command
-        .arg("-l")
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TRM_SOCKET", pane_env.socket)

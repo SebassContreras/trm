@@ -134,7 +134,8 @@ impl Client {
             name: None,
             cols: 80,
             rows: 24,
-            split: None,
+            placement: trm_proto::Placement::Beside,
+            command: None,
         })? {
             ServerMessage::PaneCreated { pane, .. } => Ok(pane.id),
             other => Err(format!("expected PaneCreated, got {other:?}").into()),

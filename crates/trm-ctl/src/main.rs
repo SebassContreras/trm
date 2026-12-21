@@ -65,6 +65,9 @@ enum Command {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// Report an agent lifecycle hook event to the daemon (always exits 0).
+    #[command(hide = true)]
+    Hook { event: String },
 }
 
 #[derive(Args)]
@@ -83,6 +86,10 @@ struct Until {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Hook { event } = cli.command {
+        send_hook(cli.socket, &event);
+        return ExitCode::SUCCESS;
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -90,6 +97,35 @@ fn main() -> ExitCode {
             ExitCode::from(e.exit_code())
         }
     }
+}
+
+/// Sends an agent lifecycle hook with a short timeout, never blocking or printing errors.
+fn send_hook(socket_arg: Option<PathBuf>, event: &str) {
+    let Some(pane_id) = std::env::var("TRM_PANE_ID")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(token) = std::env::var("TRM_SESSION_TOKEN").ok().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let Ok(socket) = socket_path(socket_arg) else {
+        return;
+    };
+    let event = event.to_owned();
+    let (done_tx, done_rx) = sync_channel(1);
+    thread::spawn(move || {
+        if let Ok(mut conn) = Conn::open(&socket) {
+            let _ = conn.send(&ClientMessage::AgentHook {
+                session: trm_proto::SessionId(pane_id),
+                token,
+                event,
+            });
+        }
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.recv_timeout(Duration::from_millis(800));
 }
 
 fn run(cli: Cli) -> Result<(), CtlError> {
@@ -113,6 +149,7 @@ fn run(cli: Cli) -> Result<(), CtlError> {
             until,
             timeout,
         } => wait(conn, &pane, &until, timeout.map(Duration::from_secs)),
+        Command::Hook { .. } => unreachable!("handled before connecting"),
     }
 }
 

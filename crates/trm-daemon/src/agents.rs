@@ -6,7 +6,12 @@
 //! their terminal UIs print. They live in one place so they are cheap to adjust, and
 //! [`classify`] is covered by unit tests.
 
+use std::{path::Path, time::{Duration, Instant}};
+
 use trm_proto::{AgentKind, AgentStatus};
+
+/// How long the screen heuristic must contradict a hook state before correcting it.
+const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
 
 /// Programs that run an agent script, as in `node /usr/lib/claude`.
 const LAUNCHERS: &[&str] = &[
@@ -60,15 +65,74 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     AgentStatus::Idle
 }
 
+/// Maps a Claude Code hook event name to an agent status.
+pub fn hook_status(event: &str) -> Option<(AgentKind, AgentStatus)> {
+    let status = match event {
+        "UserPromptSubmit" | "PostToolUse" => AgentStatus::Working,
+        "PermissionRequest" => AgentStatus::WaitingApproval,
+        "Stop" => AgentStatus::Idle,
+        _ => return None,
+    };
+    Some((AgentKind::Claude, status))
+}
+
+/// Inline `--settings` JSON instructing Claude Code to report lifecycle hooks to `trm hook`.
+pub fn claude_hooks_settings(trm_exe: &Path) -> String {
+    let trm = json_escape(&trm_exe.to_string_lossy());
+    let entry = |event: &str| {
+        format!(
+            r#"[{{"hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#
+        )
+    };
+    format!(
+        r#"{{"hooks":{{"UserPromptSubmit":{},"PostToolUse":{},"PermissionRequest":{},"Stop":{}}}}}"#,
+        entry("UserPromptSubmit"),
+        entry("PostToolUse"),
+        entry("PermissionRequest"),
+        entry("Stop"),
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Turns what is observed on each poll into the events to announce.
 #[derive(Debug, Default)]
 pub struct Tracker {
     current: Option<(AgentKind, AgentStatus)>,
+    hook_at: Option<Instant>,
+    contradicted_since: Option<Instant>,
 }
 
 impl Tracker {
     pub fn current(&self) -> Option<(AgentKind, AgentStatus)> {
         self.current
+    }
+
+    /// Applies an authoritative lifecycle hook event.
+    pub fn apply_hook(&mut self, event: &str) -> Option<(AgentKind, AgentStatus)> {
+        let state = hook_status(event)?;
+        self.hook_at = Some(Instant::now());
+        self.contradicted_since = None;
+        if self.current == Some(state) {
+            None
+        } else {
+            self.current = Some(state);
+            Some(state)
+        }
     }
 
     /// `None` means no agent is running in the pane. Returns the event to announce, if the
@@ -77,17 +141,33 @@ impl Tracker {
         &mut self,
         seen: Option<(AgentKind, AgentStatus)>,
     ) -> Option<(AgentKind, AgentStatus)> {
-        match (self.current, seen) {
-            (before, after) if before == after => None,
-            (_, Some(state)) => {
-                self.current = Some(state);
-                Some(state)
+        let Some(next) = seen else {
+            self.hook_at = None;
+            self.contradicted_since = None;
+            if let Some((kind, _)) = self.current.take() {
+                return Some((kind, AgentStatus::Done));
             }
-            (Some((kind, _)), None) => {
-                self.current = None;
-                Some((kind, AgentStatus::Done))
+            return None;
+        };
+
+        if self.hook_at.is_some() && next.0 == AgentKind::Claude {
+            if self.current == Some(next) {
+                self.contradicted_since = None;
+                return None;
             }
-            (None, None) => None,
+            let since = *self.contradicted_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < HOOK_STALE_CORRECTION {
+                return None;
+            }
+            self.hook_at = None;
+            self.contradicted_since = None;
+        }
+
+        if self.current == Some(next) {
+            None
+        } else {
+            self.current = Some(next);
+            Some(next)
         }
     }
 }

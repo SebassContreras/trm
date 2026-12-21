@@ -1,0 +1,256 @@
+//! UX-S13 E2E: Claude Code lifecycle hooks via `trm hook <event>`, token verification,
+//! timeout/exit-0 resilience when the daemon is gone, and agy unaffected.
+
+use std::{
+    error::Error,
+    fs,
+    os::unix::fs::PermissionsExt,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+use trm_proto::{
+    AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, Placement, ProjectId, ProtocolError,
+    ServerMessage, SessionId, TabId, read_frame, write_frame,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_trm-daemon");
+
+fn ctl_bin() -> PathBuf {
+    Path::new(DAEMON_BIN).with_file_name("trm")
+}
+
+struct Daemon {
+    child: std::process::Child,
+    socket: PathBuf,
+    dir: TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(bin_dir: &Path, dir: TempDir) -> Result<Self, Box<dyn Error>> {
+        let socket = dir.path().join("state/daemon.sock");
+        fs::write(
+            dir.path().join(".bash_profile"),
+            format!("export PATH=\"{}:$PATH\"\n", bin_dir.display()),
+        )?;
+        let child = Command::new(DAEMON_BIN)
+            .args(["serve", "--socket"])
+            .arg(&socket)
+            .env("HOME", dir.path())
+            .env("SHELL", "/bin/bash")
+            .stdin(Stdio::null())
+            .spawn()?;
+        let daemon = Self { child, socket, dir };
+        eventually("the daemon socket", || {
+            Ok(UnixStream::connect(&daemon.socket).ok())
+        })?;
+        Ok(daemon)
+    }
+
+    fn client(&self) -> Result<Client, Box<dyn Error>> {
+        let stream = UnixStream::connect(&self.socket)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        let mut client = Client { stream };
+        match client.call(&ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+        })? {
+            ServerMessage::Hello { .. } => Ok(client),
+            other => Err(format!("expected Hello, got {other:?}").into()),
+        }
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+}
+
+impl Client {
+    fn call(&mut self, msg: &ClientMessage) -> Result<ServerMessage, Box<dyn Error>> {
+        write_frame(&mut self.stream, msg)?;
+        loop {
+            let Some(reply) = read_frame::<ServerMessage, _>(&mut self.stream)? else {
+                return Err("daemon closed the connection".into());
+            };
+            match reply {
+                ServerMessage::PtyOutput { .. }
+                | ServerMessage::Snapshot { .. }
+                | ServerMessage::AgentStatus { .. }
+                | ServerMessage::SessionExited { .. } => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn next_agent_status(&mut self, target: SessionId) -> Result<(AgentKind, AgentStatus), Box<dyn Error>> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for AgentStatus".into());
+            }
+            let Some(msg) = read_frame::<ServerMessage, _>(&mut self.stream)? else {
+                return Err("daemon closed the connection".into());
+            };
+            if let ServerMessage::AgentStatus {
+                session,
+                agent,
+                status,
+            } = msg
+                && session == target
+            {
+                return Ok((agent, status));
+            }
+        }
+    }
+
+    fn create_project(&mut self, name: &str, root: &Path) -> Result<ProjectId, Box<dyn Error>> {
+        match self.call(&ClientMessage::CreateProject {
+            name: name.to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        })? {
+            ServerMessage::ProjectCreated { project } => Ok(project.id),
+            other => Err(format!("expected ProjectCreated, got {other:?}").into()),
+        }
+    }
+
+    fn create_tab(&mut self, project: ProjectId, title: &str) -> Result<TabId, Box<dyn Error>> {
+        match self.call(&ClientMessage::CreateTab {
+            project,
+            title: title.to_owned(),
+        })? {
+            ServerMessage::TabCreated { tab } => Ok(tab.id),
+            other => Err(format!("expected TabCreated, got {other:?}").into()),
+        }
+    }
+}
+
+fn eventually<T>(
+    what: &str,
+    mut check: impl FnMut() -> Result<Option<T>, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn claude_hooks_drive_agent_status_and_reject_bad_tokens() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    // Place a copy/symlink of `trm` next to `trm-daemon`? Wait: both binaries already live in
+    // target/debug/, so `trm_ctl_exe()` finds `trm` right next to `trm-daemon`.
+    let fake_claude = bin_dir.join("claude");
+    fs::write(
+        &fake_claude,
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+settings = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+
+def run_hook(name):
+    cmd = settings["hooks"][name][0]["hooks"][0]["command"]
+    subprocess.run(cmd, shell=True, input=b'{"prompt":"secret"}', check=True)
+
+run_hook("UserPromptSubmit")
+time.sleep(0.15)
+run_hook("PermissionRequest")
+time.sleep(0.15)
+run_hook("Stop")
+time.sleep(0.15)
+"#,
+    )?;
+    let mut perms = fs::metadata(&fake_claude)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_claude, perms)?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 80,
+        rows: 24,
+        placement: Placement::Bottom,
+        command: Some(vec!["claude".to_owned()]),
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Claude, AgentStatus::Working)
+    );
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Claude, AgentStatus::WaitingApproval)
+    );
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Claude, AgentStatus::Idle)
+    );
+
+    // Wrong token is refused.
+    let mut attacker = daemon.client()?;
+    let err = attacker.call(&ClientMessage::AgentHook {
+        session: pane.id,
+        token: "wrong-token".to_owned(),
+        event: "Stop".to_owned(),
+    })?;
+    assert!(matches!(
+        err,
+        ServerMessage::Error(ProtocolError::InvalidCommand { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn trm_hook_exits_zero_silently_when_daemon_is_gone() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let missing_sock = dir.path().join("missing.sock");
+    let start = Instant::now();
+    let out = Command::new(ctl_bin())
+        .args(["--socket"])
+        .arg(&missing_sock)
+        .args(["hook", "Stop"])
+        .env("TRM_PANE_ID", "1")
+        .env("TRM_SESSION_TOKEN", "abc")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(out.status.success(), "trm hook must exit 0");
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    Ok(())
+}

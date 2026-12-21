@@ -22,10 +22,11 @@ pub enum Action {
     ToggleCron,
     ToggleFiles,
     ToggleGit,
+    ToggleProcesses,
 }
 
 impl Action {
-    pub const ALL: [Action; 15] = [
+    pub const ALL: [Action; 16] = [
         Action::Palette,
         Action::SplitRight,
         Action::SplitDown,
@@ -41,6 +42,7 @@ impl Action {
         Action::ToggleCron,
         Action::ToggleFiles,
         Action::ToggleGit,
+        Action::ToggleProcesses,
     ];
 
     /// The name used in the keybindings file.
@@ -61,6 +63,7 @@ impl Action {
             Action::ToggleCron => "toggle_cron",
             Action::ToggleFiles => "toggle_files",
             Action::ToggleGit => "toggle_git",
+            Action::ToggleProcesses => "toggle_processes",
         }
     }
 
@@ -81,6 +84,7 @@ impl Action {
             Action::ToggleCron => "Show or hide the scheduled jobs panel",
             Action::ToggleFiles => "Show or hide the file manager panel",
             Action::ToggleGit => "Show or hide the source control panel",
+            Action::ToggleProcesses => "Show or hide the process control panel",
         }
     }
 
@@ -101,6 +105,7 @@ impl Action {
             Action::ToggleCron => "ctrl-shift-j",
             Action::ToggleFiles => "ctrl-shift-f",
             Action::ToggleGit => "ctrl-shift-g",
+            Action::ToggleProcesses => "ctrl-shift-k",
         }
     }
 

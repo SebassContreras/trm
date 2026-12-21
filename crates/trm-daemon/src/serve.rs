@@ -15,8 +15,8 @@ use std::{
 };
 
 use trm_proto::{
-    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, ProjectId,
-    ProtocolError, ServerMessage, TabInfo, read_frame, write_frame,
+    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, Placement,
+    ProjectId, ProtocolError, ServerMessage, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
@@ -46,13 +46,14 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
     let listener = bind(socket)?;
     let store = Store::open(&workspace_path(socket))?;
     let sessions = Sessions::new(Arc::new(store), socket.to_path_buf());
-    cron::start(&sessions)?;
+    let cron = cron::start(&sessions)?;
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let sessions = Arc::clone(&sessions);
+                let cron = Arc::clone(&cron);
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &sessions) {
+                    if let Err(e) = handle_connection(stream, &sessions, &cron) {
                         eprintln!("trm-daemon: connection ended with error: {e}");
                     }
                 });
@@ -90,7 +91,11 @@ fn bind(socket: &Path) -> Result<UnixListener, ServeError> {
     Ok(listener)
 }
 
-fn handle_connection(stream: UnixStream, sessions: &Arc<Sessions>) -> Result<(), ConnectionError> {
+fn handle_connection(
+    stream: UnixStream,
+    sessions: &Arc<Sessions>,
+    cron: &Arc<cron::CronRegistry>,
+) -> Result<(), ConnectionError> {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let write_half = stream.try_clone()?;
     let (queue, outbound) = sync_channel::<ServerMessage>(OUTBOUND_QUEUE);
@@ -102,6 +107,7 @@ fn handle_connection(stream: UnixStream, sessions: &Arc<Sessions>) -> Result<(),
     let served = serve_requests(
         BufReader::new(stream),
         sessions,
+        cron,
         connection,
         &queue,
         &mut attached,
@@ -150,6 +156,7 @@ fn send(queue: &SyncSender<ServerMessage>, message: ServerMessage) -> Result<(),
 fn serve_requests(
     mut reader: BufReader<UnixStream>,
     sessions: &Arc<Sessions>,
+    cron: &Arc<cron::CronRegistry>,
     connection: u64,
     queue: &SyncSender<ServerMessage>,
     attached: &mut Vec<Arc<Session>>,
@@ -203,7 +210,8 @@ fn serve_requests(
                             name: None,
                             cols,
                             rows,
-                            split: None,
+                            placement: Placement::Beside,
+                            command: None,
                         };
                         start_pane(sessions, request, connection, queue, attached, |pane, _| {
                             ServerMessage::SessionCreated { session: pane.id }
@@ -217,7 +225,8 @@ fn serve_requests(
                 name,
                 cols,
                 rows,
-                split,
+                placement,
+                command,
             } => match check_name(name.as_deref()) {
                 Ok(()) => {
                     let request = NewPane {
@@ -225,7 +234,8 @@ fn serve_requests(
                         name: name.as_deref(),
                         cols,
                         rows,
-                        split,
+                        placement,
+                        command: command.as_deref(),
                     };
                     start_pane(
                         sessions,
@@ -262,6 +272,43 @@ fn serve_requests(
                 }
                 reply(queue, closed.map(|_| ServerMessage::TabClosed { tab }))?;
             }
+            ClientMessage::ListProcesses => reply(
+                queue,
+                sessions
+                    .list_processes()
+                    .map(|processes| ServerMessage::Processes { processes }),
+            )?,
+            ClientMessage::KillSession { session } => {
+                attached.retain(|s| s.id() != session);
+                reply(
+                    queue,
+                    sessions
+                        .kill_session(session)
+                        .map(|()| ServerMessage::SessionKilled { session }),
+                )?;
+            }
+            ClientMessage::KillCronRun { run } => reply(
+                queue,
+                cron.kill_run(run)
+                    .map(|()| ServerMessage::CronRunKilled { run }),
+            )?,
+            ClientMessage::AgentHook {
+                session,
+                token,
+                event,
+            } => {
+                let res = sessions
+                    .get(session)
+                    .and_then(|s| s.apply_hook(&token, &event));
+                if let Err(e) = res {
+                    send(queue, ServerMessage::Error(e))?;
+                }
+            }
+            ClientMessage::ResolveWindowsPath { path } => reply(
+                queue,
+                resolve_windows_path(&path)
+                    .map(|linux_path| ServerMessage::WindowsPathResolved { linux_path }),
+            )?,
             ClientMessage::CreateProject { name, root } => {
                 let created = check_name(Some(&name))
                     .and_then(|()| check_root(&root))
@@ -590,4 +637,36 @@ fn check_root(root: &str) -> Result<(), ProtocolError> {
             root: root.to_owned(),
         })
     }
+}
+
+fn resolve_windows_path(win_path: &str) -> Result<String, ProtocolError> {
+    let output = std::process::Command::new("wslpath")
+        .args(["-u", win_path])
+        .output()
+        .map_err(|e| ProtocolError::InvalidWindowsPath {
+            path: win_path.to_owned(),
+            reason: e.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(ProtocolError::InvalidWindowsPath {
+            path: win_path.to_owned(),
+            reason: if stderr.is_empty() {
+                "wslpath failed".to_owned()
+            } else {
+                stderr
+            },
+        });
+    }
+    let translated = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if translated.is_empty() {
+        return Err(ProtocolError::InvalidWindowsPath {
+            path: win_path.to_owned(),
+            reason: "empty translation".to_owned(),
+        });
+    }
+    let canonical = fs::canonicalize(&translated)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(translated);
+    Ok(canonical)
 }

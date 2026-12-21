@@ -13,7 +13,9 @@ mod geometry;
 mod keymap;
 mod keys;
 mod palette;
+mod processes_panel;
 mod transport;
+mod wsl_path;
 
 use std::{
     env::{self, VarError},
@@ -36,8 +38,8 @@ use geometry::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, TaskExt as _,
-    TitlebarOptions, Window, WindowOptions, div, font,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
+    TaskExt as _, TitlebarOptions, Window, WindowOptions, div, font,
     prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
@@ -72,15 +74,17 @@ const REFRESH: Duration = Duration::from_millis(8);
 /// How often the view asks the daemon what changed behind its back.
 const SYNC_EVERY: Duration = Duration::from_secs(3);
 
-const BAR_COLOR: u32 = 0x252526;
-const SIDEBAR_COLOR: u32 = 0x1b1b1c;
-const PALETTE_COLOR: u32 = 0x2b2b2d;
-const TAB_ACTIVE_COLOR: u32 = 0x1f1f1f;
+const BAR_COLOR: u32 = 0x202024;
+const SIDEBAR_COLOR: u32 = 0x161618;
+const PALETTE_COLOR: u32 = 0x26262b;
+const TAB_ACTIVE_COLOR: u32 = 0x1d1d21;
+const BORDER_COLOR: u32 = 0x2c2c32;
 const FOCUS_COLOR: u32 = 0x3b82f6;
-const UNFOCUSED_BORDER: u32 = 0x2f2f2f;
-const DIVIDER_COLOR: u32 = 0x2a2a2a;
-const TEXT_COLOR: u32 = 0x9d9d9d;
-const DANGER_COLOR: u32 = 0xb91c1c;
+const UNFOCUSED_BORDER: u32 = 0x28282d;
+const DIVIDER_COLOR: u32 = 0x2a2a30;
+const TEXT_PRIMARY: u32 = 0xe4e4e7;
+const TEXT_COLOR: u32 = 0x9ca3af;
+const DANGER_COLOR: u32 = 0xdc2626;
 const SELECTION_COLOR: Rgb = Rgb {
     r: 0x26,
     g: 0x4f,
@@ -93,6 +97,7 @@ fn initial_dock() -> Option<Dock> {
         Ok("cron") => Some(Dock::Cron),
         Ok("files") => Some(Dock::Files),
         Ok("git") => Some(Dock::Git),
+        Ok("processes") => Some(Dock::Processes),
         _ => None,
     }
 }
@@ -182,6 +187,8 @@ struct TerminalView {
     dock: Option<Dock>,
     /// The job whose runs the cron panel lists.
     cron_selected: Option<CronJobId>,
+    /// State of the process control panel (filter, sort, bulk selection).
+    processes: processes_panel::ProcessesState,
     /// Where the panes and dividers were drawn last frame, for focus moves and drags.
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
@@ -292,6 +299,7 @@ impl TerminalView {
             palette: None,
             dock: initial_dock(),
             cron_selected: None,
+            processes: processes_panel::ProcessesState::default(),
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
         }
@@ -328,6 +336,7 @@ impl TerminalView {
             Action::ToggleCron => self.toggle_dock(Dock::Cron),
             Action::ToggleFiles => self.toggle_dock(Dock::Files),
             Action::ToggleGit => self.toggle_dock(Dock::Git),
+            Action::ToggleProcesses => self.toggle_dock(Dock::Processes),
             Action::Palette => {
                 self.palette = if self.palette.is_some() {
                     None
@@ -833,7 +842,11 @@ impl Render for TerminalView {
         } else {
             None
         });
+        self.handle
+            .watch_processes(self.dock == Some(Dock::Processes));
         let dock_panel = self.dock.map(|dock| self.dock_panel(dock, cx));
+        let active_tab = self.handle.read(|m| m.active_tab);
+        let footer = self.footer_launchers(active_tab, cx);
         let overlay = self.palette_overlay();
         let question = self.closing_question(cx);
 
@@ -880,6 +893,7 @@ impl Render for TerminalView {
                     )
                     .children(dock_panel),
             )
+            .child(footer)
             .child(status_bar(&message))
             .children(overlay)
             .children(question)
@@ -944,22 +958,135 @@ impl TerminalView {
                     .flex_none()
                     .h(px(TAB_BAR_HEIGHT))
                     .px(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_COLOR))
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child("PROJECTS"),
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child("PROJECTS"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(BAR_COLOR))
+                            .cursor_pointer()
+                            .child("+")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    this.pick_project_folder(cx);
+                                }),
+                            ),
+                    ),
             )
             .children(projects)
-            .child(entry("+ New project".to_owned(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                    let mut palette = Palette::new();
-                    palette.ask_for_project_folder();
-                    this.palette = Some(palette);
-                    cx.notify();
-                }),
-            ))
+    }
+
+    fn footer_launchers(&self, active_tab: Option<TabId>, cx: &mut Context<Self>) -> Div {
+        let enabled = active_tab.is_some();
+        let launcher = |label: &'static str, cmd: Option<Vec<String>>| {
+            let mut btn = div()
+                .flex_none()
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(BORDER_COLOR))
+                .bg(rgb(if enabled { BAR_COLOR } else { SIDEBAR_COLOR }))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(rgb(if enabled { TEXT_PRIMARY } else { 0x6b7280 }))
+                .child(format!("+ {label}"));
+            if enabled {
+                btn = btn.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                        this.handle.launch_bottom(cmd.clone());
+                        cx.notify();
+                    }),
+                );
+            }
+            btn
+        };
+        let hint = if enabled {
+            "Opens in a bottom row of the active tab"
+        } else {
+            "Open a tab to launch an agent or shell"
+        };
+        div()
+            .flex_none()
+            .h(px(32.0))
+            .px(px(12.0))
+            .bg(rgb(SIDEBAR_COLOR))
+            .border_t_1()
+            .border_color(rgb(BORDER_COLOR))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(launcher("claude", Some(vec!["claude".to_owned()])))
+            .child(launcher("agy", Some(vec!["agy".to_owned()])))
+            .child(launcher("shell", None))
+            .child(
+                div()
+                    .flex_1()
+                    .pl(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x6b7280))
+                    .child(hint),
+            )
+    }
+
+    fn pick_project_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select project folder".into()),
+        });
+        let handle = self.handle.clone();
+        let distro = env::var("WSL_DISTRO_NAME").ok();
+        cx.spawn(async move |_this, _cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let raw = chosen.to_string_lossy().into_owned();
+            match wsl_path::classify(&raw, distro.as_deref()) {
+                wsl_path::WindowsPathKind::WslLinux(linux_path) => {
+                    let name = wsl_path::folder_name(&linux_path);
+                    handle.new_project(name, linux_path);
+                }
+                wsl_path::WindowsPathKind::DrivePath(win_path) => {
+                    handle.resolve_windows_path(win_path);
+                }
+                wsl_path::WindowsPathKind::OtherDistro(other) => {
+                    handle.set_notice(format!(
+                        "Distro {other:?} is not the active WSL distro (multi-node support is planned in Epic #8)."
+                    ));
+                }
+                wsl_path::WindowsPathKind::Unsupported(reason) => {
+                    handle.set_notice(format!("Unsupported folder path: {reason}"));
+                }
+            }
+        })
+        .detach();
     }
 
     /// The question before closing a tab where something is running.

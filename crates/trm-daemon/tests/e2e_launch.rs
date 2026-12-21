@@ -1,0 +1,316 @@
+//! UX-S5 E2E: launching commands in a shared bottom row, login-shell PATH, argv safety,
+//! fast-failure reporting, and daemon-restart command policy.
+
+use std::{
+    error::Error,
+    fs,
+    os::unix::fs::PermissionsExt,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+use trm_proto::{
+    ClientMessage, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProjectId, ProtocolError,
+    ServerMessage, SessionId, SplitAxis, TabId, TabInfo, read_frame, write_frame,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+const BIN: &str = env!("CARGO_BIN_EXE_trm-daemon");
+
+struct Daemon {
+    child: std::process::Child,
+    socket: PathBuf,
+    dir: TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start_in(dir: TempDir, extra_path: Option<&Path>) -> Result<Self, Box<dyn Error>> {
+        let socket = dir.path().join("state/daemon.sock");
+        let mut cmd = Command::new(BIN);
+        cmd.args(["serve", "--socket"])
+            .arg(&socket)
+            .env("HOME", dir.path())
+            .env("SHELL", "/bin/bash")
+            .stdin(Stdio::null());
+        if let Some(bin_dir) = extra_path {
+            // Login bash reads ~/.bash_profile / ~/.profile, which we write in the test.
+            let profile = dir.path().join(".profile");
+            fs::write(&profile, format!("export PATH=\"{}:$PATH\"\n", bin_dir.display()))?;
+            let bash_profile = dir.path().join(".bash_profile");
+            fs::write(
+                &bash_profile,
+                format!("export PATH=\"{}:$PATH\"\n", bin_dir.display()),
+            )?;
+        }
+        let child = cmd.spawn()?;
+        let daemon = Self { child, socket, dir };
+        eventually("the daemon socket", || {
+            Ok(UnixStream::connect(&daemon.socket).ok())
+        })?;
+        Ok(daemon)
+    }
+
+    fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_in(tempfile::tempdir()?, None)
+    }
+
+    fn client(&self) -> Result<Client, Box<dyn Error>> {
+        let stream = UnixStream::connect(&self.socket)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        let mut client = Client { stream };
+        match client.call(&ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+        })? {
+            ServerMessage::Hello { .. } => Ok(client),
+            other => Err(format!("expected Hello, got {other:?}").into()),
+        }
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+}
+
+impl Client {
+    fn call(&mut self, msg: &ClientMessage) -> Result<ServerMessage, Box<dyn Error>> {
+        write_frame(&mut self.stream, msg)?;
+        loop {
+            let Some(reply) = read_frame::<ServerMessage, _>(&mut self.stream)? else {
+                return Err("daemon closed the connection".into());
+            };
+            match reply {
+                ServerMessage::PtyOutput { .. }
+                | ServerMessage::Snapshot { .. }
+                | ServerMessage::AgentStatus { .. }
+                | ServerMessage::SessionExited { .. }
+                | ServerMessage::LaunchFailed { .. } => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn read_until(
+        &mut self,
+        mut pred: impl FnMut(&ServerMessage) -> bool,
+    ) -> Result<ServerMessage, Box<dyn Error>> {
+        loop {
+            let Some(msg) = read_frame::<ServerMessage, _>(&mut self.stream)? else {
+                return Err("daemon closed the connection".into());
+            };
+            if pred(&msg) {
+                return Ok(msg);
+            }
+        }
+    }
+
+    fn create_project(&mut self, name: &str, root: &Path) -> Result<ProjectId, Box<dyn Error>> {
+        match self.call(&ClientMessage::CreateProject {
+            name: name.to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        })? {
+            ServerMessage::ProjectCreated { project } => Ok(project.id),
+            other => Err(format!("expected ProjectCreated, got {other:?}").into()),
+        }
+    }
+
+    fn create_tab(&mut self, project: ProjectId, title: &str) -> Result<TabId, Box<dyn Error>> {
+        match self.call(&ClientMessage::CreateTab {
+            project,
+            title: title.to_owned(),
+        })? {
+            ServerMessage::TabCreated { tab } => Ok(tab.id),
+            other => Err(format!("expected TabCreated, got {other:?}").into()),
+        }
+    }
+
+    fn create_pane(
+        &mut self,
+        tab: TabId,
+        placement: Placement,
+        command: Option<Vec<String>>,
+    ) -> Result<(PaneInfo, TabInfo), Box<dyn Error>> {
+        match self.call(&ClientMessage::CreatePane {
+            tab,
+            name: None,
+            cols: 80,
+            rows: 24,
+            placement,
+            command,
+        })? {
+            ServerMessage::PaneCreated { pane, tab } => Ok((pane, tab)),
+            other => Err(format!("expected PaneCreated, got {other:?}").into()),
+        }
+    }
+
+    fn read_screen(&mut self, session: SessionId) -> Result<Vec<String>, Box<dyn Error>> {
+        match self.call(&ClientMessage::ReadScreen {
+            session,
+            history: 0,
+        })? {
+            ServerMessage::ScreenText { lines, .. } => Ok(lines),
+            other => Err(format!("expected ScreenText, got {other:?}").into()),
+        }
+    }
+}
+
+fn eventually<T>(
+    what: &str,
+    mut check: impl FnMut() -> Result<Option<T>, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+
+    let (top, _) = client.create_pane(tab, Placement::Beside, None)?;
+    let (first_bot, tab_info) = client.create_pane(
+        tab,
+        Placement::Bottom,
+        Some(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf '%s\\n' \"$1\"; sleep 60".to_owned(),
+            "arg0".to_owned(),
+            "hello \"world\" $(uname)".to_owned(),
+        ]),
+    )?;
+    assert_eq!(
+        tab_info.layout,
+        Some(Layout::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 650,
+            first: Box::new(Layout::Pane(top.id)),
+            second: Box::new(Layout::Pane(first_bot.id)),
+        })
+    );
+
+    eventually("argv output on screen", || {
+        let lines = client.read_screen(first_bot.id)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("hello \"world\" $(uname)"))
+            .then_some(()))
+    })?;
+
+    let (second_bot, tab_info) = client.create_pane(
+        tab,
+        Placement::Bottom,
+        Some(vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]),
+    )?;
+    assert_eq!(
+        tab_info.layout,
+        Some(Layout::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 650,
+            first: Box::new(Layout::Pane(top.id)),
+            second: Box::new(Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 500,
+                first: Box::new(Layout::Pane(first_bot.id)),
+                second: Box::new(Layout::Pane(second_bot.id)),
+            }),
+        })
+    );
+
+    // Exiting the command removes its pane automatically.
+    eventually("second_bot pane removed after exit", || {
+        match client.call(&ClientMessage::ListPanes)? {
+            ServerMessage::Panes { panes } => {
+                Ok(panes.iter().all(|p| p.id != second_bot.id).then_some(()))
+            }
+            _ => Ok(None),
+        }
+    })?;
+
+    // Invalid argv is a typed error.
+    let err = client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 80,
+        rows: 24,
+        placement: Placement::Bottom,
+        command: Some(Vec::new()),
+    })?;
+    assert!(matches!(
+        err,
+        ServerMessage::Error(ProtocolError::InvalidCommand { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn unknown_command_emits_launch_failed_and_login_path_works() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("custom_bin");
+    fs::create_dir_all(&bin_dir)?;
+    let tool = bin_dir.join("my-login-tool");
+    fs::write(&tool, "#!/bin/sh\necho LOGIN_PATH_OK\nsleep 60\n")?;
+    let mut perms = fs::metadata(&tool)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&tool, perms)?;
+
+    let daemon = Daemon::start_in(dir, Some(&bin_dir))?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+
+    let (ok_pane, _) = client.create_pane(
+        tab,
+        Placement::Bottom,
+        Some(vec!["my-login-tool".to_owned()]),
+    )?;
+    eventually("login PATH tool output", || {
+        let lines = client.read_screen(ok_pane.id)?;
+        Ok(lines.iter().any(|l| l.contains("LOGIN_PATH_OK")).then_some(()))
+    })?;
+
+    let (bad_pane, _) = client.create_pane(
+        tab,
+        Placement::Bottom,
+        Some(vec!["definitely_no_such_trm_program_12345".to_owned()]),
+    )?;
+    let failed = client.read_until(|m| {
+        matches!(m, ServerMessage::LaunchFailed { session, .. } if *session == bad_pane.id)
+    })?;
+    match failed {
+        ServerMessage::LaunchFailed {
+            exit_code, tail, ..
+        } => {
+            assert_ne!(exit_code, Some(0));
+            assert!(!tail.is_empty(), "expected non-empty failure tail");
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}

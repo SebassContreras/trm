@@ -101,16 +101,25 @@ pub fn find(markers: &[Marker]) -> io::Result<Vec<Process>> {
 /// Ends every process of `markers`: SIGHUP, a grace period, then SIGKILL until a search finds
 /// none. Returns the processes that are still alive at the end.
 pub fn terminate(markers: &[Marker]) -> io::Result<Vec<Process>> {
+    terminate_with_grace(markers, GRACE)
+}
+
+/// Immediately sends SIGKILL to every process of `markers` without a SIGHUP grace period.
+pub fn terminate_now(markers: &[Marker]) -> io::Result<Vec<Process>> {
+    terminate_with_grace(markers, Duration::ZERO)
+}
+
+fn terminate_with_grace(markers: &[Marker], grace: Duration) -> io::Result<Vec<Process>> {
     let started = Instant::now();
     let mut asked = HashSet::new();
     loop {
         let found = find(markers)?;
         let elapsed = started.elapsed();
-        if found.is_empty() || elapsed > GRACE + KILL_LIMIT {
+        if found.is_empty() || elapsed > grace + KILL_LIMIT {
             return Ok(found);
         }
         for process in &found {
-            if elapsed > GRACE {
+            if elapsed >= grace {
                 signal(markers, process.pid, Signal::KILL);
             } else if asked.insert(process.pid) {
                 signal(markers, process.pid, Signal::HUP);

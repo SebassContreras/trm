@@ -196,12 +196,14 @@ impl Client {
         name: Option<&str>,
         split: Option<SplitRequest>,
     ) -> Result<(PaneInfo, TabInfo), Box<dyn Error>> {
+        let placement = split.map_or(trm_proto::Placement::Beside, trm_proto::Placement::Split);
         match self.call(&ClientMessage::CreatePane {
             tab,
             name: name.map(str::to_owned),
             cols: 80,
             rows: 24,
-            split,
+            placement,
+            command: None,
         })? {
             ServerMessage::PaneCreated { pane, tab } => Ok((pane, tab)),
             other => Err(format!("expected PaneCreated, got {other:?}").into()),
@@ -597,7 +599,8 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             name: None,
             cols: 80,
             rows: 24,
-            split: None,
+            placement: trm_proto::Placement::Beside,
+            command: None,
         },
         ProtocolError::UnknownTab { tab: TabId(99) },
     )?;
@@ -608,7 +611,8 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             name: Some(String::new()),
             cols: 80,
             rows: 24,
-            split: None,
+            placement: trm_proto::Placement::Beside,
+            command: None,
         },
         ProtocolError::InvalidName,
     )?;
@@ -619,7 +623,8 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             name: None,
             cols: 0,
             rows: 24,
-            split: None,
+            placement: trm_proto::Placement::Beside,
+            command: None,
         },
         ProtocolError::InvalidSize { cols: 0, rows: 24 },
     )?;
@@ -638,10 +643,11 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
         name: None,
         cols: 80,
         rows: 24,
-        split: Some(SplitRequest {
+        placement: trm_proto::Placement::Split(SplitRequest {
             target: SessionId(77),
             axis: SplitAxis::Horizontal,
         }),
+        command: None,
     };
     // A first pane makes the split target meaningful; 77 is not in the tab.
     client.pane(tab.id, None, None)?;

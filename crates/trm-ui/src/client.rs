@@ -25,9 +25,10 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunInfo,
-    FrameError, Layout, PROTOCOL_VERSION, PaneInfo, ProjectId, ProjectInfo, ProtocolError,
-    ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo, read_frame, write_frame,
+    AgentKind, AgentStatus, ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunId,
+    CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo, ProjectId,
+    ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest, TabId, TabInfo,
+    read_frame, write_frame,
 };
 
 use crate::{
@@ -35,7 +36,9 @@ use crate::{
     closing::{self, Closing},
     files::{Listing, Preview, parent_of},
     geometry::GridSpot,
+    processes_panel::Target,
     transport::{StdioTransport, TransportError},
+    wsl_path,
 };
 
 const REQUEST_QUEUE: usize = 1024;
@@ -168,6 +171,9 @@ pub struct Model {
     pub git_wanted: Option<ProjectId>,
     pub git: Option<(ProjectId, GitView)>,
     pub git_diff: Option<DiffView>,
+    /// Whether the process control panel is open; `/proc` is scanned only while it is.
+    pub processes_wanted: bool,
+    pub processes: Vec<ProcessInfo>,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -209,6 +215,8 @@ impl Model {
             git_wanted: None,
             git: None,
             git_diff: None,
+            processes_wanted: false,
+            processes: Vec::new(),
         }
     }
 
@@ -491,6 +499,41 @@ impl Handle {
             .post(ClientMessage::CreateProject { name, root });
     }
 
+    pub fn resolve_windows_path(&self, path: String) {
+        self.shared.post(ClientMessage::ResolveWindowsPath { path });
+    }
+
+    pub fn set_notice(&self, notice: String) {
+        lock(&self.shared.model).notice = Some(notice);
+    }
+
+    /// Opens a pane at the bottom of the focused tab (shared bottom row).
+    pub fn launch_bottom(&self, command: Option<Vec<String>>) {
+        let request = {
+            let model = lock(&self.shared.model);
+            let Some(tab) = model.active_tab else {
+                return;
+            };
+            let (cols, rows) = model
+                .focused
+                .and_then(|id| model.panes.get(&id))
+                .map_or(self.shared.default_size, |p| (p.cols, p.rows));
+            let name = command
+                .as_ref()
+                .and_then(|argv| argv.first())
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
+            ClientMessage::CreatePane {
+                tab,
+                name,
+                cols,
+                rows,
+                placement: Placement::Bottom,
+                command,
+            }
+        };
+        self.shared.post(request);
+    }
+
     pub fn focus(&self, session: SessionId) {
         let mut model = lock(&self.shared.model);
         let shown = model.active_layout().map(Layout::panes).unwrap_or_default();
@@ -521,7 +564,7 @@ impl Handle {
             limit: CRON_RUNS_SHOWN,
         });
         // The source-control panel stays current by polling while it is open.
-        let (wanted, diff) = {
+        let (wanted, diff, processes_wanted) = {
             let model = lock(&self.shared.model);
             (
                 model.git_wanted,
@@ -529,6 +572,7 @@ impl Handle {
                     .git_diff
                     .as_ref()
                     .map(|d| (d.project, d.path.clone(), d.staged)),
+                model.processes_wanted,
             )
         };
         if let Some(project) = wanted {
@@ -540,6 +584,9 @@ impl Handle {
                 path,
                 staged,
             });
+        }
+        if processes_wanted {
+            self.shared.post(ClientMessage::ListProcesses);
         }
     }
 
@@ -562,6 +609,54 @@ impl Handle {
         if let (true, Some(project)) = (changed, project) {
             self.shared.post(ClientMessage::GitStatus { project });
         }
+    }
+
+    pub fn watch_processes(&self, open: bool) {
+        let changed = {
+            let mut model = lock(&self.shared.model);
+            if model.processes_wanted == open {
+                false
+            } else {
+                model.processes_wanted = open;
+                true
+            }
+        };
+        if changed && open {
+            self.shared.post(ClientMessage::ListProcesses);
+            self.shared.post(ClientMessage::ListCronJobs);
+            self.shared.post(ClientMessage::ListCronRuns {
+                job: None,
+                limit: CRON_RUNS_SHOWN,
+            });
+        }
+    }
+
+    pub fn kill_session(&self, session: SessionId) {
+        self.shared.post(ClientMessage::KillSession { session });
+        self.shared.post(ClientMessage::ListProcesses);
+    }
+
+    pub fn kill_cron_run(&self, run: CronRunId) {
+        self.shared.post(ClientMessage::KillCronRun { run });
+        self.shared.post(ClientMessage::ListCronRuns {
+            job: None,
+            limit: CRON_RUNS_SHOWN,
+        });
+    }
+
+    pub fn kill_targets(&self, targets: &[Target]) {
+        for target in targets {
+            match *target {
+                Target::Session(session) => self.shared.post(ClientMessage::KillSession { session }),
+                Target::CronRun(run) => self.shared.post(ClientMessage::KillCronRun { run }),
+                Target::CronJob(job) => self.shared.post(ClientMessage::DeleteCronJob { job }),
+            }
+        }
+        self.shared.post(ClientMessage::ListProcesses);
+        self.shared.post(ClientMessage::ListCronRuns {
+            job: None,
+            limit: CRON_RUNS_SHOWN,
+        });
     }
 
     pub fn git_diff(&self, project: ProjectId, path: String, staged: bool) {
@@ -707,7 +802,8 @@ impl Handle {
                 name: None,
                 cols,
                 rows,
-                split: Some(SplitRequest { target, axis }),
+                placement: Placement::Split(SplitRequest { target, axis }),
+                command: None,
             }
         };
         self.shared.post(request);
@@ -850,6 +946,44 @@ impl Shared {
             },
         )?;
         match read_message(&mut reader)? {
+            ServerMessage::Processes { processes } => {
+                lock(&self.model).processes = processes;
+            }
+            ServerMessage::SessionKilled { session } => {
+                lock(&self.model).processes.retain(|p| p.session != session);
+            }
+            ServerMessage::CronRunKilled { run } => {
+                let mut model = lock(&self.model);
+                if let Some(entry) = model.cron_runs.iter_mut().find(|r| r.id == run) {
+                    entry.status = trm_proto::CronRunStatus::Failed;
+                    entry.summary = "killed by the user".to_owned();
+                }
+            }
+            ServerMessage::LaunchFailed {
+                exit_code, tail, ..
+            } => {
+                let code = exit_code.map_or_else(|| "signal".to_owned(), |c| format!("exit {c}"));
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("command failed")
+                    .trim();
+                lock(&self.model).notice = Some(format!("Launch failed ({code}): {last}"));
+            }
+            ServerMessage::WindowsPathResolved { linux_path } => {
+                let name = wsl_path::folder_name(&linux_path);
+                if wsl_path::is_windows_drive_mount(&linux_path) {
+                    lock(&self.model).notice = Some(
+                        "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files."
+                            .to_owned(),
+                    );
+                }
+                self.post(ClientMessage::CreateProject {
+                    name,
+                    root: linux_path,
+                });
+            }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(other)),
@@ -939,7 +1073,8 @@ impl Shared {
                     name: None,
                     cols,
                     rows,
-                    split: None,
+                    placement: Placement::Beside,
+                    command: None,
                 });
             }
             ServerMessage::TabUpdated { tab } => {
@@ -1132,6 +1267,44 @@ impl Shared {
                 }
                 model.notice = Some(e.to_string());
             }
+            ServerMessage::Processes { processes } => {
+                lock(&self.model).processes = processes;
+            }
+            ServerMessage::SessionKilled { session } => {
+                lock(&self.model).processes.retain(|p| p.session != session);
+            }
+            ServerMessage::CronRunKilled { run } => {
+                let mut model = lock(&self.model);
+                if let Some(entry) = model.cron_runs.iter_mut().find(|r| r.id == run) {
+                    entry.status = trm_proto::CronRunStatus::Failed;
+                    entry.summary = "killed by the user".to_owned();
+                }
+            }
+            ServerMessage::LaunchFailed {
+                exit_code, tail, ..
+            } => {
+                let code = exit_code.map_or_else(|| "signal".to_owned(), |c| format!("exit {c}"));
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("command failed")
+                    .trim();
+                lock(&self.model).notice = Some(format!("Launch failed ({code}): {last}"));
+            }
+            ServerMessage::WindowsPathResolved { linux_path } => {
+                let name = wsl_path::folder_name(&linux_path);
+                if wsl_path::is_windows_drive_mount(&linux_path) {
+                    lock(&self.model).notice = Some(
+                        "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files."
+                            .to_owned(),
+                    );
+                }
+                self.post(ClientMessage::CreateProject {
+                    name,
+                    root: linux_path,
+                });
+            }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::Sessions { .. }
@@ -1227,7 +1400,8 @@ impl Shared {
                 name: None,
                 cols,
                 rows,
-                split: None,
+                placement: Placement::Beside,
+                command: None,
             });
         }
     }

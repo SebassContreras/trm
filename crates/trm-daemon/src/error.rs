@@ -34,6 +34,8 @@ pub enum StoreError {
     UnknownCronJob(CronJobId),
     #[error("{0}")]
     InvalidLayout(String),
+    #[error("a project already uses that folder: {0}")]
+    DuplicateProject(String),
 }
 
 #[derive(Debug, thiserror::Error)]

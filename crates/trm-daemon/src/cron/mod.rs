@@ -12,25 +12,30 @@ pub mod schedule;
 mod store;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::Read,
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use trm_proto::{
-    CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE, ProtocolError, SessionId,
+    CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE, Placement, ProtocolError,
+    SessionId,
 };
 
 pub use store::NewJob;
 
 use crate::{
     error::StoreError,
+    reaper::{self, Marker},
     session::{NewPane, Sessions, leave_pane, login_shell},
     storage::Store,
 };
@@ -66,8 +71,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct RunningCron {
+    marker: Marker,
+    killed: Arc<AtomicBool>,
+}
+
+/// Tracks active background cron runs so the user can force-kill them.
+#[derive(Default)]
+pub struct CronRegistry {
+    runs: Mutex<HashMap<CronRunId, RunningCron>>,
+}
+
+impl CronRegistry {
+    /// Force-kills a running background cron run and its descendants.
+    /// Succeeds if the run has already finished.
+    pub fn kill_run(&self, run: CronRunId) -> Result<(), ProtocolError> {
+        let marker = {
+            let runs = lock(&self.runs);
+            let Some(entry) = runs.get(&run) else {
+                return Ok(());
+            };
+            entry.killed.store(true, Ordering::Release);
+            entry.marker.clone()
+        };
+        reaper::terminate_now(&[marker]).map_err(|e| ProtocolError::ProcessLookupFailed {
+            reason: e.to_string(),
+        })?;
+        Ok(())
+    }
+}
+
 /// Applies the missed-run policy and starts the scheduler thread.
-pub fn start(sessions: &Arc<Sessions>) -> Result<(), StoreError> {
+pub fn start(sessions: &Arc<Sessions>) -> Result<Arc<CronRegistry>, StoreError> {
     let store = sessions.store();
     let now = unix_now();
     store.fail_interrupted_cron_runs(now)?;
@@ -82,12 +117,14 @@ pub fn start(sessions: &Arc<Sessions>) -> Result<(), StoreError> {
     }
     // Daily jobs are read in the configured zone; this also fixes any stored before it existed.
     reschedule_daily(sessions)?;
+    let registry = Arc::new(CronRegistry::default());
     let scheduler = Scheduler {
         sessions: Arc::clone(sessions),
         running: Mutex::new(HashSet::new()),
+        registry: Arc::clone(&registry),
     };
     thread::spawn(move || scheduler.run());
-    Ok(())
+    Ok(registry)
 }
 
 /// The time zone `daily` schedules are read in: the stored setting, else the default.
@@ -143,6 +180,7 @@ struct Scheduler {
     sessions: Arc<Sessions>,
     /// Jobs with a background run in progress.
     running: Mutex<HashSet<trm_proto::CronJobId>>,
+    registry: Arc<CronRegistry>,
 }
 
 impl Scheduler {
@@ -250,7 +288,8 @@ impl Scheduler {
             name: Some(&job.name),
             cols: PANE_COLS,
             rows: PANE_ROWS,
-            split: None,
+            placement: Placement::Beside,
+            command: None,
         })?;
         // The tty holds the input until the shell is ready to read it.
         session.write_input(format!("{}\n", job.command).as_bytes())?;
@@ -259,7 +298,7 @@ impl Scheduler {
 
     fn run_background(&self, job: &CronJobInfo, run: CronRunId) {
         let root = self.job_root(job);
-        let result = execute(&job.command, root.as_deref());
+        let result = execute(&job.command, root.as_deref(), Some((run, &self.registry)));
         let (status, exit_code, summary) = match result {
             Ok(done) => (done.status, done.exit_code, done.summary),
             Err(e) => (CronRunStatus::Failed, None, format!("could not run: {e}")),
@@ -300,10 +339,16 @@ struct Finished {
 }
 
 /// Runs `command` through the login shell with stderr merged into stdout, and waits for it.
-fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
+fn execute(
+    command: &str,
+    root: Option<&str>,
+    tracked: Option<(CronRunId, &CronRegistry)>,
+) -> std::io::Result<Finished> {
+    let token = reaper::new_token()?;
     let mut shell = Command::new(login_shell());
     leave_pane(&mut shell);
     shell
+        .env(reaper::TOKEN_VAR, &token)
         .args(["-lc", &format!("exec 2>&1\n{command}")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -321,6 +366,16 @@ fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
         }
     }
     let mut child = shell.spawn()?;
+    let killed = Arc::new(AtomicBool::new(false));
+    if let Some((run, registry)) = tracked {
+        lock(&registry.runs).insert(
+            run,
+            RunningCron {
+                marker: Marker::new(&token, child.id()),
+                killed: Arc::clone(&killed),
+            },
+        );
+    }
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
     let reader = child.stdout.take().map(|stdout| {
         let tail = Arc::clone(&tail);
@@ -329,7 +384,22 @@ fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
 
     let started = std::time::Instant::now();
     let (status, exit_code, note) = loop {
+        if killed.load(Ordering::Acquire) {
+            let _ = child.wait();
+            break (
+                CronRunStatus::Failed,
+                None,
+                Some("killed by the user".to_owned()),
+            );
+        }
         if let Some(code) = child.try_wait()? {
+            if killed.load(Ordering::Acquire) {
+                break (
+                    CronRunStatus::Failed,
+                    None,
+                    Some("killed by the user".to_owned()),
+                );
+            }
             let exit = code.code();
             let status = if exit == Some(0) {
                 CronRunStatus::Succeeded
@@ -348,6 +418,9 @@ fn execute(command: &str, root: Option<&str>) -> std::io::Result<Finished> {
         }
         thread::sleep(Duration::from_millis(100));
     };
+    if let Some((run, registry)) = tracked {
+        lock(&registry.runs).remove(&run);
+    }
     // The reader ends when the pipe closes; a job that left a background process holding it
     // open must not hold the run hostage.
     if let Some(reader) = reader {
@@ -410,11 +483,11 @@ mod tests {
 
     #[test]
     fn a_background_run_captures_both_streams_and_the_exit_code() -> std::io::Result<()> {
-        let done = execute("echo out; echo err >&2; exit 3", None)?;
+        let done = execute("echo out; echo err >&2; exit 3", None, None)?;
         assert_eq!(done.status, CronRunStatus::Failed);
         assert_eq!(done.exit_code, Some(3));
         assert!(done.summary.contains("out") && done.summary.contains("err"));
-        let ok = execute("true", None)?;
+        let ok = execute("true", None, None)?;
         assert_eq!(
             (ok.status, ok.exit_code),
             (CronRunStatus::Succeeded, Some(0))
@@ -424,7 +497,7 @@ mod tests {
 
     #[test]
     fn only_the_tail_of_long_output_is_kept() -> std::io::Result<()> {
-        let done = execute("seq 1 5000", None)?;
+        let done = execute("seq 1 5000", None, None)?;
         assert!(done.summary.len() <= SUMMARY_BYTES);
         assert!(done.summary.trim_end().ends_with("5000"));
         Ok(())

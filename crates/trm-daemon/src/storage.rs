@@ -15,13 +15,12 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use trm_proto::{
-    Layout, ProjectId, ProjectInfo, ProtocolError, SessionId, SplitAxis, SplitRequest, TabId,
-    TabInfo,
+    Layout, Placement, ProjectId, ProjectInfo, ProtocolError, SessionId, SplitAxis, TabId, TabInfo,
 };
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -73,6 +72,10 @@ const MIGRATION_3: &str = "
     );
 ";
 
+const MIGRATION_4: &str = "
+    ALTER TABLE panes ADD COLUMN command BLOB;
+";
+
 const DEFAULT_PROJECT: &str = "default";
 const DEFAULT_TAB: &str = "main";
 
@@ -84,6 +87,8 @@ pub struct PaneRecord {
     pub name: String,
     /// Working directory: the root of the pane's project.
     pub root: String,
+    /// Launched command argv (`None` = plain interactive login shell).
+    pub command: Option<Vec<String>>,
 }
 
 pub struct Store {
@@ -132,6 +137,11 @@ impl Store {
                 "BEGIN; {MIGRATION_3} PRAGMA user_version = 3; COMMIT;"
             ))?;
         }
+        if version < 4 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
+            ))?;
+        }
         forget_closed_panes(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -169,15 +179,27 @@ impl Store {
     }
 
     pub fn create_project(&self, name: &str, root: &str) -> Result<ProjectInfo, StoreError> {
+        let canonical = canonical_root(root);
         let conn = self.conn();
+        let mut statement = conn.prepare("SELECT name, root FROM projects")?;
+        let existing = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in existing {
+            let (existing_name, existing_root) = row?;
+            if canonical_root(&existing_root) == canonical {
+                return Err(StoreError::DuplicateProject(existing_name));
+            }
+        }
+        drop(statement);
         conn.execute(
             "INSERT INTO projects (name, root) VALUES (?1, ?2)",
-            params![name, root],
+            params![name, canonical],
         )?;
         Ok(ProjectInfo {
             id: ProjectId(row_id(conn.last_insert_rowid())),
             name: name.to_owned(),
-            root: root.to_owned(),
+            root: canonical,
         })
     }
 
@@ -258,7 +280,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT panes.id, panes.tab_id, panes.name, projects.root
+            "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command
              FROM panes
              JOIN tabs ON tabs.id = panes.tab_id
              JOIN projects ON projects.id = tabs.project_id
@@ -272,7 +294,7 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT panes.id, panes.tab_id, panes.name, projects.root
+                "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command
                  FROM panes
                  JOIN tabs ON tabs.id = panes.tab_id
                  JOIN projects ON projects.id = tabs.project_id
@@ -288,7 +310,8 @@ impl Store {
         &self,
         tab: TabId,
         name: Option<&str>,
-        split: Option<SplitRequest>,
+        placement: Placement,
+        command: Option<&[String]>,
     ) -> Result<(PaneRecord, TabInfo), StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -298,14 +321,17 @@ impl Store {
         })?;
         let id = SessionId(highest.max(self.last_pane.load(Ordering::Relaxed)) + 1);
         let name = name.map_or_else(|| format!("pane-{}", id.0), str::to_owned);
+        let encoded_command = command
+            .map(|argv| postcard::to_allocvec(&argv.to_vec()))
+            .transpose()?;
         tx.execute(
-            "INSERT INTO panes (id, tab_id, name) VALUES (?1, ?2, ?3)",
-            params![sql(id.0), sql(tab.0), name],
+            "INSERT INTO panes (id, tab_id, name, command) VALUES (?1, ?2, ?3, ?4)",
+            params![sql(id.0), sql(tab.0), name, encoded_command],
         )?;
 
-        let layout = match (info.layout, split) {
+        let layout = match (info.layout, placement) {
             (None, _) => Layout::Pane(id),
-            (Some(mut layout), Some(request)) => {
+            (Some(mut layout), Placement::Split(request)) => {
                 if !layout.split(request.target, request.axis, id) {
                     return Err(StoreError::InvalidLayout(format!(
                         "pane {} is not in this tab",
@@ -314,8 +340,8 @@ impl Store {
                 }
                 layout
             }
-            // No target: the new pane goes beside everything else.
-            (Some(layout), None) => Layout::Split {
+            (Some(layout), Placement::Bottom) => layout.insert_at_bottom(id),
+            (Some(layout), Placement::Beside) => Layout::Split {
                 axis: SplitAxis::Horizontal,
                 ratio: 500,
                 first: Box::new(layout),
@@ -331,6 +357,7 @@ impl Store {
                 tab,
                 name,
                 root,
+                command: command.map(<[String]>::to_vec),
             },
             TabInfo {
                 layout: Some(layout),
@@ -434,12 +461,22 @@ pub(crate) fn row_id(id: i64) -> u64 {
     u64::try_from(id).unwrap_or(0)
 }
 
+fn canonical_root(root: &str) -> String {
+    fs::canonicalize(root).map_or_else(
+        |_| root.trim_end_matches('/').to_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
 fn pane_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaneRecord> {
+    let raw_command: Option<Vec<u8>> = row.get(4)?;
+    let command = raw_command.and_then(|bytes| postcard::from_bytes::<Vec<String>>(&bytes).ok());
     Ok(PaneRecord {
         id: SessionId(uid(row, 0)?),
         tab: TabId(uid(row, 1)?),
         name: row.get(2)?,
         root: row.get(3)?,
+        command,
     })
 }
 
@@ -515,6 +552,7 @@ impl From<StoreError> for ProtocolError {
             StoreError::UnknownTab(tab) => ProtocolError::UnknownTab { tab },
             StoreError::UnknownCronJob(job) => ProtocolError::UnknownCronJob { job },
             StoreError::InvalidLayout(reason) => ProtocolError::InvalidLayout { reason },
+            StoreError::DuplicateProject(name) => ProtocolError::DuplicateProject { name },
             other => ProtocolError::Storage {
                 reason: other.to_string(),
             },
@@ -524,6 +562,8 @@ impl From<StoreError> for ProtocolError {
 
 #[cfg(test)]
 mod tests {
+    use trm_proto::SplitRequest;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -538,7 +578,7 @@ mod tests {
         let store = Store::in_memory()?;
         let tab = tab_with_project(&store)?;
 
-        let (first, info) = store.create_pane(tab, None, None)?;
+        let (first, info) = store.create_pane(tab, None, Placement::Beside, None)?;
         assert_eq!(info.layout, Some(Layout::Pane(first.id)));
         assert_eq!(first.name, format!("pane-{}", first.id.0));
         assert_eq!(first.root, "/tmp");
@@ -547,14 +587,14 @@ mod tests {
             target: first.id,
             axis: SplitAxis::Vertical,
         };
-        let (second, info) = store.create_pane(tab, Some("logs"), Some(split))?;
+        let (second, info) = store.create_pane(tab, Some("logs"), Placement::Split(split), None)?;
         assert_eq!(second.name, "logs");
         assert_eq!(
             info.layout.map(|l| l.panes()),
             Some(vec![first.id, second.id])
         );
 
-        let (third, _) = store.create_pane(tab, None, None)?;
+        let (third, _) = store.create_pane(tab, None, Placement::Beside, None)?;
         let info = store.delete_pane(second.id)?.ok_or("pane vanished")?;
         assert_eq!(
             info.layout.map(|l| l.panes()),
@@ -581,18 +621,18 @@ mod tests {
             Err(StoreError::UnknownProject(ProjectId(9)))
         ));
         assert!(matches!(
-            store.create_pane(TabId(9), None, None),
+            store.create_pane(TabId(9), None, Placement::Beside, None),
             Err(StoreError::UnknownTab(TabId(9)))
         ));
 
         let tab = tab_with_project(&store)?;
-        let (pane, _) = store.create_pane(tab, None, None)?;
+        let (pane, _) = store.create_pane(tab, None, Placement::Beside, None)?;
         let foreign = SplitRequest {
             target: SessionId(99),
             axis: SplitAxis::Horizontal,
         };
         assert!(matches!(
-            store.create_pane(tab, None, Some(foreign)),
+            store.create_pane(tab, None, Placement::Split(foreign), None),
             Err(StoreError::InvalidLayout(_))
         ));
         // The failed attempt must not leave a half-created pane behind.
@@ -611,8 +651,8 @@ mod tests {
     fn closing_a_project_tab_removes_its_panes() -> TestResult {
         let store = Store::in_memory()?;
         let tab = tab_with_project(&store)?;
-        store.create_pane(tab, None, None)?;
-        let (last, _) = store.create_pane(tab, None, None)?;
+        store.create_pane(tab, None, Placement::Beside, None)?;
+        let (last, _) = store.create_pane(tab, None, Placement::Beside, None)?;
         assert_eq!(store.panes_of_tab(tab)?.len(), 2);
         assert_eq!(store.delete_tab(tab)?.len(), 2);
         assert!(store.panes()?.is_empty(), "foreign keys must cascade");
@@ -622,8 +662,9 @@ mod tests {
         ));
 
         // Late news about the closed panes must not reach new ones.
-        let other = tab_with_project(&store)?;
-        assert!(store.create_pane(other, None, None)?.0.id.0 > last.id.0);
+        let p2 = store.create_project("p2", "/var/tmp")?;
+        let other = store.create_tab(p2.id, "t")?.id;
+        assert!(store.create_pane(other, None, Placement::Beside, None)?.0.id.0 > last.id.0);
         Ok(())
     }
 
@@ -643,7 +684,7 @@ mod tests {
         let (pane, tab) = {
             let store = Store::open(&path)?;
             let tab = tab_with_project(&store)?;
-            let (pane, _) = store.create_pane(tab, Some("keep"), None)?;
+            let (pane, _) = store.create_pane(tab, Some("keep"), Placement::Beside, None)?;
             (pane, tab)
         };
         let store = Store::open(&path)?;
@@ -654,6 +695,29 @@ mod tests {
         assert_eq!(tabs[0].layout, Some(Layout::Pane(pane.id)));
         let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_project_root_is_rejected_across_trailing_slash_and_symlink() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("repo");
+        fs::create_dir_all(&real)?;
+        let link = dir.path().join("repo-link");
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let store = Store::in_memory()?;
+        store.create_project("repo", &real.to_string_lossy())?;
+
+        let with_slash = format!("{}/", real.display());
+        assert!(matches!(
+            store.create_project("dup1", &with_slash),
+            Err(StoreError::DuplicateProject(ref name)) if name == "repo"
+        ));
+        assert!(matches!(
+            store.create_project("dup2", &link.to_string_lossy()),
+            Err(StoreError::DuplicateProject(ref name)) if name == "repo"
+        ));
         Ok(())
     }
 }

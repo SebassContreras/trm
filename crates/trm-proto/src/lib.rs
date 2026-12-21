@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 13;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -204,6 +204,17 @@ pub struct SplitRequest {
     pub axis: SplitAxis,
 }
 
+/// Where a new pane is placed inside a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Placement {
+    /// Side by side with the whole layout.
+    Beside,
+    /// Full-width bottom row; later `Bottom` launches share that row.
+    Bottom,
+    /// Splits `target` along `axis`.
+    Split(SplitRequest),
+}
+
 /// Deepest accepted layout tree, so a client cannot make the daemon recurse without bound.
 pub const MAX_LAYOUT_DEPTH: usize = 16;
 
@@ -252,6 +263,46 @@ impl Layout {
             Layout::Split { first, second, .. } => {
                 first.split(target, axis, new) || second.split(target, axis, new)
             }
+        }
+    }
+
+    /// Places `new` in a full-width row at the bottom of the tab. If a bottom row already
+    /// exists (a `Vertical` split whose lower branch is a pane or a `Horizontal` row),
+    /// `new` shares that row side by side.
+    pub fn insert_at_bottom(self, new: SessionId) -> Layout {
+        match self {
+            Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                first,
+                second,
+            } if matches!(
+                second.as_ref(),
+                Layout::Pane(_)
+                    | Layout::Split {
+                        axis: SplitAxis::Horizontal,
+                        ..
+                    }
+            ) =>
+            {
+                Layout::Split {
+                    axis: SplitAxis::Vertical,
+                    ratio,
+                    first,
+                    second: Box::new(Layout::Split {
+                        axis: SplitAxis::Horizontal,
+                        ratio: 500,
+                        first: second,
+                        second: Box::new(Layout::Pane(new)),
+                    }),
+                }
+            }
+            other => Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 650,
+                first: Box::new(other),
+                second: Box::new(Layout::Pane(new)),
+            },
         }
     }
 
@@ -313,6 +364,28 @@ impl Layout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProcessState {
+    Running,
+    /// Asked to close, but one or more processes of the pane are still alive.
+    Closing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub session: SessionId,
+    pub pid: u32,
+    pub project: String,
+    pub tab: String,
+    pub pane_name: String,
+    /// Unix seconds when this session started.
+    pub started: u64,
+    pub agent: Option<(AgentKind, AgentStatus)>,
+    pub foreground_cmd: Option<String>,
+    pub subscribers: u32,
+    pub state: ProcessState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// Must be the first message on every connection.
@@ -340,15 +413,15 @@ pub enum ClientMessage {
         title: String,
     },
     ListTabs,
-    /// Starts a shell in `root` of the tab's project, shows it in the tab's layout (splitting
-    /// `split.target`, or the whole layout side by side when `None`) and attaches this
-    /// connection to it. `name` defaults to `pane-<id>`.
+    /// Starts a shell (or `command` argv) in `root` of the tab's project, shows it in the
+    /// tab's layout according to `placement`, and attaches this connection to it.
     CreatePane {
         tab: TabId,
         name: Option<String>,
         cols: u16,
         rows: u16,
-        split: Option<SplitRequest>,
+        placement: Placement,
+        command: Option<Vec<String>>,
     },
     /// Removes the pane from its tab and ends every process it started.
     ClosePane {
@@ -452,6 +525,26 @@ pub enum ClientMessage {
     /// Removes a tab with its panes and ends every process they started.
     CloseTab {
         tab: TabId,
+    },
+    /// Lists every running or stuck PTY session.
+    ListProcesses,
+    /// Force-ends a PTY session and every process started from it. Succeeds if already gone.
+    KillSession {
+        session: SessionId,
+    },
+    /// Force-ends a running background cron run and its descendants. Succeeds if already gone.
+    KillCronRun {
+        run: CronRunId,
+    },
+    /// Reports a lifecycle hook event from an agent running in `session`.
+    AgentHook {
+        session: SessionId,
+        token: String,
+        event: String,
+    },
+    /// Translates a Windows path (e.g. `C:\repo`) into a canonical Linux path via `wslpath`.
+    ResolveWindowsPath {
+        path: String,
     },
 }
 
@@ -659,6 +752,28 @@ pub enum ServerMessage {
     ProcessesSurvived {
         processes: Vec<(u32, String)>,
     },
+    /// Answer to `ListProcesses`.
+    Processes {
+        processes: Vec<ProcessInfo>,
+    },
+    /// Answer to `KillSession`.
+    SessionKilled {
+        session: SessionId,
+    },
+    /// Answer to `KillCronRun`.
+    CronRunKilled {
+        run: CronRunId,
+    },
+    /// A launched command exited quickly with an error before the user could see it.
+    LaunchFailed {
+        session: SessionId,
+        exit_code: Option<i32>,
+        tail: String,
+    },
+    /// Answer to `ResolveWindowsPath`.
+    WindowsPathResolved {
+        linux_path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -711,6 +826,12 @@ pub enum ProtocolError {
     PayloadTooLarge { len: u64 },
     #[error("cannot look up running processes: {reason}")]
     ProcessLookupFailed { reason: String },
+    #[error("invalid command: {reason}")]
+    InvalidCommand { reason: String },
+    #[error("a project already uses that folder: {name}")]
+    DuplicateProject { name: String },
+    #[error("cannot resolve Windows path {path:?}: {reason}")]
+    InvalidWindowsPath { path: String, reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1005,5 +1126,34 @@ mod tests {
         wire.push(0xff);
         let err = read_error(&wire);
         assert!(matches!(err, FrameError::Codec(_)), "{err}");
+    }
+
+    #[test]
+    fn insert_at_bottom_creates_and_shares_a_full_width_bottom_row() {
+        let tree = Layout::Pane(SessionId(1)).insert_at_bottom(SessionId(2));
+        assert_eq!(
+            tree,
+            Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 650,
+                first: Box::new(Layout::Pane(SessionId(1))),
+                second: Box::new(Layout::Pane(SessionId(2))),
+            }
+        );
+        let shared = tree.insert_at_bottom(SessionId(3));
+        assert_eq!(
+            shared,
+            Layout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 650,
+                first: Box::new(Layout::Pane(SessionId(1))),
+                second: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(SessionId(2))),
+                    second: Box::new(Layout::Pane(SessionId(3))),
+                }),
+            }
+        );
     }
 }
