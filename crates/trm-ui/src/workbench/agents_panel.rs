@@ -16,11 +16,11 @@ use trm_proto::AgentStatusLine;
 use super::{
     cards::{cards_for_tab, status_label},
     catalogue::AGENTS_PANEL_NAME,
-    git_strip::render_git_strip,
+    git_strip::render_git_strip_wrapped,
 };
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
-    TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, client::Handle, status_dot,
+    TEXT_COLOR, TEXT_PRIMARY, client::Handle, status_dot,
 };
 
 pub struct AgentsPanel {
@@ -115,41 +115,48 @@ impl Render for AgentsPanel {
                         }),
                     );
 
-                let mut header = div()
+                let header = div()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_between()
                     .gap(px(6.0))
-                    .child(status_dot(card.status))
                     .child(
                         div()
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(status_text),
-                    );
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_dot(card.status))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(close_btn);
 
-                if let Some(sl) = &card.status_line {
-                    header = header.child(header_status_line(sl));
-                } else {
-                    header = header.child(div().flex_1());
-                }
-
-                let header = header.child(close_btn);
-
-                let meta_row = card.status_line.as_ref().and_then(status_meta_row);
+                let status_row = card.status_line.as_ref().and_then(status_badges_row);
 
                 let git_row = card.git.as_ref().map(|info| {
                     div()
                         .pt(px(5.0))
                         .pl(px(14.0))
                         .min_w(px(0.0))
-                        .overflow_hidden()
-                        .child(render_git_strip(info))
+                        .child(render_git_strip_wrapped(info))
                 });
 
                 div()
                     .flex_none()
+                    .min_w(px(0.0))
                     .mx(px(8.0))
                     .my(px(4.0))
                     .p(px(8.0))
@@ -176,7 +183,7 @@ impl Render for AgentsPanel {
                         }),
                     )
                     .child(header)
-                    .children(meta_row)
+                    .children(status_row)
                     .children(git_row)
             })
             .collect();
@@ -215,84 +222,72 @@ fn ctx_color(pct: u8) -> u32 {
     }
 }
 
-fn pipe_sep() -> Div {
-    div().flex_none().text_color(rgb(TEXT_MUTED)).child("|")
-}
-
-fn header_status_line(sl: &AgentStatusLine) -> Div {
-    let mut row = div()
-        .flex_1()
+fn status_badge(color: u32) -> Div {
+    div()
+        .flex_none()
+        .max_w_full()
         .min_w(px(0.0))
         .overflow_hidden()
+        .whitespace_nowrap()
+        .h(px(16.0))
+        .px(px(5.0))
+        .rounded(px(3.0))
+        .bg(rgb(SIDEBAR_COLOR))
+        .border_1()
+        .border_color(rgb(BORDER_COLOR))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0));
-
-    if sl.model.is_none() && sl.effort.is_none() {
-        return row;
-    }
-
-    if let Some(model) = &sl.model {
-        row = row.child(pipe_sep()).child(
-            div()
-                .flex_none()
-                .text_color(rgb(0xb374e0))
-                .child(model.clone()),
-        );
-    }
-
-    if let Some(effort) = &sl.effort {
-        row = row.child(pipe_sep()).child(
-            div()
-                .flex_none()
-                .size(px(8.0))
-                .rounded(px(4.0))
-                .bg(rgb(effort_color(effort))),
-        );
-    }
-
-    row
+        .gap(px(4.0))
+        .text_size(px(10.0))
+        .text_color(rgb(color))
 }
 
-fn status_meta_row(sl: &AgentStatusLine) -> Option<Div> {
-    if sl.context_pct.is_none() && sl.cycle_mode.is_none() {
+fn status_badges_row(sl: &AgentStatusLine) -> Option<Div> {
+    if sl.model.is_none()
+        && sl.effort.is_none()
+        && sl.context_pct.is_none()
+        && sl.cycle_mode.is_none()
+    {
         return None;
     }
 
     let mut row = div()
-        .pt(px(4.0))
+        .pt(px(5.0))
         .pl(px(14.0))
         .min_w(px(0.0))
-        .overflow_hidden()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(6.0))
-        .text_size(px(11.0));
+        .gap(px(5.0));
+
+    if let Some(model) = &sl.model {
+        row = row.child(status_badge(0xb374e0).child(model.clone()));
+    }
+
+    if let Some(effort) = &sl.effort {
+        let color = effort_color(effort);
+        row = row.child(
+            status_badge(color)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(color)),
+                )
+                .child(effort.clone()),
+        );
+    }
 
     if let Some(pct) = sl.context_pct {
-        row = row.child(
-            div()
-                .flex_none()
-                .text_color(rgb(ctx_color(pct)))
-                .child(format!("{pct}%")),
-        );
+        row = row.child(status_badge(ctx_color(pct)).child(format!("{pct}%")));
     }
 
     if let Some(mode) = &sl.cycle_mode {
         let color = if mode == "plan" { 0x4caf50 } else { 0xb374e0 };
-        row = row.child(
-            div()
-                .flex_none()
-                .px(px(4.0))
-                .rounded(px(3.0))
-                .bg(rgb(SIDEBAR_COLOR))
-                .text_size(px(10.0))
-                .text_color(rgb(color))
-                .child(mode.clone()),
-        );
+        row = row.child(status_badge(color).child(mode.clone()));
     }
 
     Some(row)

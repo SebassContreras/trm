@@ -76,8 +76,18 @@ pub fn tokens_for(info: &PaneGitInfo) -> StripTokens {
     }
 }
 
-/// Renders the compact horizontal git/worktree strip.
+/// Renders the compact horizontal git/worktree strip on a single line.
 pub fn render_git_strip(info: &PaneGitInfo) -> Div {
+    render_git_strip_inner(info, false)
+}
+
+/// Renders the git/worktree strip with wrapping enabled for narrow containers
+/// such as dockable agent cards.
+pub fn render_git_strip_wrapped(info: &PaneGitInfo) -> Div {
+    render_git_strip_inner(info, true)
+}
+
+fn render_git_strip_inner(info: &PaneGitInfo, wrap: bool) -> Div {
     let tokens = tokens_for(info);
 
     let mut row = div()
@@ -86,15 +96,23 @@ pub fn render_git_strip(info: &PaneGitInfo) -> Div {
         .items_center()
         .gap(px(6.0))
         .min_w(px(0.0))
-        .overflow_hidden()
-        .whitespace_nowrap()
         .font_family(FONT_FAMILY)
         .text_size(px(11.0));
+
+    row = if wrap {
+        row.flex_wrap()
+    } else {
+        row.overflow_hidden().whitespace_nowrap()
+    };
 
     if let Some(wt) = tokens.worktree {
         row = row.child(
             div()
                 .flex_none()
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .h(px(16.0))
                 .px(px(5.0))
                 .rounded(px(3.0))
@@ -114,6 +132,10 @@ pub fn render_git_strip(info: &PaneGitInfo) -> Div {
         BranchBadge::Default(name) => row.child(
             div()
                 .flex_none()
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(px(11.0))
                 .text_color(rgb(TEXT_MUTED))
                 .child(name),
@@ -121,6 +143,10 @@ pub fn render_git_strip(info: &PaneGitInfo) -> Div {
         BranchBadge::Other(name) => row.child(
             div()
                 .flex_none()
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .h(px(16.0))
                 .px(px(5.0))
                 .rounded(px(3.0))
@@ -136,6 +162,10 @@ pub fn render_git_strip(info: &PaneGitInfo) -> Div {
         BranchBadge::Detached(label) => row.child(
             div()
                 .flex_none()
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .h(px(16.0))
                 .px(px(5.0))
                 .rounded(px(3.0))
