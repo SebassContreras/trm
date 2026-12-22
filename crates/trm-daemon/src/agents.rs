@@ -165,18 +165,26 @@ fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> boo
     has_numbered_cursor && has_nav_or_cancel
 }
 
-/// Detects `agy`'s live built-in footer indicator for running background tasks
-/// (e.g. `accept-edits · Gemini Neon · high · 1 task(s) · /tasks`).
+/// Detects a live built-in footer indicator for running background tasks/shells:
+/// - `agy`: `accept-edits · Gemini Neon · high · 1 task(s) · /tasks`
+/// - `claude`: `⏵⏵ auto mode on · 1 shell · ← 1 agent · ↓ to manage`
 fn has_active_tasks_footer(bottom: &[String]) -> bool {
     bottom.iter().take(3).any(|line| {
-        if !line.contains("task(s)") || !line.contains("/tasks") {
-            return false;
-        }
-        line.split_whitespace()
-            .zip(line.split_whitespace().skip(1))
-            .any(|(count, word)| {
-                word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
-            })
+        let agy_tasks = line.contains("task(s)")
+            && line.contains("/tasks")
+            && line
+                .split_whitespace()
+                .zip(line.split_whitespace().skip(1))
+                .any(|(count, word)| {
+                    word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
+                });
+        let claude_bg_tasks = line.contains("↓ to manage")
+            && line.contains('·')
+            && (line.contains("shell")
+                || line.contains("task")
+                || line.contains("local agent")
+                || line.contains("background"));
+        agy_tasks || claude_bg_tasks
     })
 }
 
@@ -945,9 +953,13 @@ pub fn merge_native_status_line(
 /// to an agent kind and status.
 pub fn hook_status(event: &str) -> Option<(AgentKind, AgentStatus)> {
     match event {
-        "UserPromptSubmit" | "PostToolUse" => Some((AgentKind::Claude, AgentStatus::Working)),
-        "PermissionRequest" => Some((AgentKind::Claude, AgentStatus::WaitingApproval)),
-        "Stop" => Some((AgentKind::Claude, AgentStatus::Idle)),
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            Some((AgentKind::Claude, AgentStatus::Working))
+        }
+        "PermissionRequest" | "AskUserQuestion" => {
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        }
+        "Stop" | "StopFailure" => Some((AgentKind::Claude, AgentStatus::Idle)),
         "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
         "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
         "agy:idle" => Some((AgentKind::Agy, AgentStatus::Idle)),
@@ -998,19 +1010,28 @@ fn shell_quote(s: &str) -> String {
 /// Inline `--settings` JSON instructing Claude Code to report lifecycle hooks and status line
 /// telemetry to `trm`, while preserving any existing `statusLine.command` via `--wrap`.
 pub fn claude_hooks_settings(trm_exe: &Path, existing_statusline: Option<&str>) -> String {
-    let trm = json_escape(&trm_exe.to_string_lossy());
+    let trm = json_escape(&shell_quote(&trm_exe.to_string_lossy()));
     let entry = |event: &str| {
+        format!(r#"[{{"hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#)
+    };
+    let matched_entry = |matcher: &str, event: &str| {
+        let matcher = json_escape(matcher);
         format!(
-            r#"[{{"hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#
+            r#"[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#
         )
     };
     let sl = json_escape(&statusline_command(trm_exe, "claude", existing_statusline));
     format!(
-        r#"{{"hooks":{{"UserPromptSubmit":{},"PostToolUse":{},"PermissionRequest":{},"Stop":{}}},"statusLine":{{"type":"command","command":"{sl}"}}}}"#,
+        r#"{{"hooks":{{"UserPromptSubmit":{},"PreToolUse":{},"PostToolUse":{},"PostToolUseFailure":{},"PermissionRequest":{},"PermissionDenied":{},"Notification":{},"Stop":{},"StopFailure":{}}},"statusLine":{{"type":"command","command":"{sl}"}}}}"#,
         entry("UserPromptSubmit"),
+        matched_entry("AskUserQuestion", "AskUserQuestion"),
         entry("PostToolUse"),
+        entry("PostToolUseFailure"),
         entry("PermissionRequest"),
+        entry("PermissionDenied"),
+        matched_entry("permission_prompt|elicitation_dialog", "PermissionRequest"),
         entry("Stop"),
+        entry("StopFailure"),
     )
 }
 
@@ -1113,7 +1134,7 @@ impl Tracker {
             && hook.kind == next.0
         {
             return match hook.kind {
-                AgentKind::Claude => self.observe_claude_with_hook(next),
+                AgentKind::Claude => self.observe_claude_with_hook(hook.status, next.1),
                 AgentKind::Agy => self.observe_agy_with_hook(hook.status, next.1),
             };
         }
@@ -1128,8 +1149,25 @@ impl Tracker {
 
     fn observe_claude_with_hook(
         &mut self,
-        next: (AgentKind, AgentStatus),
+        hook_status: AgentStatus,
+        screen_status: AgentStatus,
     ) -> Option<(AgentKind, AgentStatus)> {
+        // Interactive prompts on screen (e.g. `AskUserQuestion`, trust dialog, or MCP
+        // elicitation when no hook fired) promote immediately instead of waiting 5 seconds.
+        if screen_status == AgentStatus::WaitingApproval && hook_status != AgentStatus::WaitingApproval
+        {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::WaitingApproval));
+        }
+
+        // If the screen had promoted to `WaitingApproval` and the prompt just closed while
+        // the hook state is still `Working`/`Idle`, reconcile back immediately.
+        if screen_status == hook_status {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, hook_status));
+        }
+
+        let next = (AgentKind::Claude, screen_status);
         if self.current == Some(next) {
             self.contradicted_since = None;
             return None;
@@ -1460,6 +1498,20 @@ mod tests {
             )),
             AgentStatus::Working
         );
+        // Real Claude Code background shell footer (`· 1 shell · ← 1 agent · ↓ to manage`) must be Working.
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ← 1 agent · ↓ to manage"
+            )),
+            AgentStatus::Working
+        );
+        // Idle Claude Code footer (`· ← 1 agent`, no `↓ to manage`) must stay Idle.
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏸ manual mode on · ? for shortcuts · ← 1 agent"
+            )),
+            AgentStatus::Idle
+        );
         // Real agy command permission dialog (`Requesting permission for:` / `Run this command?`).
         assert_eq!(
             classify(&screen(
@@ -1532,6 +1584,60 @@ mod tests {
             Some((AgentKind::Agy, AgentStatus::Idle))
         );
         assert_eq!(tracker.observe(None), Some((AgentKind::Agy, AgentStatus::Done)));
+    }
+
+    #[test]
+    fn tracker_claude_hooks_cover_failures_and_promote_ask_question_immediately() {
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.apply_hook("UserPromptSubmit"),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        assert_eq!(
+            tracker.apply_hook("PermissionRequest"),
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        );
+        // Failed tool or denied permission clears WaitingApproval back to Working.
+        assert_eq!(
+            tracker.apply_hook("PostToolUseFailure"),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        // Interactive screen prompt promotes immediately without waiting for stale timeout.
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Claude, AgentStatus::WaitingApproval))),
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        );
+        // Once the screen prompt closes, reconciles back to Working immediately.
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Claude, AgentStatus::Working))),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        // API error ending the turn via StopFailure transitions cleanly to Idle.
+        assert_eq!(
+            tracker.apply_hook("StopFailure"),
+            Some((AgentKind::Claude, AgentStatus::Idle))
+        );
+    }
+
+    #[test]
+    fn claude_hooks_settings_includes_failure_and_ask_hooks() -> Result<(), serde_json::Error> {
+        let json = claude_hooks_settings(Path::new("/usr/local/bin/trm"), None);
+        let val: serde_json::Value = serde_json::from_str(&json)?;
+        let hooks = &val["hooks"];
+        for key in [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PermissionRequest",
+            "PermissionDenied",
+            "Notification",
+            "Stop",
+            "StopFailure",
+        ] {
+            assert!(hooks.get(key).is_some(), "missing hook {key}");
+        }
+        Ok(())
     }
 
     #[test]
