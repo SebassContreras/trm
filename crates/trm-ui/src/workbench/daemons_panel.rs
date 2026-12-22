@@ -10,7 +10,8 @@ use gpui_kit::{
     },
     div,
     prelude::{
-        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+        FluentBuilder as _, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _,
     },
     px, rgb,
 };
@@ -36,6 +37,7 @@ enum TransportKind {
 enum FormField {
     Name,
     Target,
+    RemoteWsl,
     DaemonPath,
     Socket,
 }
@@ -46,6 +48,8 @@ struct DaemonForm {
     name: String,
     kind: TransportKind,
     target: String,
+    remote_wsl: String,
+    via_wsl: bool,
     daemon_path: String,
     socket: String,
     auto_connect: bool,
@@ -60,6 +64,8 @@ impl DaemonForm {
             name: String::new(),
             kind: TransportKind::Ssh,
             target: String::new(),
+            remote_wsl: String::new(),
+            via_wsl: false,
             daemon_path: "trm-daemon".to_owned(),
             socket: String::new(),
             auto_connect: true,
@@ -69,7 +75,7 @@ impl DaemonForm {
     }
 
     fn from_entry(entry: &DaemonEntry) -> Self {
-        let (kind, target, daemon_path, socket) = match &entry.transport {
+        let (kind, target, remote_wsl, via_wsl, daemon_path, socket) = match &entry.transport {
             DaemonTransport::Wsl {
                 distro,
                 daemon_path,
@@ -77,16 +83,22 @@ impl DaemonForm {
             } => (
                 TransportKind::Wsl,
                 distro.clone().unwrap_or_default(),
+                String::new(),
+                false,
                 daemon_path.clone(),
                 socket.clone().unwrap_or_default(),
             ),
             DaemonTransport::Ssh {
                 host,
+                wsl_distro,
+                via_wsl,
                 daemon_path,
                 socket,
             } => (
                 TransportKind::Ssh,
                 host.clone(),
+                wsl_distro.clone().unwrap_or_default(),
+                *via_wsl,
                 daemon_path.clone(),
                 socket.clone().unwrap_or_default(),
             ),
@@ -96,6 +108,8 @@ impl DaemonForm {
             name: entry.name.clone(),
             kind,
             target,
+            remote_wsl,
+            via_wsl,
             daemon_path,
             socket,
             auto_connect: entry.auto_connect,
@@ -108,6 +122,7 @@ impl DaemonForm {
         match field {
             FormField::Name => &mut self.name,
             FormField::Target => &mut self.target,
+            FormField::RemoteWsl => &mut self.remote_wsl,
             FormField::DaemonPath => &mut self.daemon_path,
             FormField::Socket => &mut self.socket,
         }
@@ -116,7 +131,8 @@ impl DaemonForm {
     fn next_field(field: FormField) -> FormField {
         match field {
             FormField::Name => FormField::Target,
-            FormField::Target => FormField::DaemonPath,
+            FormField::Target => FormField::RemoteWsl,
+            FormField::RemoteWsl => FormField::DaemonPath,
             FormField::DaemonPath => FormField::Socket,
             FormField::Socket => FormField::Name,
         }
@@ -138,6 +154,7 @@ impl DaemonForm {
             }
         };
         let target_trimmed = self.target.trim();
+        let remote_wsl_trimmed = self.remote_wsl.trim();
         let transport = match self.kind {
             TransportKind::Wsl => DaemonTransport::Wsl {
                 distro: if target_trimmed.is_empty() {
@@ -150,6 +167,12 @@ impl DaemonForm {
             },
             TransportKind::Ssh => DaemonTransport::Ssh {
                 host: target_trimmed.to_owned(),
+                wsl_distro: if remote_wsl_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(remote_wsl_trimmed.to_owned())
+                },
+                via_wsl: self.via_wsl,
                 daemon_path,
                 socket,
             },
@@ -304,6 +327,56 @@ impl DaemonsPanel {
                 FormField::Target,
                 cx,
             ))
+            .when(form.kind == TransportKind::Ssh, |d| {
+                let via_wsl = form.via_wsl;
+                d.child(self.render_input(
+                    "Remote WSL distro (Windows SSH only)",
+                    &form.remote_wsl,
+                    "none (Linux SSH)",
+                    form.focused == FormField::RemoteWsl,
+                    FormField::RemoteWsl,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|panel, _: &MouseDownEvent, _, cx| {
+                                if let Some(form) = &mut panel.form {
+                                    form.via_wsl = !form.via_wsl;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded(px(2.0))
+                                .border_1()
+                                .border_color(rgb(if via_wsl {
+                                    FOCUS_COLOR
+                                } else {
+                                    BORDER_COLOR
+                                }))
+                                .bg(rgb(if via_wsl {
+                                    FOCUS_COLOR
+                                } else {
+                                    SIDEBAR_COLOR
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .child("Use WSL ssh (reuse WSL ~/.ssh/config)"),
+                        ),
+                )
+            })
             .child(self.render_input(
                 "Daemon binary",
                 &form.daemon_path,
@@ -508,7 +581,12 @@ impl DaemonsPanel {
                 Some(d) if !d.is_empty() => format!("WSL · {d}"),
                 _ => "WSL · default".to_owned(),
             },
-            DaemonTransport::Ssh { host, .. } => format!("SSH · {host}"),
+            DaemonTransport::Ssh {
+                host, wsl_distro, ..
+            } => match wsl_distro.as_deref().filter(|d| !d.is_empty()) {
+                Some(distro) => format!("SSH · {host} ({distro})"),
+                None => format!("SSH · {host}"),
+            },
         };
 
         let id_connect = entry.id.clone();

@@ -1228,6 +1228,11 @@ pub enum ClientMessage {
         offset: u64,
         max_bytes: u32,
     },
+    /// Lists subdirectories of an absolute host path (`None` defaults to `$HOME`)
+    /// so the UI can offer a remote folder picker before adding a project.
+    BrowseDirs {
+        path: Option<String>,
+    },
     /// Resolves a path inside `<run_dir>/artifacts/` (or the directory itself when `path` is
     /// empty) to a Windows path via `wslpath -w` so the UI can open it natively.
     ResolveCronArtifactPath {
@@ -1627,6 +1632,12 @@ pub enum ServerMessage {
         offset: u64,
         content: String,
         total_size: u64,
+    },
+    /// Answer to `BrowseDirs`.
+    DirsListed {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<String>,
     },
     /// Answer to `ResolveCronArtifactPath`.
     CronArtifactPathResolved {

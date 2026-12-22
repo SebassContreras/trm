@@ -28,6 +28,47 @@ use trm_proto::{
 /// Change events within this window are reported once, after it.
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Maximum subdirectory names returned by `browse_dirs` for the remote folder picker.
+const MAX_BROWSE_DIRS: usize = 500;
+
+/// Lists sorted subdirectories of `path` (or `$HOME` / `/` when `None`) for adding a project.
+/// Does not expose file contents or fail on individual unreadable entries.
+pub fn browse_dirs(path: Option<&str>) -> Result<(String, Option<String>, Vec<String>), ProtocolError> {
+    let raw = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+    let display_input = raw.to_string_lossy().into_owned();
+    let canonical = raw.canonicalize().map_err(|e| failed(&display_input, &e))?;
+    let reader = fs::read_dir(&canonical).map_err(|e| failed(&display_input, &e))?;
+
+    let mut entries = Vec::new();
+    for entry in reader.flatten() {
+        let Ok(meta) = entry.path().metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.is_empty() {
+            entries.push(name);
+        }
+        if entries.len() >= MAX_BROWSE_DIRS {
+            break;
+        }
+    }
+    entries.sort_by_key(|name| name.to_ascii_lowercase());
+
+    let parent = canonical
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned());
+    Ok((canonical.to_string_lossy().into_owned(), parent, entries))
+}
+
 fn failed(path: &str, e: &io::Error) -> ProtocolError {
     match e.kind() {
         io::ErrorKind::NotFound => ProtocolError::FsNotFound {
@@ -275,6 +316,28 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?.to_string_lossy().into_owned();
         Ok((dir, root))
+    }
+
+    #[test]
+    fn browse_dirs_returns_sorted_subdirectories_only() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok());
+        let Ok(dir) = dir else { return };
+        let _ = fs::create_dir(dir.path().join("zebra"));
+        let _ = fs::create_dir(dir.path().join("Alpha"));
+        let _ = fs::write(dir.path().join("file.txt"), b"hello");
+
+        let root = dir.path().to_string_lossy().into_owned();
+        let listed = browse_dirs(Some(&root));
+        assert!(listed.is_ok(), "browse_dirs failed: {listed:?}");
+        if let Ok((path, parent, entries)) = listed {
+            assert_eq!(path, root);
+            assert!(parent.is_some());
+            assert_eq!(entries, vec!["Alpha", "zebra"]);
+        }
+
+        let missing = browse_dirs(Some("/definitely/does/not/exist/trm-test"));
+        assert!(matches!(missing, Err(ProtocolError::FsNotFound { .. })));
     }
 
     #[test]

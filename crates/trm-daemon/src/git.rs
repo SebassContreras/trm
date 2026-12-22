@@ -66,10 +66,15 @@ fn capture(
     mut command: Command,
     limit: usize,
 ) -> Result<(Vec<u8>, bool, Option<i32>, String), ProtocolError> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed(format!("cannot run git: {e}")))?;
+    let mut child = command.stdout(Stdio::piped()).spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ProtocolError::NotAGitRepository {
+                root: String::new(),
+            }
+        } else {
+            failed(format!("cannot run git: {e}"))
+        }
+    })?;
     let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(failed("git has no output pipes"));
     };
@@ -824,6 +829,13 @@ detached
         assert_eq!(list[1].branch.as_deref(), Some("fix/auth"));
         assert_eq!(list[2].name, "detached-one");
         assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn missing_git_binary_maps_to_not_a_git_repository() {
+        let cmd = Command::new("trm-definitely-missing-git-binary-12345");
+        let err = capture(cmd, 1024);
+        assert!(matches!(err, Err(ProtocolError::NotAGitRepository { .. })));
     }
 
     #[test]

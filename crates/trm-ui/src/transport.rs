@@ -49,17 +49,28 @@ impl StdioTransport {
         spawn_command("wsl.exe", command)
     }
 
-    /// Spawns `ssh.exe` to bridge stdio to a remote `trm-daemon connect`.
+    /// Spawns `ssh.exe` (or `wsl.exe -e ssh` when `via_wsl` is true) to bridge stdio to a remote
+    /// `trm-daemon connect`.
+    /// When `wsl_distro` is `Some`, invokes `wsl.exe -d <distro> -e <daemon_path> connect`
+    /// for remote Windows SSH servers running WSL2.
     /// Relies on OpenSSH config (`~/.ssh/config`), keys, and agent.
     pub fn spawn_ssh(
         host: &str,
+        wsl_distro: Option<&str>,
+        via_wsl: bool,
         daemon_path: &str,
         socket: Option<&str>,
     ) -> Result<Self, TransportError> {
-        let args = build_ssh_args(host, daemon_path, socket)?;
-        let mut command = Command::new("ssh.exe");
-        command.args(args);
-        spawn_command("ssh.exe", command)
+        let args = build_ssh_args(host, wsl_distro, daemon_path, socket)?;
+        if via_wsl {
+            let mut command = Command::new("wsl.exe");
+            command.args(["-e", "ssh"]).args(args);
+            spawn_command("wsl.exe", command)
+        } else {
+            let mut command = Command::new("ssh.exe");
+            command.args(args);
+            spawn_command("ssh.exe", command)
+        }
     }
 }
 
@@ -113,11 +124,15 @@ fn build_wsl_command(distro: Option<&str>, daemon_path: &str, socket: Option<&st
 
 fn build_ssh_args(
     host: &str,
+    wsl_distro: Option<&str>,
     daemon_path: &str,
     socket: Option<&str>,
 ) -> Result<Vec<String>, TransportError> {
     validate_ssh_host(host)?;
-    let remote = build_ssh_remote_command(daemon_path, socket);
+    let remote = match wsl_distro.filter(|d| !d.is_empty()) {
+        Some(distro) => build_ssh_wsl_remote_command(distro, daemon_path, socket)?,
+        None => build_ssh_remote_command(daemon_path, socket),
+    };
     Ok(vec![
         "-T".to_owned(),
         "-o".to_owned(),
@@ -130,6 +145,23 @@ fn build_ssh_args(
         host.to_owned(),
         remote,
     ])
+}
+
+/// Builds a `cmd.exe`-safe remote command targeting WSL2 on a Windows SSH server.
+fn build_ssh_wsl_remote_command(
+    distro: &str,
+    daemon_path: &str,
+    socket: Option<&str>,
+) -> Result<String, TransportError> {
+    validate_ssh_host(distro)?;
+    validate_ssh_host(daemon_path)?;
+    let mut cmd = format!("wsl.exe -d {distro} -e {daemon_path} connect");
+    if let Some(path) = socket.filter(|s| !s.is_empty()) {
+        validate_ssh_host(path)?;
+        cmd.push_str(" --socket ");
+        cmd.push_str(path);
+    }
+    Ok(cmd)
 }
 
 /// Builds a POSIX-shell-safe remote command string for `ssh.exe`.
@@ -266,18 +298,27 @@ mod tests {
 
     #[test]
     fn ssh_args_reject_unsafe_hosts() {
-        assert!(build_ssh_args("", "trm-daemon", None).is_err());
-        assert!(build_ssh_args("-oProxyCommand=id", "trm-daemon", None).is_err());
-        assert!(build_ssh_args("user@host extra", "trm-daemon", None).is_err());
-        assert!(build_ssh_args("host\nline", "trm-daemon", None).is_err());
+        assert!(build_ssh_args("", None, "trm-daemon", None).is_err());
+        assert!(build_ssh_args("-oProxyCommand=id", None, "trm-daemon", None).is_err());
+        assert!(build_ssh_args("user@host extra", None, "trm-daemon", None).is_err());
+        assert!(build_ssh_args("host\nline", None, "trm-daemon", None).is_err());
 
-        let args = build_ssh_args("dev-server", "trm-daemon", None);
+        let args = build_ssh_args("dev-server", None, "trm-daemon", None);
         assert!(args.is_ok());
         if let Ok(args) = args {
             assert!(args.contains(&"-T".to_owned()));
             assert!(args.contains(&"BatchMode=yes".to_owned()));
             assert!(args.contains(&"--".to_owned()));
             assert!(args.contains(&"dev-server".to_owned()));
+        }
+
+        let wsl_args = build_ssh_args("srv-des", Some("Debian"), "/usr/local/bin/trm-daemon", None);
+        assert!(wsl_args.is_ok());
+        if let Ok(args) = wsl_args {
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some("wsl.exe -d Debian -e /usr/local/bin/trm-daemon connect")
+            );
         }
     }
 }

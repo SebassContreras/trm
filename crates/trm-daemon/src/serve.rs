@@ -71,6 +71,11 @@ enum SlowRpc {
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
+fn log_line(message: &str) {
+    let ts = jiff::Timestamp::now();
+    eprintln!("[{ts}] trm-daemon: {message}");
+}
+
 /// Binds the daemon socket and serves clients until the process is killed.
 /// With `detach`, first leaves the caller's session so the daemon outlives it.
 pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
@@ -85,6 +90,12 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
         .unwrap_or_else(|| Path::new("."))
         .join("cron-runs");
     let cron = cron::start(&sessions, runs_root)?;
+    log_line(&format!(
+        "started pid={} protocol={} socket={}",
+        std::process::id(),
+        PROTOCOL_VERSION,
+        socket.display()
+    ));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -92,11 +103,11 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
                 let cron = Arc::clone(&cron);
                 thread::spawn(move || {
                     if let Err(e) = handle_connection(stream, &sessions, &cron) {
-                        eprintln!("trm-daemon: connection ended with error: {e}");
+                        log_line(&format!("connection ended with error: {e}"));
                     }
                 });
             }
-            Err(e) => eprintln!("trm-daemon: accept failed: {e}"),
+            Err(e) => log_line(&format!("accept failed: {e}")),
         }
     }
     Ok(())
@@ -135,6 +146,7 @@ fn handle_connection(
     cron: &Arc<cron::CronRegistry>,
 ) -> Result<(), ConnectionError> {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    log_line(&format!("conn#{connection} opened"));
     let write_half = stream.try_clone()?;
     let (queue, outbound) = sync_channel::<ServerMessage>(OUTBOUND_QUEUE);
     let writer = thread::spawn(move || write_loop(write_half, &outbound));
@@ -312,6 +324,9 @@ fn serve_requests(
             },
         )?,
         Some(ClientMessage::Hello { version }) => {
+            log_line(&format!(
+                "version mismatch: client={version} server={PROTOCOL_VERSION}"
+            ));
             let error = ProtocolError::VersionMismatch {
                 server: PROTOCOL_VERSION,
                 client: version,
@@ -715,6 +730,16 @@ fn serve_requests(
                         windows_path,
                     }),
             )?,
+            ClientMessage::BrowseDirs { path } => {
+                let answer = files::browse_dirs(path.as_deref()).map(|(path, parent, entries)| {
+                    ServerMessage::DirsListed {
+                        path,
+                        parent,
+                        entries,
+                    }
+                });
+                reply(queue, answer)?;
+            }
             ClientMessage::FsList { project, path } => {
                 let listing = project_root(sessions, project)
                     .and_then(|root| files::list(&root, &path))
@@ -835,7 +860,16 @@ fn reply(
     queue: &SyncSender<ServerMessage>,
     result: Result<ServerMessage, ProtocolError>,
 ) -> Result<(), ConnectionError> {
-    send(queue, result.unwrap_or_else(ServerMessage::Error))
+    let message = match result {
+        Ok(msg) => msg,
+        Err(err) => {
+            if !matches!(err, ProtocolError::NotAGitRepository { .. }) {
+                log_line(&format!("rpc error: {err}"));
+            }
+            ServerMessage::Error(err)
+        }
+    };
+    send(queue, message)
 }
 
 /// Tells this client which processes outlived the pane or tab it closed.

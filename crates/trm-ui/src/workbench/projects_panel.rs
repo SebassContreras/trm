@@ -10,7 +10,9 @@ use gpui_kit::{
         dock::{BasePanel, Panel, PanelEvent},
     },
     div,
-    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
+    prelude::{
+        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    },
     px, rgb,
 };
 use trm_proto::{ProjectId, WorkbenchScope};
@@ -89,22 +91,32 @@ impl ProjectsPanel {
         self.confirm = None;
     }
 
-    fn submit_remote_project(&mut self, daemon_id: &DaemonId, cx: &mut Context<Self>) {
-        let path = self.remote_path_input.trim().to_owned();
-        if path.is_empty() {
+    fn submit_remote_project(&mut self, daemon_id: &DaemonId, path: String, cx: &mut Context<Self>) {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
             return;
         }
         if let Some(handle) = self.daemons.handle_for(daemon_id) {
-            let trimmed = path.trim_end_matches(['/', '\\']);
+            let trimmed = trimmed_path.trim_end_matches(['/', '\\']);
             let name = trimmed
                 .rsplit(['/', '\\'])
                 .find(|s| !s.is_empty())
                 .unwrap_or(trimmed)
                 .to_owned();
-            handle.new_project(name, path);
+            handle.new_project(name, trimmed_path.to_owned());
         }
         self.adding_remote_for = None;
         self.remote_path_input.clear();
+        cx.notify();
+    }
+
+    fn navigate_remote_dir(&mut self, daemon_id: &DaemonId, path: Option<String>, cx: &mut Context<Self>) {
+        if let Some(handle) = self.daemons.handle_for(daemon_id) {
+            handle.browse_dirs(path.clone());
+        }
+        if let Some(path) = path {
+            self.remote_path_input = path;
+        }
         cx.notify();
     }
 
@@ -120,7 +132,10 @@ impl ProjectsPanel {
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    self.submit_remote_project(&daemon_id, cx);
+                    let typed = self.remote_path_input.trim().to_owned();
+                    if !typed.is_empty() {
+                        self.navigate_remote_dir(&daemon_id, Some(typed), cx);
+                    }
                 }
                 "backspace" => {
                     self.remote_path_input.pop();
@@ -313,6 +328,9 @@ impl Render for ProjectsPanel {
                                     if is_ssh {
                                         this.adding_remote_for = Some(id_add.clone());
                                         this.remote_path_input.clear();
+                                        if let Some(handle) = handle_for_add.clone() {
+                                            handle.browse_dirs(None);
+                                        }
                                         this.focus.focus(window, cx);
                                     } else if let Some(handle) = handle_for_add.clone() {
                                         pick_project_folder_with_handle(handle, cx);
@@ -328,17 +346,122 @@ impl Render for ProjectsPanel {
                 }
 
                 if self.adding_remote_for.as_ref() == Some(&daemon_id) {
-                    let submit_id = daemon_id.clone();
-                    let display = if self.remote_path_input.is_empty() {
-                        "/path/to/project".to_owned()
-                    } else {
+                    let remote_dirs = daemon_handle
+                        .as_ref()
+                        .and_then(|h| h.read(|m| m.remote_dirs.clone()));
+                    let current_path = remote_dirs
+                        .as_ref()
+                        .map(|d| d.path.clone())
+                        .unwrap_or_default();
+                    let display = if !self.remote_path_input.is_empty() {
                         self.remote_path_input.clone()
+                    } else if !current_path.is_empty() {
+                        current_path.clone()
+                    } else {
+                        "Loading…".to_owned()
                     };
-                    let color = if self.remote_path_input.is_empty() {
+                    let color = if self.remote_path_input.is_empty() && current_path.is_empty() {
                         TEXT_MUTED
                     } else {
                         TEXT_PRIMARY
                     };
+                    let parent = remote_dirs.as_ref().and_then(|d| d.parent.clone());
+                    let go_id = daemon_id.clone();
+                    let up_id = daemon_id.clone();
+                    let select_id = daemon_id.clone();
+                    let select_path = if !self.remote_path_input.trim().is_empty() {
+                        self.remote_path_input.trim().to_owned()
+                    } else {
+                        current_path.clone()
+                    };
+
+                    let mut path_bar = div().flex().items_center().gap(px(4.0));
+                    if let Some(parent_path) = parent {
+                        path_bar = path_bar.child(small_button("↑").on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                this.navigate_remote_dir(&up_id, Some(parent_path.clone()), cx);
+                            }),
+                        ));
+                    }
+                    path_bar = path_bar
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(SIDEBAR_COLOR))
+                                .text_size(px(11.0))
+                                .text_color(rgb(color))
+                                .child(display),
+                        )
+                        .child(small_button("Go").on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                let typed = this.remote_path_input.trim().to_owned();
+                                if !typed.is_empty() {
+                                    this.navigate_remote_dir(&go_id, Some(typed), cx);
+                                }
+                            }),
+                        ));
+
+                    let mut list = div()
+                        .id("remote-dirs-list")
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0));
+                    if let Some(dirs) = remote_dirs {
+                        if dirs.entries.is_empty() {
+                            list = list.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("(no subfolders)"),
+                            );
+                        } else {
+                            for name in dirs.entries {
+                                let base = dirs.path.trim_end_matches('/');
+                                let next_path = if base.is_empty() {
+                                    format!("/{name}")
+                                } else {
+                                    format!("{base}/{name}")
+                                };
+                                let nav_id = daemon_id.clone();
+                                list = list.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(2.0))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(TEXT_COLOR))
+                                        .hover(|d| {
+                                            d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .child(format!("▸ {name}"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                this.navigate_remote_dir(
+                                                    &nav_id,
+                                                    Some(next_path.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                );
+                            }
+                        }
+                    }
+
                     section = section.child(
                         div()
                             .mx(px(8.0))
@@ -350,23 +473,15 @@ impl Render for ProjectsPanel {
                             .border_color(rgb(FOCUS_COLOR))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("Remote path on {}:", entry.name)),
+                                    .child(format!("Browse folders on {}:", entry.name)),
                             )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgb(SIDEBAR_COLOR))
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(color))
-                                    .child(display),
-                            )
+                            .child(path_bar)
+                            .child(list)
                             .child(
                                 div()
                                     .flex()
@@ -380,12 +495,23 @@ impl Render for ProjectsPanel {
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(small_button("Add").on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                            this.submit_remote_project(&submit_id, cx);
-                                        }),
-                                    )),
+                                    .child(
+                                        small_button("Open folder")
+                                            .border_color(rgb(FOCUS_COLOR))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseDownEvent, _, cx| {
+                                                        this.submit_remote_project(
+                                                            &select_id,
+                                                            select_path.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
+                                    ),
                             ),
                     );
                 }
@@ -402,13 +528,29 @@ impl Render for ProjectsPanel {
                 };
 
                 if let Some(Status::Failed(err)) = status {
+                    let retry_id = daemon_id.clone();
                     return section.child(
                         div()
                             .px(px(12.0))
                             .py(px(8.0))
-                            .text_size(px(11.0))
-                            .text_color(rgb(DANGER_COLOR))
-                            .child(err),
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(DANGER_COLOR))
+                                    .child(err),
+                            )
+                            .child(
+                                div().flex().child(small_button("Retry").on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.daemons.reconnect(&retry_id);
+                                        cx.notify();
+                                    }),
+                                )),
+                            ),
                     );
                 }
 

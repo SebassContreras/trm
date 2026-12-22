@@ -4,9 +4,13 @@
 
 use std::{
     collections::HashMap,
-    env, fmt, fs, io,
+    env, fmt, fs::{self, OpenOptions}, io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Poll, Waker},
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +23,27 @@ use crate::{
 pub const DEFAULT_DAEMON_ID: &str = "workstation";
 pub const DEFAULT_DAEMON_NAME: &str = "Workstation";
 const CONFIG_FILE_NAME: &str = "daemons.json";
+const CLIENT_LOG_FILE_NAME: &str = "client.log";
+
+/// Appends a timestamped event or error line to `client.log` beside `daemons.json`.
+pub fn log_event(message: &str) {
+    let Some(path) = client_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let ts = jiff::Timestamp::now();
+    let _ = writeln!(file, "[{ts}] {message}");
+}
+
+/// Location of `client.log` on the client machine.
+pub fn client_log_path() -> Option<PathBuf> {
+    config_path().map(|p| p.with_file_name(CLIENT_LOG_FILE_NAME))
+}
 
 /// Stable client-local identifier for a configured daemon.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -50,6 +75,10 @@ pub enum DaemonTransport {
     },
     Ssh {
         host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wsl_distro: Option<String>,
+        #[serde(default)]
+        via_wsl: bool,
         daemon_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         socket: Option<String>,
@@ -135,10 +164,48 @@ struct ManagerInner {
     switch_request: Option<DaemonId>,
 }
 
+struct SwitchSignal {
+    pending: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl SwitchSignal {
+    fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn notify(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        if let Some(waker) = lock(&self.waker).take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            if self.pending.swap(false, Ordering::SeqCst) {
+                let _ = lock(&self.waker).take();
+                return Poll::Ready(());
+            }
+            *lock(&self.waker) = Some(cx.waker().clone());
+            if self.pending.swap(false, Ordering::SeqCst) {
+                let _ = lock(&self.waker).take();
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
 /// Cloneable registry owning configured daemons and their active `Handle`s.
 #[derive(Clone)]
 pub struct DaemonManager {
     inner: Arc<Mutex<ManagerInner>>,
+    switch_signal: Arc<SwitchSignal>,
 }
 
 impl DaemonManager {
@@ -170,10 +237,11 @@ impl DaemonManager {
                 handles,
                 active,
                 config_path,
-                warning,
+                warning: warning.clone(),
                 default_size: (cols, rows),
                 switch_request: None,
             })),
+            switch_signal: Arc::new(SwitchSignal::new()),
         }
     }
 
@@ -201,6 +269,7 @@ impl DaemonManager {
                 default_size: (80, 24),
                 switch_request: None,
             })),
+            switch_signal: Arc::new(SwitchSignal::new()),
         }
     }
 
@@ -252,6 +321,18 @@ impl DaemonManager {
         let mut inner = lock(&self.inner);
         if inner.entries.iter().any(|e| &e.id == id) {
             inner.switch_request = Some(id.clone());
+            drop(inner);
+            self.switch_signal.notify();
+        }
+    }
+
+    /// Waits immediately until a daemon switch request is queued and returns `(id, handle)`.
+    pub async fn wait_switch(&self) -> (DaemonId, Handle) {
+        loop {
+            if let Some(next) = self.take_switch_request() {
+                return next;
+            }
+            self.switch_signal.wait().await;
         }
     }
 
@@ -272,16 +353,28 @@ impl DaemonManager {
             return;
         };
         let (cols, rows) = inner.default_size;
+        log_event(&format!(
+            "daemon connect id={} name={:?} kind={}",
+            entry.id,
+            entry.name,
+            entry.transport.kind_label()
+        ));
         let handle = Handle::start_transport(entry.transport, cols, rows);
         inner.handles.insert(id.clone(), handle);
-        if inner.active == *id {
+        let wake = inner.active == *id;
+        if wake {
             inner.switch_request = Some(id.clone());
+        }
+        drop(inner);
+        if wake {
+            self.switch_signal.notify();
         }
     }
 
     pub fn disconnect(&self, id: &DaemonId) {
         let handle = lock(&self.inner).handles.remove(id);
         if let Some(handle) = handle {
+            log_event(&format!("daemon disconnect id={id}"));
             handle.disconnect();
         }
     }
@@ -330,8 +423,13 @@ impl DaemonManager {
             let (cols, rows) = inner.default_size;
             let handle = Handle::start_transport(entry.transport, cols, rows);
             inner.handles.insert(entry.id.clone(), handle);
-            if inner.active == entry.id {
+            let wake = inner.active == entry.id;
+            if wake {
                 inner.switch_request = Some(entry.id);
+            }
+            drop(inner);
+            if wake {
+                self.switch_signal.notify();
             }
         }
         Ok(())
@@ -355,13 +453,19 @@ impl DaemonManager {
         if let Some(old) = inner.handles.remove(id) {
             old.disconnect();
         }
+        let mut wake = false;
         if inner.active == *id
             && let Some(first) = inner.entries.first()
         {
             inner.active = first.id.clone();
             if inner.handles.contains_key(&inner.active) {
                 inner.switch_request = Some(inner.active.clone());
+                wake = true;
             }
+        }
+        drop(inner);
+        if wake {
+            self.switch_signal.notify();
         }
         Ok(())
     }
@@ -489,8 +593,11 @@ pub fn validate_entry(entry: &DaemonEntry) -> Result<(), DaemonConfigError> {
     if entry.transport.daemon_path().trim().is_empty() {
         return Err(DaemonConfigError::EmptyDaemonPath);
     }
-    if let DaemonTransport::Ssh { host, .. } = &entry.transport {
+    if let DaemonTransport::Ssh { host, wsl_distro, .. } = &entry.transport {
         validate_ssh_host(host)?;
+        if let Some(distro) = wsl_distro.as_deref().filter(|d| !d.is_empty()) {
+            validate_ssh_host(distro)?;
+        }
     }
     Ok(())
 }
@@ -562,6 +669,8 @@ mod tests {
                     name: "Desarrollo".to_owned(),
                     transport: DaemonTransport::Ssh {
                         host: "des-srv".to_owned(),
+                        wsl_distro: Some("Debian".to_owned()),
+                        via_wsl: true,
                         daemon_path: "trm-daemon".to_owned(),
                         socket: Some("/run/user/1000/trm.sock".to_owned()),
                     },
@@ -613,6 +722,8 @@ mod tests {
                 name: "Bad".to_owned(),
                 transport: DaemonTransport::Ssh {
                     host: "-oProxyCommand=id".to_owned(),
+                    wsl_distro: None,
+                    via_wsl: false,
                     daemon_path: "trm-daemon".to_owned(),
                     socket: None,
                 },
@@ -655,6 +766,8 @@ mod tests {
             name: "Desarrollo".to_owned(),
             transport: DaemonTransport::Ssh {
                 host: "des".to_owned(),
+                wsl_distro: None,
+                via_wsl: false,
                 daemon_path: "trm-daemon".to_owned(),
                 socket: None,
             },
@@ -663,5 +776,60 @@ mod tests {
         assert_eq!(slug_for_name("Desarrollo", &existing).as_str(), "desarrollo-2");
         assert_eq!(slug_for_name("Pre Prod!", &existing).as_str(), "pre-prod");
         assert_eq!(slug_for_name("   ", &existing).as_str(), "daemon");
+    }
+
+    #[test]
+    fn switch_request_updates_active_daemon_immediately() {
+        let first = DaemonEntry {
+            id: DaemonId("workstation".to_owned()),
+            name: "Workstation".to_owned(),
+            transport: DaemonTransport::Wsl {
+                distro: None,
+                daemon_path: "trm-daemon".to_owned(),
+                socket: None,
+            },
+            auto_connect: false,
+        };
+        let second = DaemonEntry {
+            id: DaemonId("desarrollo".to_owned()),
+            name: "Desarrollo".to_owned(),
+            transport: DaemonTransport::Ssh {
+                host: "srv-des".to_owned(),
+                wsl_distro: Some("Debian".to_owned()),
+                via_wsl: true,
+                daemon_path: "/usr/local/bin/trm-daemon".to_owned(),
+                socket: None,
+            },
+            auto_connect: false,
+        };
+        let manager = DaemonManager {
+            inner: Arc::new(Mutex::new(ManagerInner {
+                entries: vec![first, second],
+                handles: HashMap::from([
+                    (
+                        DaemonId("workstation".to_owned()),
+                        Handle::disconnected_for_test(),
+                    ),
+                    (
+                        DaemonId("desarrollo".to_owned()),
+                        Handle::disconnected_for_test(),
+                    ),
+                ]),
+                active: DaemonId("workstation".to_owned()),
+                config_path: None,
+                warning: None,
+                default_size: (80, 24),
+                switch_request: None,
+            })),
+            switch_signal: Arc::new(SwitchSignal::new()),
+        };
+
+        manager.request_switch(&DaemonId("desarrollo".to_owned()));
+        let switched = manager.take_switch_request();
+        assert!(switched.is_some());
+        if let Some((id, _)) = switched {
+            assert_eq!(id.as_str(), "desarrollo");
+        }
+        assert_eq!(manager.active_id().as_str(), "desarrollo");
     }
 }

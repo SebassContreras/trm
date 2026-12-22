@@ -237,6 +237,10 @@ impl TerminalView {
     fn switch_to_daemon(&mut self, handle: Handle, window: &mut Window, cx: &mut Context<Self>) {
         self.handle = handle.clone();
         let daemon_name = self.daemons.active_name();
+        daemons::log_event(&format!(
+            "switch active daemon id={} name={daemon_name:?}",
+            self.daemons.active_id()
+        ));
         self._watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
         self.workbench.set_handle(handle.clone(), cx);
         self.workbench.cron_global.update(cx, |panel, cx| {
@@ -255,19 +259,17 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(warning) = daemons.warning() {
+            daemons::log_event(&format!("daemons config warning: {warning}"));
+        }
         // Wake GPUI immediately when the active daemon mutates its model.
         let watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
 
-        // Drain daemon switch requests from ProjectsPanel / DaemonsPanel promptly.
+        // Drain daemon switch requests immediately (zero polling delay / no stale ProjectId race).
         let switch_daemons = daemons.clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let Some((_, next_handle)) = switch_daemons.take_switch_request() else {
-                    continue;
-                };
+                let (_, next_handle) = switch_daemons.wait_switch().await;
                 let ok = this.update_in(cx, |view, window, cx| {
                     view.switch_to_daemon(next_handle, window, cx);
                 });

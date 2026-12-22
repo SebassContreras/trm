@@ -188,6 +188,14 @@ impl PaneView {
     }
 }
 
+/// Result of `BrowseDirs` for the remote folder picker in `ProjectsPanel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDirs {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<String>,
+}
+
 pub struct Model {
     pub status: Status,
     /// The last non-fatal problem the daemon reported.
@@ -247,6 +255,8 @@ pub struct Model {
     pub global_template: Option<WorkspaceTemplate>,
     /// Whether adding a new project folder automatically applies `global_template`.
     pub apply_global_template_on_add: bool,
+    /// Last directory listing returned by `BrowseDirs` for adding a remote project.
+    pub remote_dirs: Option<RemoteDirs>,
     /// Pending project root waiting for `ProjectCreated` to auto-apply the global template.
     pending_template_for_root: Option<String>,
     /// Command and optional worktree cwd waiting for `TabCreated` when launching with no open tabs.
@@ -314,6 +324,7 @@ impl Model {
             apply_global_template_on_add: false,
             pending_template_for_root: None,
             pending_launch: None,
+            remote_dirs: None,
         }
     }
 
@@ -958,6 +969,11 @@ impl Handle {
             .post(ClientMessage::DeleteProjectFolder { project });
     }
 
+    /// Lists subdirectories of an absolute host path (`None` = daemon `$HOME`) for adding a project.
+    pub fn browse_dirs(&self, path: Option<String>) {
+        self.shared.post(ClientMessage::BrowseDirs { path });
+    }
+
     pub fn resolve_windows_path(&self, path: String) {
         self.shared.post(ClientMessage::ResolveWindowsPath { path });
     }
@@ -1550,6 +1566,7 @@ impl Shared {
     }
 
     fn fail(&self, message: String) {
+        crate::daemons::log_event(&format!("daemon error: {message}"));
         lock(&self.model).status = Status::Failed(message);
         self.touch(DirtyFlags::ALL);
     }
@@ -1570,11 +1587,19 @@ impl Shared {
             ),
             DaemonTransport::Ssh {
                 host,
+                wsl_distro,
+                via_wsl,
                 daemon_path,
                 socket,
             } => (
                 "ssh",
-                StdioTransport::spawn_ssh(host, daemon_path, socket.as_deref()),
+                StdioTransport::spawn_ssh(
+                    host,
+                    wsl_distro.as_deref(),
+                    *via_wsl,
+                    daemon_path,
+                    socket.as_deref(),
+                ),
             ),
         };
         let transport = match spawned {
@@ -2048,6 +2073,7 @@ impl Shared {
                 DirtyFlags::GIT
             }
             ServerMessage::Error(e) => {
+                crate::daemons::log_event(&format!("rpc error: {e}"));
                 let mut model = lock(&self.model);
                 model.git_fetching = false;
                 // The tab was closed by someone else while the user was being asked.
@@ -2104,6 +2130,18 @@ impl Shared {
                     .cron_logs
                     .insert(run, (content, total_size));
                 DirtyFlags::CRON
+            }
+            ServerMessage::DirsListed {
+                path,
+                parent,
+                entries,
+            } => {
+                lock(&self.model).remote_dirs = Some(RemoteDirs {
+                    path,
+                    parent,
+                    entries,
+                });
+                DirtyFlags::CHROME
             }
             ServerMessage::CronArtifactPathResolved { windows_path, .. } => {
                 open_windows_path(&windows_path);
