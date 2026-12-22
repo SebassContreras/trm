@@ -6,12 +6,23 @@
 //! their terminal UIs print. They live in one place so they are cheap to adjust, and
 //! [`classify`] is covered by unit tests.
 
-use std::{path::Path, time::{Duration, Instant}};
+use std::{
+    fs::File,
+    io::{Read as _, Seek as _, SeekFrom},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
 
 use trm_proto::{AgentKind, AgentStatus, AgentStatusLine};
 
 /// How long the screen heuristic must contradict a hook state before correcting it.
 const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
+
+/// Minimum interval between read-only disk metadata polls for the same foreground agent PID.
+const NATIVE_META_POLL: Duration = Duration::from_secs(2);
+
+/// Maximum tail slice read from a Claude session JSONL transcript on each change.
+const CLAUDE_JSONL_TAIL_BYTES: u64 = 128 * 1024;
 
 /// Programs that run an agent script, as in `node /usr/lib/claude`.
 const LAUNCHERS: &[&str] = &[
@@ -168,6 +179,645 @@ pub fn parse_status_line_from_screen(screen: &[String]) -> Option<AgentStatusLin
     }
 
     (info.model.is_some() || info.repo.is_some() || info.branch.is_some()).then_some(info)
+}
+
+/// Normalizes a reasoning effort string to its canonical lowercase token.
+fn normalize_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "extra high" | "extra-high" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Strips a trailing ` (Low|Medium|High|XHigh|Max)` suffix from a model display name.
+fn strip_effort_suffix(model: &str) -> Option<(&str, &'static str)> {
+    let trimmed = model.trim();
+    let open = trimmed.rfind(" (")?;
+    let rest = trimmed.get(open + 2..)?;
+    let inner = rest.strip_suffix(')')?;
+    let effort = normalize_effort(inner)?;
+    let name = trimmed[..open].trim();
+    (!name.is_empty()).then_some((name, effort))
+}
+
+fn strip_leading_block_glyphs(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || ('\u{2580}'..='\u{259F}').contains(&c))
+        .trim_end()
+}
+
+/// Formats a raw Claude model identifier (e.g. `claude-opus-5-6`, `claude-haiku-4-5-20251001`)
+/// into a concise human-readable display name (`Opus 5.6`, `Haiku 4.5`).
+pub fn format_claude_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (core, bracket_suffix) = match trimmed.find('[') {
+        Some(idx) if trimmed.ends_with(']') => (trimmed[..idx].trim_end_matches('-'), Some(&trimmed[idx..])),
+        _ => (trimmed, None),
+    };
+
+    let lower = core.to_ascii_lowercase();
+    let alias = match lower.as_str() {
+        "opus" => Some("Opus"),
+        "sonnet" => Some("Sonnet"),
+        "haiku" => Some("Haiku"),
+        _ => None,
+    };
+    if let Some(name) = alias {
+        return match bracket_suffix {
+            Some(s) => format!("{name} {s}"),
+            None => name.to_owned(),
+        };
+    }
+
+    let Some(rest) = lower.strip_prefix("claude-") else {
+        return trimmed.to_owned();
+    };
+    let mut parts: Vec<&str> = rest.split('-').filter(|p| !p.is_empty()).collect();
+    if parts
+        .last()
+        .is_some_and(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        parts.pop();
+    }
+
+    let family_title = |s: &str| -> Option<&'static str> {
+        match s {
+            "opus" => Some("Opus"),
+            "sonnet" => Some("Sonnet"),
+            "haiku" => Some("Haiku"),
+            _ => None,
+        }
+    };
+
+    let formatted = match parts.as_slice() {
+        // claude-opus-5-6, claude-sonnet-4-6, claude-haiku-4-5
+        [fam, major, minor]
+            if family_title(fam).is_some()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && minor.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{} {major}.{minor}", family_title(fam).unwrap_or(fam))
+        }
+        // claude-opus-4
+        [fam, major]
+            if family_title(fam).is_some() && major.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{} {major}", family_title(fam).unwrap_or(fam))
+        }
+        // claude-3-5-sonnet, claude-3-7-sonnet
+        [major, minor, fam]
+            if family_title(fam).is_some()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && minor.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{} {major}.{minor}", family_title(fam).unwrap_or(fam))
+        }
+        // claude-3-opus
+        [major, fam]
+            if family_title(fam).is_some() && major.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{} {major}", family_title(fam).unwrap_or(fam))
+        }
+        _ => return trimmed.to_owned(),
+    };
+
+    match bracket_suffix {
+        Some(s) => format!("{formatted} {s}"),
+        None => formatted,
+    }
+}
+
+/// Passively parses an agent's native terminal UI (startup banner, native footer, mode line,
+/// or legacy `statusline.sh` output) without requiring any custom `statusLine` configuration.
+pub fn parse_native_screen(kind: AgentKind, screen: &[String]) -> Option<AgentStatusLine> {
+    if let Some(legacy) = parse_status_line_from_screen(screen) {
+        return Some(legacy);
+    }
+    match kind {
+        AgentKind::Claude => parse_claude_native_screen(screen),
+        AgentKind::Agy => parse_agy_native_screen(screen),
+    }
+}
+
+fn parse_claude_native_screen(screen: &[String]) -> Option<AgentStatusLine> {
+    let mut info = AgentStatusLine::default();
+
+    // 1. Startup banner: `▝▜██████▀  Opus 5.6 with medium effort · Claude Team`
+    for line in screen {
+        let stripped = strip_leading_block_glyphs(line);
+        let Some((left, right)) = stripped.split_once('·') else {
+            continue;
+        };
+        let left = left.trim();
+        let right_lower = right.to_ascii_lowercase();
+        if !(right_lower.contains("claude")
+            || right_lower.contains("api")
+            || right_lower.contains("bedrock")
+            || right_lower.contains("vertex")
+            || right_lower.contains("foundry"))
+        {
+            continue;
+        }
+        if let Some((model_part, effort_part)) = parse_model_with_effort(left) {
+            info.model = Some(model_part.to_owned());
+            info.effort = Some(effort_part.to_owned());
+            break;
+        }
+        if is_claude_model_prefix(left) {
+            info.model = Some(left.to_owned());
+            break;
+        }
+    }
+
+    // 2. Native bottom mode line (`plan mode on`, `accept edits on`, `auto mode on`).
+    for line in screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+    {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("plan mode on") {
+            info.cycle_mode = Some("plan".to_owned());
+            break;
+        } else if lower.contains("accept edits on") {
+            info.cycle_mode = Some("accept-edits".to_owned());
+            break;
+        } else if lower.contains("auto mode on") {
+            info.cycle_mode = Some("auto".to_owned());
+            break;
+        }
+    }
+
+    has_any_telemetry(&info).then_some(info)
+}
+
+fn parse_model_with_effort(s: &str) -> Option<(&str, &'static str)> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.rfind(" with ")?;
+    let after = s[idx + " with ".len()..].trim();
+    let effort_raw = after
+        .strip_suffix(" effort")
+        .or_else(|| after.strip_suffix(" Effort"))?
+        .trim();
+    let effort = normalize_effort(effort_raw)?;
+    let model = s[..idx].trim();
+    (!model.is_empty()).then_some((model, effort))
+}
+
+fn is_claude_model_prefix(s: &str) -> bool {
+    let first = s.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "opus" | "sonnet" | "haiku" | "claude"
+    )
+}
+
+fn parse_agy_native_screen(screen: &[String]) -> Option<AgentStatusLine> {
+    let mut info = AgentStatusLine::default();
+
+    // 1. Native live bottom footer:
+    //    `? for shortcuts                                accept-edits · Gemini Neon · high`
+    for line in screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+    {
+        if !line.contains('·') {
+            continue;
+        }
+        let candidate = line
+            .rsplit("  ")
+            .find(|seg| seg.contains('·'))
+            .unwrap_or(line)
+            .trim();
+        let parts: Vec<&str> = candidate
+            .split('·')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            continue;
+        }
+        let Some(effort) = normalize_effort(parts[parts.len() - 1]) else {
+            continue;
+        };
+        let raw_model = parts[parts.len() - 2];
+        let model = strip_effort_suffix(raw_model)
+            .map(|(m, _)| m)
+            .unwrap_or(raw_model);
+        if model.is_empty() {
+            continue;
+        }
+        info.model = Some(model.to_owned());
+        info.effort = Some(effort.to_owned());
+        if parts.len() == 3 && !parts[0].contains("shortcuts") {
+            info.cycle_mode = Some(parts[0].to_owned());
+        }
+        return Some(info);
+    }
+
+    // 2. Native startup banner (shown even if `--settings` hides the footer):
+    //    `Antigravity CLI 1.6.2` followed within a few lines by `Gemini Hydrogen (Medium)`.
+    if let Some(banner_idx) = screen.iter().position(|l| l.contains("Antigravity CLI")) {
+        for line in screen.iter().skip(banner_idx + 1).take(5) {
+            let stripped = strip_leading_block_glyphs(line);
+            if let Some((model, effort)) = strip_effort_suffix(stripped) {
+                info.model = Some(model.to_owned());
+                info.effort = Some(effort.to_owned());
+                break;
+            }
+        }
+    }
+
+    has_any_telemetry(&info).then_some(info)
+}
+
+fn has_any_telemetry(info: &AgentStatusLine) -> bool {
+    info.model.is_some()
+        || info.effort.is_some()
+        || info.cycle_mode.is_some()
+        || info.repo.is_some()
+        || info.branch.is_some()
+}
+
+/// Cached read-only metadata observed from agent state files on disk, avoiding repeated I/O.
+#[derive(Debug, Default)]
+pub struct NativeMetaCache {
+    last_pid: Option<i32>,
+    last_checked: Option<Instant>,
+    jsonl_path: Option<PathBuf>,
+    jsonl_len: u64,
+    jsonl_modified: Option<SystemTime>,
+    jsonl_meta: Option<(Option<String>, Option<String>)>,
+    last_result: Option<NativeDiskMeta>,
+}
+
+/// Result of a read-only disk/cmdline metadata check for a running agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeDiskMeta {
+    pub info: AgentStatusLine,
+    /// True when `info` came from a live per-session transcript (e.g. Claude JSONL), which
+    /// should supersede an older startup banner after a mid-session `/model` or `/effort` change.
+    pub from_live_session: bool,
+}
+
+impl NativeMetaCache {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Reads agent model/effort metadata directly from read-only local state files and `/proc`
+/// cmdline flags, throttled per PID so PTY polling never stalls on disk I/O.
+pub fn read_native_meta(
+    kind: AgentKind,
+    pid: i32,
+    cmdline: &[u8],
+    home: Option<&Path>,
+    cache: &mut NativeMetaCache,
+) -> Option<NativeDiskMeta> {
+    let same_pid = cache.last_pid == Some(pid);
+    if same_pid
+        && cache
+            .last_checked
+            .is_some_and(|t| t.elapsed() < NATIVE_META_POLL)
+    {
+        return cache.last_result.clone();
+    }
+    if !same_pid {
+        cache.reset();
+        cache.last_pid = Some(pid);
+    }
+    cache.last_checked = Some(Instant::now());
+
+    let result = match kind {
+        AgentKind::Claude => read_claude_native_meta(home, pid, cmdline, cache),
+        AgentKind::Agy => read_agy_native_meta(home, cmdline),
+    };
+    cache.last_result = result.clone();
+    result
+}
+
+fn encode_claude_project_dir(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn read_claude_native_meta(
+    home: Option<&Path>,
+    pid: i32,
+    cmdline: &[u8],
+    cache: &mut NativeMetaCache,
+) -> Option<NativeDiskMeta> {
+    let mut info = AgentStatusLine::default();
+    let mut from_live_session = false;
+
+    // 1. Live per-PID session transcript (`~/.claude/sessions/<pid>.json` -> `.jsonl`).
+    if let Some(home) = home
+        && let Some((model, effort)) = read_claude_session_jsonl(home, pid, cache)
+        && (model.is_some() || effort.is_some())
+    {
+        info.model = model;
+        info.effort = effort;
+        from_live_session = true;
+    }
+
+    // 2. CLI flags (`--model`, `--effort`) for anything still missing.
+    let (flag_model, flag_effort) = parse_cmdline_model_effort(cmdline);
+    if info.model.is_none()
+        && let Some(raw) = flag_model
+    {
+        let formatted = format_claude_model_id(&raw);
+        if !formatted.is_empty() {
+            info.model = Some(formatted);
+        }
+    }
+    if info.effort.is_none() {
+        info.effort = flag_effort;
+    }
+
+    // 3. Read-only `~/.claude/settings.json` fallback (`model`, `effortLevel`).
+    if (info.model.is_none() || info.effort.is_none())
+        && let Some(home) = home
+        && let Ok(raw) = std::fs::read_to_string(home.join(".claude/settings.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if info.model.is_none()
+            && let Some(m) = val.get("model").and_then(serde_json::Value::as_str)
+        {
+            let formatted = format_claude_model_id(m);
+            if !formatted.is_empty() {
+                info.model = Some(formatted);
+            }
+        }
+        if info.effort.is_none()
+            && let Some(e) = val
+                .get("effortLevel")
+                .and_then(serde_json::Value::as_str)
+                .and_then(normalize_effort)
+        {
+            info.effort = Some(e.to_owned());
+        }
+    }
+
+    has_any_telemetry(&info).then_some(NativeDiskMeta {
+        info,
+        from_live_session,
+    })
+}
+
+fn read_claude_session_jsonl(
+    home: &Path,
+    pid: i32,
+    cache: &mut NativeMetaCache,
+) -> Option<(Option<String>, Option<String>)> {
+    let session_file = home.join(format!(".claude/sessions/{pid}.json"));
+    let raw = std::fs::read_to_string(&session_file).ok()?;
+    let session_val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let session_id = session_val.get("sessionId")?.as_str()?;
+    let cwd = session_val.get("cwd")?.as_str()?;
+    if session_id.is_empty() || cwd.is_empty() {
+        return None;
+    }
+
+    let encoded = encode_claude_project_dir(cwd);
+    let jsonl_path = home
+        .join(".claude/projects")
+        .join(encoded)
+        .join(format!("{session_id}.jsonl"));
+    let meta = std::fs::metadata(&jsonl_path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+
+    if cache.jsonl_path.as_ref() == Some(&jsonl_path)
+        && cache.jsonl_len == len
+        && cache.jsonl_modified == modified
+    {
+        return cache.jsonl_meta.clone();
+    }
+
+    let parsed = parse_claude_jsonl_tail(&jsonl_path, len);
+    cache.jsonl_path = Some(jsonl_path);
+    cache.jsonl_len = len;
+    cache.jsonl_modified = modified;
+    cache.jsonl_meta = parsed.clone();
+    parsed
+}
+
+fn parse_claude_jsonl_tail(path: &Path, len: u64) -> Option<(Option<String>, Option<String>)> {
+    let mut file = File::open(path).ok()?;
+    let start = len.saturating_sub(CLAUDE_JSONL_TAIL_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if model.is_none() {
+            let raw_model = val
+                .get("message")
+                .and_then(|m| m.get("model"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| val.get("requestedModel").and_then(serde_json::Value::as_str));
+            if let Some(m) = raw_model {
+                let formatted = format_claude_model_id(m);
+                if !formatted.is_empty() {
+                    model = Some(formatted);
+                }
+            }
+        }
+        if effort.is_none() {
+            let raw_effort = val
+                .get("perTurnEffort")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| val.get("effort").and_then(serde_json::Value::as_str))
+                .or_else(|| {
+                    val.get("output_config")
+                        .and_then(|c| c.get("effort"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    val.get("message")
+                        .and_then(|m| m.get("output_config"))
+                        .and_then(|c| c.get("effort"))
+                        .and_then(serde_json::Value::as_str)
+                });
+            if let Some(e) = raw_effort.and_then(normalize_effort) {
+                effort = Some(e.to_owned());
+            }
+        }
+        if model.is_some() && effort.is_some() {
+            break;
+        }
+    }
+
+    (model.is_some() || effort.is_some()).then_some((model, effort))
+}
+
+fn read_agy_native_meta(home: Option<&Path>, cmdline: &[u8]) -> Option<NativeDiskMeta> {
+    let mut info = AgentStatusLine::default();
+    let (flag_model, flag_effort) = parse_cmdline_model_effort(cmdline);
+    if let Some(raw) = flag_model {
+        apply_agy_model_string(&mut info, &raw);
+    }
+    if info.effort.is_none() {
+        info.effort = flag_effort;
+    }
+
+    if (info.model.is_none() || info.effort.is_none())
+        && let Some(home) = home
+        && let Ok(raw) = std::fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(m) = val.get("model").and_then(serde_json::Value::as_str)
+    {
+        apply_agy_model_string(&mut info, m);
+    }
+
+    has_any_telemetry(&info).then_some(NativeDiskMeta {
+        info,
+        from_live_session: false,
+    })
+}
+
+fn apply_agy_model_string(info: &mut AgentStatusLine, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((model, effort)) = strip_effort_suffix(trimmed) {
+        if info.model.is_none() {
+            info.model = Some(model.to_owned());
+        }
+        if info.effort.is_none() {
+            info.effort = Some(effort.to_owned());
+        }
+    } else if info.model.is_none() {
+        info.model = Some(trimmed.to_owned());
+    }
+}
+
+fn parse_cmdline_model_effort(cmdline: &[u8]) -> (Option<String>, Option<String>) {
+    let args: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let mut model = None;
+    let mut effort = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix("--model=") {
+            if !val.trim().is_empty() {
+                model = Some(val.trim().to_owned());
+            }
+        } else if (arg == "--model" || arg == "-m") && i + 1 < args.len() {
+            i += 1;
+            if !args[i].trim().is_empty() {
+                model = Some(args[i].trim().to_owned());
+            }
+        } else if let Some(val) = arg.strip_prefix("--effort=") {
+            if let Some(e) = normalize_effort(val) {
+                effort = Some(e.to_owned());
+            }
+        } else if arg == "--effort" && i + 1 < args.len() {
+            i += 1;
+            if let Some(e) = normalize_effort(&args[i]) {
+                effort = Some(e.to_owned());
+            }
+        }
+        i += 1;
+    }
+    (model, effort)
+}
+
+/// Combines passive screen telemetry, read-only disk/cmdline metadata, and previously known
+/// state so scrolling a startup banner off screen never wipes out model or effort, while
+/// live session updates (e.g. Claude JSONL or AGY native footer) supersede older readings.
+pub fn merge_native_status_line(
+    existing: Option<&AgentStatusLine>,
+    screen: Option<AgentStatusLine>,
+    disk: Option<NativeDiskMeta>,
+) -> Option<AgentStatusLine> {
+    let (disk_info, disk_live) = match disk {
+        Some(d) => (Some(d.info), d.from_live_session),
+        None => (None, false),
+    };
+    let screen_ref = screen.as_ref();
+    let disk_ref = disk_info.as_ref();
+
+    let pick = |get: fn(&AgentStatusLine) -> Option<&String>| -> Option<String> {
+        if disk_live {
+            disk_ref
+                .and_then(get)
+                .or_else(|| screen_ref.and_then(get))
+                .or_else(|| existing.and_then(get))
+                .cloned()
+        } else {
+            screen_ref
+                .and_then(get)
+                .or_else(|| existing.and_then(get))
+                .or_else(|| disk_ref.and_then(get))
+                .cloned()
+        }
+    };
+
+    let mut merged = existing.cloned().unwrap_or_default();
+    if let Some(sc) = screen_ref {
+        if sc.context_pct.is_some() {
+            merged.context_pct = sc.context_pct;
+        }
+        if sc.repo.is_some() {
+            merged.repo = sc.repo.clone();
+        }
+        if sc.worktree.is_some() {
+            merged.worktree = sc.worktree.clone();
+        }
+        if sc.branch.is_some() {
+            merged.branch = sc.branch.clone();
+            merged.dirty = sc.dirty;
+            merged.has_upstream = sc.has_upstream;
+            merged.ahead = sc.ahead;
+            merged.behind = sc.behind;
+            merged.stash = sc.stash;
+        }
+    }
+
+    merged.model = pick(|s| s.model.as_ref());
+    merged.effort = pick(|s| s.effort.as_ref());
+    merged.cycle_mode = screen_ref
+        .and_then(|s| s.cycle_mode.as_ref())
+        .or_else(|| existing.and_then(|s| s.cycle_mode.as_ref()))
+        .cloned();
+
+    has_any_telemetry(&merged).then_some(merged)
 }
 
 /// Maps a Claude Code hook event name to an agent status.
@@ -433,5 +1083,211 @@ mod tests {
         assert!(!parsed.dirty);
         assert!(!parsed.has_upstream);
         assert_eq!(parsed.cycle_mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn formats_claude_model_ids() {
+        assert_eq!(format_claude_model_id("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(format_claude_model_id("claude-sonnet-4-6"), "Sonnet 4.6");
+        assert_eq!(
+            format_claude_model_id("claude-haiku-4-5-20251001"),
+            "Haiku 4.5"
+        );
+        assert_eq!(
+            format_claude_model_id("claude-3-5-sonnet-20241022"),
+            "Sonnet 3.5"
+        );
+        assert_eq!(
+            format_claude_model_id("claude-opus-4-6[1m]"),
+            "Opus 4.6 [1m]"
+        );
+        assert_eq!(format_claude_model_id("opus"), "Opus");
+    }
+
+    #[test]
+    fn parses_claude_native_banner_and_mode_without_statusline() -> Result<(), String> {
+        let lines = screen(
+            " ▐▛███▛█   Claude Code v2.1.355\n\
+             ▝▜██████▀  Opus 5.6 with medium effort · Claude Team\n\
+             \x20▝▝   ▝▝   ~/code/trm\n\
+             ❯ Try \"write a test\"\n\
+             \x20 ⏵⏵ auto mode on (shift+tab to cycle)",
+        );
+        let parsed = parse_native_screen(AgentKind::Claude, &lines)
+            .ok_or("should parse Claude banner")?;
+        assert_eq!(parsed.model.as_deref(), Some("Opus 5.6"));
+        assert_eq!(parsed.effort.as_deref(), Some("medium"));
+        assert_eq!(parsed.cycle_mode.as_deref(), Some("auto"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_agy_native_footer_and_banner_without_statusline() -> Result<(), String> {
+        let footer_lines = screen(
+            "────────────────────────────────────────\n\
+             > Accept-edits mode: file edits auto-approved\n\
+             ────────────────────────────────────────\n\
+             ? for shortcuts                                accept-edits · Gemini Neon · high",
+        );
+        let parsed = parse_native_screen(AgentKind::Agy, &footer_lines)
+            .ok_or("should parse AGY footer")?;
+        assert_eq!(parsed.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert_eq!(parsed.cycle_mode.as_deref(), Some("accept-edits"));
+
+        let banner_only = screen(
+            "      ▄▀▀▄        Antigravity CLI 1.6.2\n\
+             \x20    ▀▀▀▀▀▀       user@example.com (Google AI Pro)\n\
+             \x20    ▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)\n\
+             \x20  ▄▀▀    ▀▀▄     ~/code/trm",
+        );
+        let parsed = parse_native_screen(AgentKind::Agy, &banner_only)
+            .ok_or("should parse AGY banner")?;
+        assert_eq!(parsed.model.as_deref(), Some("Gemini Hydrogen"));
+        assert_eq!(parsed.effort.as_deref(), Some("medium"));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_claude_live_session_jsonl_and_updates_on_model_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let pid = 42424;
+        let cwd = "/home/user/code/trm";
+        let session_id = "sess-1234";
+
+        let sessions_dir = home.path().join(".claude/sessions");
+        std::fs::create_dir_all(&sessions_dir)?;
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{session_id}","cwd":"{cwd}"}}"#),
+        )?;
+
+        let proj_dir = home.path().join(".claude/projects/-home-user-code-trm");
+        std::fs::create_dir_all(&proj_dir)?;
+        let jsonl = proj_dir.join(format!("{session_id}.jsonl"));
+        std::fs::write(
+            &jsonl,
+            r#"{"type":"assistant","effort":"medium","message":{"model":"claude-opus-5-6"}}"#,
+        )?;
+
+        let mut cache = NativeMetaCache::default();
+        let first = read_native_meta(
+            AgentKind::Claude,
+            pid,
+            b"claude\0",
+            Some(home.path()),
+            &mut cache,
+        )
+        .ok_or("first read")?;
+        assert!(first.from_live_session);
+        assert_eq!(first.info.model.as_deref(), Some("Opus 5.6"));
+        assert_eq!(first.info.effort.as_deref(), Some("medium"));
+
+        // Append a turn with a new model and effort, and force a fresh check by clearing timer.
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"type":"assistant","effort":"medium","message":{"model":"claude-opus-5-6"}}"#,
+                "\n",
+                r#"{"type":"api-request-blob","requestedModel":"claude-sonnet-4-6","output_config":{"effort":"high"}}"#,
+                "\n"
+            ),
+        )?;
+        cache.last_checked = None;
+
+        let second = read_native_meta(
+            AgentKind::Claude,
+            pid,
+            b"claude\0",
+            Some(home.path()),
+            &mut cache,
+        )
+        .ok_or("second read")?;
+        assert!(second.from_live_session);
+        assert_eq!(second.info.model.as_deref(), Some("Sonnet 4.6"));
+        assert_eq!(second.info.effort.as_deref(), Some("high"));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_agy_settings_fallback_and_cmdline_flags() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let agy_dir = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy_dir)?;
+        std::fs::write(
+            agy_dir.join("settings.json"),
+            r#"{"model":"Gemini Neon (High)"}"#,
+        )?;
+
+        let mut cache = NativeMetaCache::default();
+        let meta = read_native_meta(
+            AgentKind::Agy,
+            100,
+            b"agy\0",
+            Some(home.path()),
+            &mut cache,
+        )
+        .ok_or("agy settings fallback")?;
+        assert!(!meta.from_live_session);
+        assert_eq!(meta.info.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(meta.info.effort.as_deref(), Some("high"));
+
+        let mut cache2 = NativeMetaCache::default();
+        let flag_meta = read_native_meta(
+            AgentKind::Agy,
+            101,
+            b"agy\0--model\0Gemini Hydrogen (Low)\0",
+            Some(home.path()),
+            &mut cache2,
+        )
+        .ok_or("agy flag override")?;
+        assert_eq!(flag_meta.info.model.as_deref(), Some("Gemini Hydrogen"));
+        assert_eq!(flag_meta.info.effort.as_deref(), Some("low"));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_preserves_banner_across_scroll_and_prefers_live_session() -> Result<(), String> {
+        let banner = AgentStatusLine {
+            model: Some("Opus 5.6".to_owned()),
+            effort: Some("medium".to_owned()),
+            ..AgentStatusLine::default()
+        };
+        let settings_fallback = NativeDiskMeta {
+            info: AgentStatusLine {
+                model: Some("Opus".to_owned()),
+                ..AgentStatusLine::default()
+            },
+            from_live_session: false,
+        };
+
+        // Banner beats generic settings fallback.
+        let initial = merge_native_status_line(None, Some(banner), Some(settings_fallback.clone()))
+            .ok_or("initial")?;
+        assert_eq!(initial.model.as_deref(), Some("Opus 5.6"));
+        assert_eq!(initial.effort.as_deref(), Some("medium"));
+
+        // After scrolling banner off screen, existing model+effort stay intact.
+        let scrolled =
+            merge_native_status_line(Some(&initial), None, Some(settings_fallback))
+                .ok_or("keep")?;
+        assert_eq!(scrolled.model.as_deref(), Some("Opus 5.6"));
+        assert_eq!(scrolled.effort.as_deref(), Some("medium"));
+
+        // Live session JSONL supersedes the old banner.
+        let live = NativeDiskMeta {
+            info: AgentStatusLine {
+                model: Some("Sonnet 4.6".to_owned()),
+                effort: Some("high".to_owned()),
+                ..AgentStatusLine::default()
+            },
+            from_live_session: true,
+        };
+        let updated = merge_native_status_line(Some(&scrolled), None, Some(live))
+            .ok_or("live")?;
+        assert_eq!(updated.model.as_deref(), Some("Sonnet 4.6"));
+        assert_eq!(updated.effort.as_deref(), Some("high"));
+        Ok(())
     }
 }

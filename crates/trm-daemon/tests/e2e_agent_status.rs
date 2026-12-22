@@ -236,3 +236,139 @@ fn ordinary_programs_raise_no_agent_events() -> TestResult {
     assert!(events.is_empty(), "unexpected events: {events:?}");
     Ok(())
 }
+
+#[test]
+fn claude_native_banner_and_session_jsonl_report_status_line_without_config() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let script = r#"#!/bin/sh
+printf ' ▐▛███▛█   Claude Code v2.1.355\n'
+printf '▝▜██████▀  Opus 5.6 with medium effort · Claude Team\n'
+printf '  ⏵⏵ auto mode on (shift+tab to cycle)\n'
+read step
+mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-tmp-demo"
+printf '{"pid":%s,"sessionId":"s-1","cwd":"/tmp/demo"}\n' "$$" > "$HOME/.claude/sessions/$$.json"
+printf '{"type":"assistant","effort":"high","message":{"model":"claude-sonnet-4-6"}}\n' > "$HOME/.claude/projects/-tmp-demo/s-1.jsonl"
+read finish
+"#;
+    let claude_path = bin.join("claude");
+    fs::write(&claude_path, script)?;
+    fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755))?;
+
+    let socket = dir.path().join("state/daemon.sock");
+    let mut command = Command::new(BIN);
+    command
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .env("HOME", dir.path())
+        .env("SHELL", "/bin/sh")
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .stdin(Stdio::null());
+    let daemon = Daemon {
+        child: command.spawn()?,
+        socket,
+        _dir: dir,
+    };
+
+    let mut client = daemon.client()?;
+    let session = client.create_session()?;
+    client.type_line(session, "claude")?;
+
+    let initial = client.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session && status_line.model.as_deref() == Some("Opus 5.6") => {
+            Some(status_line.clone())
+        }
+        _ => None,
+    })?;
+    assert_eq!(initial.effort.as_deref(), Some("medium"));
+    assert_eq!(initial.cycle_mode.as_deref(), Some("auto"));
+
+    // Advance the fake Claude to write a live session JSONL switching model & effort.
+    client.type_line(session, "go")?;
+    let updated = client.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session && status_line.model.as_deref() == Some("Sonnet 4.6") => {
+            Some(status_line.clone())
+        }
+        _ => None,
+    })?;
+    assert_eq!(updated.effort.as_deref(), Some("high"));
+
+    client.type_line(session, "bye")?;
+    Ok(())
+}
+
+#[test]
+fn agy_native_footer_reports_and_updates_status_line_without_config() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let script = r#"#!/bin/sh
+printf '? for shortcuts                                accept-edits · Gemini Neon · high\n'
+read step
+printf '\033[2J\033[H? for shortcuts                                plan · Gemini Hydrogen · medium\n'
+read finish
+"#;
+    let agy_path = bin.join("agy");
+    fs::write(&agy_path, script)?;
+    fs::set_permissions(&agy_path, fs::Permissions::from_mode(0o755))?;
+
+    let socket = dir.path().join("state/daemon.sock");
+    let mut command = Command::new(BIN);
+    command
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .env("HOME", dir.path())
+        .env("SHELL", "/bin/sh")
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .stdin(Stdio::null());
+    let daemon = Daemon {
+        child: command.spawn()?,
+        socket,
+        _dir: dir,
+    };
+
+    let mut client = daemon.client()?;
+    let session = client.create_session()?;
+    client.type_line(session, "agy")?;
+
+    let initial = client.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session && status_line.model.as_deref() == Some("Gemini Neon") => {
+            Some(status_line.clone())
+        }
+        _ => None,
+    })?;
+    assert_eq!(initial.effort.as_deref(), Some("high"));
+    assert_eq!(initial.cycle_mode.as_deref(), Some("accept-edits"));
+
+    client.type_line(session, "switch")?;
+    let updated = client.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session && status_line.model.as_deref() == Some("Gemini Hydrogen") => {
+            Some(status_line.clone())
+        }
+        _ => None,
+    })?;
+    assert_eq!(updated.effort.as_deref(), Some("medium"));
+    assert_eq!(updated.cycle_mode.as_deref(), Some("plan"));
+
+    client.type_line(session, "bye")?;
+    Ok(())
+}

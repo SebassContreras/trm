@@ -159,6 +159,8 @@ pub struct Session {
     status_line: Mutex<Option<trm_proto::AgentStatusLine>>,
     /// True once `trm statusline` has pushed structured JSON for this session.
     status_line_from_hook: Mutex<bool>,
+    /// Throttled cache for read-only daemon-native agent metadata (e.g. Claude session JSONL).
+    status_line_cache: Mutex<agents::NativeMetaCache>,
     /// Latest daemon-computed git/worktree summary for this pane's live CWD.
     pane_git: Mutex<Option<PaneGitInfo>>,
 }
@@ -393,7 +395,7 @@ impl Session {
     fn refresh_agent(&self) {
         let screen = self.screen_lines();
         let fg = self.foreground_agent();
-        let seen = fg.map(|kind| (kind, agents::classify(&screen)));
+        let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::classify(&screen)));
         let event = lock(&self.agent).observe(seen);
         if let Some((agent, status)) = event {
             let message = ServerMessage::AgentStatus {
@@ -403,30 +405,42 @@ impl Session {
             };
             Self::broadcast(&mut lock(&self.subscribers), &message);
         }
-        if fg.is_none() {
+        let Some((kind, pid, cmdline)) = fg else {
             *lock(&self.status_line) = None;
             *lock(&self.status_line_from_hook) = false;
-        } else if !*lock(&self.status_line_from_hook)
-            && let Some(parsed) = agents::parse_status_line_from_screen(&screen)
-        {
+            lock(&self.status_line_cache).reset();
+            return;
+        };
+        if !*lock(&self.status_line_from_hook) {
+            let screen_meta = agents::parse_native_screen(kind, &screen);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let disk_meta = {
+                let mut cache = lock(&self.status_line_cache);
+                agents::read_native_meta(kind, pid, &cmdline, home.as_deref(), &mut cache)
+            };
             let mut slot = lock(&self.status_line);
-            if slot.as_ref() != Some(&parsed) {
-                *slot = Some(parsed.clone());
+            if let Some(merged) =
+                agents::merge_native_status_line(slot.as_ref(), screen_meta, disk_meta)
+                && slot.as_ref() != Some(&merged)
+            {
+                *slot = Some(merged.clone());
                 drop(slot);
                 let message = ServerMessage::AgentStatusLineChanged {
                     session: self.id,
-                    status_line: parsed,
+                    status_line: merged,
                 };
                 Self::broadcast(&mut lock(&self.subscribers), &message);
             }
         }
     }
 
-    /// The agent owning the PTY's foreground process group, if it is one we follow.
-    fn foreground_agent(&self) -> Option<AgentKind> {
+    /// The agent owning the PTY's foreground process group, along with its PID and raw cmdline.
+    fn foreground_agent(&self) -> Option<(AgentKind, i32, Vec<u8>)> {
         let group = tcgetpgrp(&*lock(&self.writer)).ok()?;
-        let cmdline = std::fs::read(format!("/proc/{}/cmdline", group.as_raw_nonzero())).ok()?;
-        agents::detect(&cmdline)
+        let pid = group.as_raw_nonzero().get();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let kind = agents::detect(&cmdline)?;
+        Some((kind, pid, cmdline))
     }
 
     /// Short description of the foreground process group for the process panel.
@@ -1139,6 +1153,7 @@ impl Sessions {
             agent: Mutex::new(Tracker::default()),
             status_line: Mutex::new(None),
             status_line_from_hook: Mutex::new(false),
+            status_line_cache: Mutex::new(agents::NativeMetaCache::default()),
             pane_git: Mutex::new(None),
             subscribers: Mutex::new(
                 subscriber

@@ -13,8 +13,9 @@ echo "==> Stopping previous trm-ui.exe and trm-daemon..."
 pkill -f "[t]rm-daemon serve" >/dev/null 2>&1 || true
 rm -f "${HOME}/.local/state/trm/daemon.sock" "${HOME}/.local/state/trm/dev.sock"
 
-echo "==> Installing trm-daemon..."
+echo "==> Installing trm-daemon and trm-ctl..."
 cargo install --path crates/trm-daemon --force
+cargo install --path crates/trm-ctl --force
 
 echo "==> Building trm-ui (${PROFILE})..."
 /mnt/c/Users/scontreras/.cargo/bin/cargo.exe build -p trm-ui "${BUILD_FLAGS[@]}" --target-dir 'C:\cargo-target\trm' </dev/null
