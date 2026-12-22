@@ -1,0 +1,34 @@
+{
+  "triggers": {
+    "should": [
+      "review my diff in trm-daemon",
+      "review this PR",
+      "check KISS, YAGNI and crate boundaries",
+      "check for leaked secrets or FS path traversal"
+    ],
+    "should_not": [
+      {
+        "prompt": "run all tests and clippy before shipping",
+        "owner": "none"
+      },
+      {
+        "prompt": "this e2e test is failing, find the root cause",
+        "owner": "none"
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "example": "evals/output.example.md",
+      "must_match": [
+        "(?m)^\\*\\*Findings",
+        "`[^`]+:\\d+` — \\[(correctness|security|leaks|rules)\\]",
+        "(?m)^\\*\\*Verdict:\\*\\* (APPROVE|REQUEST_CHANGES|NEEDS_TESTS)$"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>",
+        "(?i)(sk|ghp|AKIA)[-_][A-Za-z0-9]{8,}"
+      ]
+    }
+  ]
+}

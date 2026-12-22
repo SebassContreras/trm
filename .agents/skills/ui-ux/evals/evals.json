@@ -1,0 +1,35 @@
+{
+  "triggers": {
+    "should": [
+      "unify the dark theme colors in trm-ui",
+      "replace string icons in catalogue.rs with IconName",
+      "redesign the projects_panel workbench UI",
+      "audit the visual design and contrast of trm-ui"
+    ],
+    "should_not": [
+      {
+        "prompt": "split crates/trm-daemon/src/session.rs into smaller modules",
+        "owner": "refactor"
+      },
+      {
+        "prompt": "review my diff",
+        "owner": "review"
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "example": "evals/output.example.md",
+      "must_match": [
+        "(?m)^\\*\\*Mode",
+        "(?m)^\\*\\*Direction",
+        "\\d+(\\.\\d+)?:1",
+        "(?m)^\\*\\*Verification",
+        "(?m)^\\*\\*Not verified|(?m)^\\*\\*Rendered"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}

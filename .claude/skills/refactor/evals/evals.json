@@ -1,0 +1,37 @@
+{
+  "triggers": {
+    "should": [
+      "refactor client.rs into smaller service modules",
+      "split crates/trm-daemon/src/session.rs by responsibility",
+      "modernize this Rust module to Edition 2024",
+      "clean up unused dependencies with cargo machete"
+    ],
+    "should_not": [
+      {
+        "prompt": "this module fails with a bug after the last commit, find the root cause",
+        "owner": "none"
+      },
+      {
+        "prompt": "unify the dark theme colors and add IconName icons in trm-ui",
+        "owner": "ui-ux"
+      },
+      {
+        "prompt": "review my diff",
+        "owner": "review"
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "example": "evals/output.example.md",
+      "must_match": [
+        "(?m)^\\*\\*What changed",
+        "(?m)^\\*\\*Verification",
+        "(?m)^\\*\\*Left for later"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}

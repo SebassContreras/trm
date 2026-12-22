@@ -1,60 +1,68 @@
 <!-- agentry:contracts -->
 # trm
 
-Personal high-performance, agent-aware terminal and multi-node orchestrator built in **Rust** (Windows native GPU client `trm-ui` ↔ WSL2/Linux headless daemon `trm-daemon` over plain stdio pipes, zero ConPTY).
+Personal high-performance, agent-aware terminal and multi-node orchestrator built in **Rust Edition 2024** (`resolver = "3"`): Windows native GPU client (`trm-ui` on **GPUI 0.3 + `gpui-kit` 1.0**) ↔ WSL2/Linux headless daemon (`trm-daemon`) over redirected `wsl.exe -e trm-daemon connect` stdio pipes bridged to a Unix socket (zero ConPTY). See [ARCHITECTURE.md](ARCHITECTURE.md) for deep design and protocol invariants.
 
 ## Commands
 
-> Workspace (`Cargo.toml`) is initialized in **Slice 0**. Once initialized:
-
-- Check / test (WSL/Linux crates): `cargo test -p trm-proto -p trm-daemon`
-- Lint (WSL/Linux crates): `cargo clippy -p trm-proto -p trm-daemon --all-targets -- -D warnings`
-- Check / test / clippy / build / run UI (Windows native):
+- **Test (WSL/Linux crates):** `cargo test -p trm-proto -p trm-daemon`
+- **E2E (daemon + protocol):** `cargo test -p trm-daemon --test '*'` (single: `cargo test -p trm-daemon --test e2e_hello`)
+- **Lint (WSL/Linux crates):** `cargo clippy -p trm-proto -p trm-daemon --all-targets -- -D warnings`
+- **UI Check / Test / Clippy / Build / Run (Windows native):**
   - `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings`
-  - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` (use `--release` for daily use)
+  - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` (`--release` for daily use)
   - `cargo.exe run -p trm-ui --target-dir 'C:\cargo-target\trm'`
-- Clean rebuild & relaunch (kills previous `trm-ui.exe` + `trm-daemon`, rebuilds both, launches UI): `./scripts/dev-restart.sh` (or `--release`)
-- E2E (daemon + protocol): `cargo test -p trm-daemon --test '*'`
-- Hygiene (on-demand): `cargo machete`
+- **Clean rebuild & relaunch (daemon + CLI + UI):** `./scripts/dev-restart.sh` (or `--release`)
+- **Dependency hygiene (on-demand):** `cargo machete`
 
-## Scope & Performance Rules
+## Workspace Map
 
-- **Local-first delivery:** build and verify local Windows `trm-ui` ↔ WSL `trm-daemon` (Epic 1) reliably before starting multi-node SSH (system OpenSSH, Epic 2).
-- **Initial agent support:** first-class integration only for **`agy`** (Antigravity CLI) and **`claude`** (Claude Code).
-- **Zero ConPTY:** never route local WSL sessions through Windows ConPTY; `trm-ui` spawns `wsl.exe -e trm-daemon connect` with redirected stdio pipes, bridged to the daemon's Unix socket.
-- **PTY batching & backpressure:** coalesce PTY output in `trm-daemon` (4–8 ms windows) with bounded backpressure so high-throughput agent logs never stall UI frames or other panes.
-- **Daemon owns terminal state:** each pane has a headless `alacritty_terminal` in `trm-daemon`; reattach and slow-client recovery send a snapshot of that state, never a replay of truncated raw bytes.
-- **Fast standard VT core:** keep `alacritty_terminal` grid rendering lean; custom UI/UX lives around the terminal in `gpui-component` panels.
+- `crates/trm-proto/` — OS-free, UI-free `postcard` wire protocol (`u32` BE length prefix + `Hello` handshake, append-only `ServerMessage`), IDs, limits and RPC types.
+- `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite v8), `agents.rs` (`claude`/`agy` hooks + heuristics), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
+- `crates/trm-ctl/` — CLI binary `trm` (`statusline`, control commands); depends **only** on `trm-proto`.
+- `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `main.rs` (`TerminalView`, `ThemeMode::Dark`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
+
+## Skills & Subagents
+
+Both `.agents/` (Antigravity) and `.claude/` (Claude Code) hold independent copies:
+
+| Skill | Owns |
+|---|---|
+| `refactor` | Non-visual Rust restructuring, splitting monoliths, extracting service/adapter layers, Rust 2024 modernization, `cargo machete` hygiene, measured optimizations |
+| `review` | Read-only diff/PR/module review: correctness, security (FS confinement, injection, secrets), KISS/YAGNI, crate boundaries, `unwrap_used`/`expect_used`, service separation |
+| `ui-ux` | `trm-ui` design on GPUI 0.3 + `gpui-kit` 1.0: `cx.theme()` tokens, `IconName` / `icon_named!`, responsive `DockArea` & container-width layouts, states, WCAG AA, `#[gpui::test]` |
+
+Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer` (GPUI UI/UX via `ui-ux`), `explorer` (fast read-only mapping), `debugger` (root-cause diagnosis & minimal fixes), `qa-engineer` (real E2E & `#[gpui::test]` verification).
+
+## Architecture & Performance Invariants
+
+- **Strict crate boundaries:** `trm-proto` is OS/UI-free and `ServerMessage` is append-only; `trm-daemon` never depends on `trm-ui`/`gpui`; `trm-ctl` depends only on `trm-proto`; `trm-ui` never depends on `trm-daemon`.
+- **Zero ConPTY & no TCP port:** `trm-ui` spawns `wsl.exe -e trm-daemon connect` with redirected stdio pipes (no console window); `connect` stdout is protocol-only and bridges to a Unix socket in a `0700` dir (`0600` socket). Validate the `Hello` handshake before parsing frames.
+- **Daemon owns VT state & backpressure:** each pane runs a headless `alacritty_terminal` (10k scrollback) in `trm-daemon` with 4–8 ms coalescing and bounded channels. On slow clients, discard queued bytes and resync with a tagged `Snapshot`. Only the daemon VT answers terminal queries. Dropping a client must never kill the child shell; propagate `TIOCSWINSZ` + `SIGWINCH` on resize.
+- **Local-first & initial agents:** keep local Windows↔WSL2 rock solid before multi-node SSH (OpenSSH); first-class agent support is **`agy`** and **`claude`**.
+- **Lean VT core + GPUI UI:** keep `alacritty_terminal` grid rendering lean (~8.33 ms / 120 FPS budget); custom UI lives in `gpui-component` panels using `cx.theme()` tokens and `IconName`.
 
 ## Engineering Criteria
 
-- **Language:** code, comments, docs, and commits in English; talk to the user in Spanish.
-- **Dependency-first:** inspect `Cargo.toml` and crate docs (`gpui`, `gpui-component`, `alacritty_terminal`, `postcard`, `rusqlite`/`sqlx`) before reinventing protocol, terminal, or UI primitives.
-- **Strict crate boundaries:** see `ARCHITECTURE.md` (`trm-proto` stays OS/UI-free; `trm-daemon` owns Linux PTY/SQLite/RPC; `trm-ui` owns Windows GPUI/transport client).
-- **Strict error handling:** no silent error swallowing, `.unwrap()` in production daemon/UI paths, or masking fallbacks; propagate typed errors cleanly across module boundaries.
-- **Testing:** write real behavioral and E2E tests per slice (real `openpty` + Unix socket + `trm-daemon connect` bridge, never mocking the unit under test).
-- **Planning & continuity:** track Epics and vertical slices in **GitHub Issues** via `planning-execution` (`gh issue list` / `gh issue view`); never commit `PLAN.md` or local spec files.
-- **Event-driven hygiene:** run `cargo machete` only after dependency changes, deleted crates/modules, or pivots.
+- **Language:** code, comments, docs and commits in English; reply to the user in Spanish.
+- **KISS, YAGNI & service layer:** keep views (`workbench/*.rs`, `main.rs`) and RPC dispatch (`serve.rs`) thin, delegating to focused services/adapters. Target cohesive modules under ~400–500 lines (known monoliths to split incrementally via `refactor`: `client.rs`, `main.rs`, `session.rs`, `agents.rs`, `centre.rs`, `storage.rs`, `serve.rs`, `cron_panel.rs`, `git.rs`, `projects_panel.rs`).
+- **Dependency-first:** reuse `std` and installed crates (`serde`, `postcard`, `thiserror`, `jiff`, `clap`, `rustix`, `rusqlite`, `alacritty_terminal`, `gpui-kit`) before writing custom helpers.
+- **Strict error handling:** workspace lints deny `unwrap_used` and `expect_used`. Propagate typed `thiserror` errors; no silent swallowing or suppressed clippy lints.
+- **Testing:** real behavioral/E2E tests (`openpty`, Unix socket, `trm-daemon connect`, drop guards, no bare `sleep` races); use `#[gpui::test]` for `trm-ui` logic/interactions.
+- **Optional Rust architecture tools:** `cargo-bylaw` (boundary rules), `cargo-modules` (visibility leaks), `cargo-deny` (advisories/licenses/duplicates).
 
-## Stop Conditions (No Workarounds)
+## Hard Rules & Stop Conditions
 
-Stop and report before writing code if fulfilling a task would require:
-1. Routing local WSL terminals through Windows ConPTY.
-2. Duplicating protocol types outside `trm-proto` or coupling `trm-daemon` to UI crates.
-3. Unbounded channels/buffers on PTY output streams.
-4. Suppressed clippy lints, skipped tests, or empty error handlers.
-
-## Hard Rules
-
-1. No AI attribution trailers (`Co-Authored-By`, etc.) in commits or PRs; use Conventional Commits.
+1. No AI attribution trailers (`Co-Authored-By`, etc.); use Conventional Commits.
 2. Never bypass git hooks (`--no-verify`), force-push `main`, or stage `.env`, keys, or `.db`/`.sock` artifacts.
 3. Validate filesystem RPC paths strictly against the project root (block `../` traversal and symlink escapes).
+4. Stop and report before writing code if a task requires: Windows ConPTY for local WSL, duplicating protocol types outside `trm-proto`, coupling `trm-daemon` to UI crates, unbounded PTY buffers, or suppressed clippy lints / skipped tests.
 
 ## Gotchas
 
-- `trm-ui` targets Windows native GPU (`GPUI` + DirectX); run `trm-daemon`/`trm-proto` cargo commands in WSL Linux and `trm-ui` cargo builds from Windows (`cargo.exe` or Windows shell).
-- From a non-interactive or sandboxed WSL shell, invoke `/mnt/c/Users/scontreras/.cargo/bin/cargo.exe ... </dev/null` (redirecting stdin from `/dev/null` prevents Windows `.exe` binaries from hanging on an open pipe).
-- WSL does not pass env vars to Windows processes unless listed in `WSLENV`, so `CARGO_TARGET_DIR=... cargo.exe` is silently ignored; use `--target-dir` with a Windows-disk path.
-- Pin exact `gpui` / `gpui-component` versions and upgrade them together; `gpui` is pre-1.0 and ships breaking changes.
+- Never share `target/` between WSL `cargo` and Windows `cargo.exe`; always pass `--target-dir 'C:\cargo-target\trm'` (`CARGO_TARGET_DIR` is ignored without `WSLENV`).
+- From non-interactive WSL shells, invoke Windows `.exe` binaries with `</dev/null` so they do not hang on stdin.
+- Windows↔WSL2 `AF_UNIX` does not work (microsoft/WSL#5961); never attempt it.
+- Pin `gpui-kit = "=1.0.0"` and upgrade it as one unit (`gpui` is pre-1.0).

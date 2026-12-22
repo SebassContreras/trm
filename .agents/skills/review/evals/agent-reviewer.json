@@ -1,0 +1,15 @@
+{
+  "agent": "reviewer",
+  "outputs": [
+    {
+      "example": "evals/agent-reviewer.example.md",
+      "must_match": [
+        "(APPROVE|REQUEST_CHANGES|NEEDS_TESTS)",
+        "\\.\\w+:\\d+"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}

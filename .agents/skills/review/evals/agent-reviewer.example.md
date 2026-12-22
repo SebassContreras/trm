@@ -1,0 +1,3 @@
+- **Summary:** pass rules, verdict REQUEST_CHANGES
+- **Findings:** `crates/trm-daemon/src/serve.rs:290 — [major] SQLite write logic runs inline inside the socket dispatch loop → move the query into storage.rs`
+- **Open questions:** none
