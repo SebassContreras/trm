@@ -19,7 +19,8 @@ Reads a change in `trm` and returns verified findings and one verdict. Never edi
    - **Engineering rules (`trm` `AGENTS.md` + `ARCHITECTURE.md`):**
      - **KISS & YAGNI:** flag layers, generic traits, options, or abstractions introduced for a single use with no test-double or boundary need.
      - **Dependency-first:** flag custom helpers that `std` or installed crates (`serde`, `postcard`, `thiserror`, `jiff`, `clap`, `rustix`, `rusqlite`, `alacritty_terminal`, `gpui-kit`) already provide.
-     - **Crate boundaries:** `trm-proto` stays OS/UI-free and `ServerMessage` variants remain append-only; `trm-daemon` never depends on `trm-ui`/`gpui`; `trm-ctl` depends only on `trm-proto`; `trm-ui` never depends on `trm-daemon`; zero ConPTY for local WSL sessions.
+     - **Crate boundaries:** `trm-proto` stays OS/UI-free (`Hello`, `Pong`, `Error` stay first in `ServerMessage` so `VersionMismatch` decodes cleanly, and breaking wire changes bump `PROTOCOL_VERSION`); `trm-daemon` never depends on `trm-ui`/`gpui`; `trm-ctl` depends only on `trm-proto`; `trm-ui` never depends on `trm-daemon`; zero ConPTY for local WSL sessions.
+     - **No backwards compatibility:** flag any legacy fallback parsers, migration shims, deprecated RPC variants, serde aliases for old persisted formats, or incremental SQLite migrations; changes must replace and delete the old mode cleanly.
      - **Service layer & separation of concerns:** views (`trm-ui/src/workbench/*.rs`, `main.rs`) and RPC dispatch (`trm-daemon/src/serve.rs`) delegate to focused services/adapters instead of mixing rendering, state choreography, SQLite, git, or FS logic in one monolith.
      - **Types & errors:** workspace denies `unwrap_used` and `expect_used`. Flag `.unwrap()`, `.expect()`, `panic!`, `let _ =` dropping errors, empty error handlers, suppressed clippy lints (`#[allow(...)]`), and primitive obsession where a domain newtype belongs.
      - **Module hygiene & size:** flag modules growing past ~400–500 lines mixing responsibilities, unnecessary `pub` visibility (prefer `pub(crate)`), wildcard imports (`use foo::*`), or unused dependencies (`cargo machete`).
@@ -35,7 +36,7 @@ Shape it like [evals/output.example.md](evals/output.example.md).
 
 - Task contrast (PR only): one line per criterion.
 - Findings by severity (`critical`, `major`, `minor`): `` `file:line` — [pass] issue → concrete fix ``.
-- One verdict: `APPROVE`, `REQUEST_CHANGES` or `NEEDS_TESTS`. Any `critical`, an `unmet` criterion, a hard-rule break (ConPTY, FS escape, `ServerMessage` break, `.unwrap()` in prod) or a leaked secret blocks approval.
+- One verdict: `APPROVE`, `REQUEST_CHANGES` or `NEEDS_TESTS`. Any `critical`, an `unmet` criterion, a hard-rule break (ConPTY, FS escape, `Hello`/`Pong`/`Error` wire break without `VersionMismatch` preservation, legacy backwards-compat shims, `.unwrap()` in prod) or a leaked secret blocks approval.
 - Hand-offs, as a recommendation only: bugs to `debugger`, structure/splits to `refactor`, GPUI design/tokens/icons/responsive layout to `ui-ux`, missing tests to `qa-engineer`.
 
 ## Gotchas

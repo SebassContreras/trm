@@ -28,7 +28,8 @@ Gives existing `trm` Rust code a simpler, cleaner, KISS/YAGNI shape with clear s
 
 ## Project boundaries & size limits
 
-- **Crate isolation:** `trm-proto` is OS/UI-free (`postcard` wire protocol, IDs, limits, append-only `ServerMessage`). `trm-daemon` owns Linux PTY, `rusqlite` storage, `files.rs` project-confined FS RPC, `git.rs`, `agents.rs`, `cron/` and `serve.rs`. `trm-ctl` depends only on `trm-proto`. `trm-ui` owns Windows GPUI views, `transport.rs`, `client.rs` and `workbench/`.
+- **Crate isolation:** `trm-proto` is OS/UI-free (`postcard` wire protocol, IDs, limits; `Hello`/`Pong`/`Error` stay first in `ServerMessage`, other variants can be changed/removed when bumping `PROTOCOL_VERSION`). `trm-daemon` owns Linux PTY, `rusqlite` storage (single schema, no migrations), `files.rs` project-confined FS RPC, `git.rs`, `agents.rs`, `cron/` and `serve.rs`. `trm-ctl` depends only on `trm-proto`. `trm-ui` owns Windows GPUI views, `transport.rs`, `client.rs` and `workbench/`.
+- **No backwards compatibility:** never keep legacy modes, fallback parsers, deprecated variants, or DB migrations; delete the old mode cleanly when replacing it.
 - **Service layer & KISS/YAGNI:** views (`trm-ui/src/workbench/*.rs`, `main.rs`) and RPC dispatch (`trm-daemon/src/serve.rs`) call focused service modules; services call OS/adapter layers (`storage.rs`, `git.rs`, `files.rs`, `reaper.rs`, `transport.rs`). No trait or abstraction for a single implementation unless needed for testability or a real boundary.
 - **Size guideline:** target cohesive modules under ~400–500 lines and functions under ~60 lines. Known monoliths to split incrementally when touched: `trm-ui/src/client.rs` (2612L), `trm-ui/src/main.rs` (1685L), `trm-daemon/src/session.rs` (1654L), `trm-daemon/src/agents.rs` (1327L), `trm-ui/src/workbench/centre.rs` (1324L), `trm-daemon/src/storage.rs` (1314L), `trm-daemon/src/serve.rs` (1235L), `trm-ui/src/workbench/cron_panel.rs` (876L), `trm-daemon/src/git.rs` (864L), `trm-ui/src/workbench/projects_panel.rs` (751L).
 - **Error handling:** workspace denies `unwrap_used` and `expect_used`. Propagate typed `thiserror` enums; never swallow errors or suppress clippy lints.
@@ -42,7 +43,7 @@ Report, shaped like [evals/output.example.md](evals/output.example.md): what cha
 
 - `trm-ui` builds natively on Windows (`cargo.exe ... --target-dir 'C:\cargo-target\trm'`); `CARGO_TARGET_DIR` is ignored across WSL unless passed via `--target-dir`.
 - From non-interactive WSL shells, redirect stdin (`</dev/null`) when invoking `cargo.exe` to prevent hanging on an open pipe.
-- Never alter `trm-proto` `ServerMessage` variant order/discriminants (append-only wire compatibility).
+- Keep `Hello`, `Pong`, and `Error` first in `trm-proto::ServerMessage` (so mismatched binaries still decode `VersionMismatch`); other variants may be freely changed or removed when bumping `PROTOCOL_VERSION`.
 - Never introduce Windows ConPTY for local WSL sessions or unbounded channels/buffers on PTY output.
 - Presentation code (layout, `Theme` tokens, `IconName`, GPUI styling) goes to `ui-ux`.
 - Bugs and regressions go to `debugger`.
