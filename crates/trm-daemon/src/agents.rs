@@ -60,21 +60,50 @@ fn basename(path: &str) -> &str {
 
 /// The agent's state from the text on its screen.
 pub fn classify(screen: &[String]) -> AgentStatus {
-    let text = screen.join("\n").to_lowercase();
-    let asks_permission = text.contains("do you want to")
-        || text.contains("(y/n)")
-        || text.contains("[y/n]")
-        || text.contains("allow this")
-        || text.contains("approve");
-    let offers_yes = text.contains("1. yes") || text.contains("(y/n)") || text.contains("[y/n]");
+    let bottom: Vec<String> = screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .map(|l| l.to_lowercase())
+        .collect();
+    if bottom.is_empty() {
+        return AgentStatus::Idle;
+    }
+    let asks_permission = bottom.iter().any(|l| {
+        let t = l.trim();
+        t.contains("do you want to")
+            || t.contains("allow this")
+            || t.contains("would you like to")
+            || t.ends_with("(y/n)")
+            || t.ends_with("[y/n]")
+            || t.ends_with("(y/n)?")
+            || t.ends_with("[y/n]?")
+    });
+    let offers_yes = bottom.iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("1. yes")
+            || t.starts_with("❯ 1. yes")
+            || t.starts_with("> 1. yes")
+            || t.ends_with("(y/n)")
+            || t.ends_with("[y/n]")
+            || t.ends_with("(y/n)?")
+            || t.ends_with("[y/n]?")
+    });
     if asks_permission && offers_yes {
         return AgentStatus::WaitingApproval;
     }
-    if has_interactive_choice_prompt(screen) {
+    if has_interactive_choice_prompt(&bottom, has_active_spinner(screen)) {
         return AgentStatus::WaitingApproval;
     }
-    if text.contains("esc to interrupt")
-        || text.contains("esc to cancel")
+    let working_text = bottom
+        .iter()
+        .take(8)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if working_text.contains("esc to interrupt")
+        || working_text.contains("esc to cancel")
         || has_active_spinner(screen)
     {
         return AgentStatus::Working;
@@ -85,31 +114,32 @@ pub fn classify(screen: &[String]) -> AgentStatus {
 /// Detects an interactive option picker or question prompt near the bottom of the screen
 /// (e.g. Claude Code's `AskUserQuestion` or `agy`'s `ask_question` UI), where the agent
 /// is blocked waiting for the user to choose an option or submit an answer.
-fn has_interactive_choice_prompt(screen: &[String]) -> bool {
-    let bottom: Vec<String> = screen
-        .iter()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(12)
-        .map(|l| l.to_lowercase())
-        .collect();
+fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> bool {
     if bottom.is_empty() {
         return false;
     }
-    let footer_hint = bottom.iter().any(|l| {
+    // Interactive footer hints live in the bottom few non-empty lines; ignore prose scrolled
+    // higher up above an active spinner or chat reply.
+    let footer_hint = bottom.iter().take(3).any(|l| {
         l.contains("enter to select")
+            || l.contains("enter select")
             || l.contains("enter to confirm")
             || l.contains("enter to submit")
             || l.contains("space to select")
             || l.contains("space to toggle")
             || l.contains("↑/↓ to navigate")
+            || l.contains("↑/↓ navigate")
             || l.contains("up/down to navigate")
             || l.contains("arrow keys to navigate")
             || l.contains("tab/arrow keys")
             || l.contains("submit answers")
+            || (l.contains("esc skip") && l.contains("navigate"))
     });
     if footer_hint {
         return true;
+    }
+    if spinner_active {
+        return false;
     }
     let has_numbered_cursor = bottom.iter().any(|l| {
         let t = l.trim_start();
@@ -118,9 +148,12 @@ fn has_interactive_choice_prompt(screen: &[String]) -> bool {
     });
     let has_nav_or_cancel = bottom.iter().any(|l| {
         l.contains("to navigate")
+            || l.contains("↑/↓ navigate")
             || l.contains("esc to cancel")
+            || l.contains("esc skip")
             || l.contains("select an option")
             || l.contains("choose an option")
+            || l.contains("write-in")
             || (l.contains("other") && l.contains("type"))
     });
     has_numbered_cursor && has_nav_or_cancel
@@ -1141,6 +1174,41 @@ mod tests {
                 "Ready to submit your answers?\n❯ 1. Submit answers\n  2. Cancel"
             )),
             AgentStatus::WaitingApproval
+        );
+        // Real agy `ask_question` UI captured via `trm read`.
+        assert_eq!(
+            classify(&screen(
+                "Question\n────────────────────────────────────────\n\nQuestion 1/1: Pick an option:\n\n> 1. (Recommended) First option\n  2. Second option\n  3. Third option\n  4. Write-in...\n\n  ↑/↓ Navigate · enter Select · esc Skip"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        // Mentioning "esc to cancel" earlier in prose must not keep the pane Working.
+        assert_eq!(
+            classify(&screen(
+                "The heuristic checks for esc to cancel in the footer.\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n● Done.\n────────\n>\n────────"
+            )),
+            AgentStatus::Idle
+        );
+        // Mentioning permission text earlier in scrollback while actively working must stay Working.
+        assert_eq!(
+            classify(&screen(
+                "Earlier I mentioned do you want to approve (y/n) and 1. yes.\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n⣻ Working...\n────────\n>\n────────"
+            )),
+            AgentStatus::Working
+        );
+        // Mentioning interactive footer hints above an active spinner must stay Working.
+        assert_eq!(
+            classify(&screen(
+                "Hint matched: ↑/↓ Navigate · enter Select · esc Skip\n> follow-up message\n⣻ Working...\n└ Tip: Start your message with ! to run a shell command.\n────────\n>\n────────"
+            )),
+            AgentStatus::Working
+        );
+        // Prose discussing permission markers inline right above an idle prompt must stay Idle.
+        assert_eq!(
+            classify(&screen(
+                "The old binary scans for approve / do you want to + (y/n) / 1. yes in scrollback.\n────────\n>\n────────"
+            )),
+            AgentStatus::Idle
         );
     }
 
