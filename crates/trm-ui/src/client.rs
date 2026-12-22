@@ -233,10 +233,6 @@ pub struct Model {
     pub processes: Vec<ProcessInfo>,
     /// Saved global workbench layout JSON (`None` = not fetched yet, `Some(None)` = none saved).
     pub workbench_global: Option<Option<String>>,
-    /// Saved per-project workbench layout overrides.
-    pub workbench_projects: HashMap<ProjectId, Option<String>>,
-    /// Monotonically incremented whenever a workbench layout response arrives.
-    pub workbench_layout_revision: u64,
     /// Saved global workspace template, if any.
     pub global_template: Option<WorkspaceTemplate>,
     /// Whether adding a new project folder automatically applies `global_template`.
@@ -299,8 +295,6 @@ impl Model {
             processes_wanted: false,
             processes: Vec::new(),
             workbench_global: None,
-            workbench_projects: HashMap::new(),
-            workbench_layout_revision: 0,
             global_template: None,
             apply_global_template_on_add: false,
             pending_template_for_root: None,
@@ -327,7 +321,6 @@ impl Model {
         if remove_crons {
             self.cron_jobs.retain(|j| j.project != Some(project));
         }
-        self.workbench_projects.remove(&project);
         self.fs_opened.remove(&project);
         self.fs_listings.retain(|(p, _), _| *p != project);
         if self.fs_preview.as_ref().is_some_and(|p| p.project == project) {
@@ -873,18 +866,6 @@ impl Handle {
     pub fn apply_template(&self, project: ProjectId, scope: WorkbenchScope) {
         self.shared
             .post(ClientMessage::ApplyTemplate { project, scope });
-    }
-
-    /// Requests the saved workbench layout for `project` if not yet cached.
-    pub fn ensure_project_workbench_layout(&self, project: ProjectId) {
-        let cached = lock(&self.shared.model)
-            .workbench_projects
-            .contains_key(&project);
-        if !cached {
-            self.shared.post(ClientMessage::GetWorkbenchLayout {
-                scope: WorkbenchScope::Project(project),
-            });
-        }
     }
 
     pub fn save_workbench_layout(&self, scope: WorkbenchScope, json: String) {
@@ -1532,14 +1513,9 @@ impl Shared {
                 });
             }
             ServerMessage::WorkbenchLayout { scope, json } => {
-                let mut model = lock(&self.model);
-                match scope {
-                    WorkbenchScope::Global => model.workbench_global = Some(json),
-                    WorkbenchScope::Project(id) => {
-                        model.workbench_projects.insert(id, json);
-                    }
+                if scope == WorkbenchScope::Global {
+                    lock(&self.model).workbench_global = Some(json);
                 }
-                model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
             }
             ServerMessage::ProjectClosed { project } => {
                 lock(&self.model).purge_project(project, false);
@@ -2067,14 +2043,9 @@ impl Shared {
                 dirty
             }
             ServerMessage::WorkbenchLayout { scope, json } => {
-                let mut model = lock(&self.model);
-                match scope {
-                    WorkbenchScope::Global => model.workbench_global = Some(json),
-                    WorkbenchScope::Project(id) => {
-                        model.workbench_projects.insert(id, json);
-                    }
+                if scope == WorkbenchScope::Global {
+                    lock(&self.model).workbench_global = Some(json);
                 }
-                model.workbench_layout_revision = model.workbench_layout_revision.wrapping_add(1);
                 DirtyFlags::CHROME.union(DirtyFlags::SETTINGS)
             }
             ServerMessage::ProjectClosed { project } => {

@@ -16,16 +16,13 @@ use trm_proto::WorkbenchScope;
 
 use super::{catalogue::SETTINGS_PANEL_NAME, small_button};
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_MUTED,
-    TEXT_PRIMARY,
+    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
     keymap::{Action, Keymap},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
-    SaveGlobal,
-    SaveProject,
     ResetToDefault,
     ChangeTimezone,
 }
@@ -34,7 +31,6 @@ pub struct SettingsPanel {
     handle: Handle,
     focus: FocusHandle,
     keymap: Keymap,
-    layout_dirty: Rc<Cell<bool>>,
     pending_action: Rc<Cell<Option<SettingsAction>>>,
 }
 
@@ -42,7 +38,6 @@ impl SettingsPanel {
     pub fn new(
         handle: Handle,
         keymap: Keymap,
-        layout_dirty: Rc<Cell<bool>>,
         pending_action: Rc<Cell<Option<SettingsAction>>>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -50,7 +45,6 @@ impl SettingsPanel {
             handle,
             focus: cx.focus_handle(),
             keymap,
-            layout_dirty,
             pending_action,
         }
     }
@@ -86,16 +80,11 @@ impl Focusable for SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_project, timezone, has_project_override, global_template_tabs) =
-            self.handle.read(|m| {
-                let proj = m.active_project();
-                let has_override = proj
-                    .and_then(|id| m.workbench_projects.get(&id))
-                    .is_some_and(Option::is_some);
-                let tmpl_tabs = m.global_template.as_ref().map(|t| t.tabs.len());
-                (proj, m.timezone.clone(), has_override, tmpl_tabs)
-            });
-        let unsaved = self.layout_dirty.get();
+        let (active_project, timezone, global_template_tabs) = self.handle.read(|m| {
+            let proj = m.active_project();
+            let tmpl_tabs = m.global_template.as_ref().map(|t| t.tabs.len());
+            (proj, m.timezone.clone(), tmpl_tabs)
+        });
 
         let heading = |text: &'static str| {
             div()
@@ -107,38 +96,29 @@ impl Render for SettingsPanel {
                 .child(text)
         };
 
-        let action_btn = |label: &'static str, enabled: bool, action: SettingsAction| {
-            let mut btn = div()
+        let action_btn = |label: &'static str, action: SettingsAction| {
+            div()
                 .flex_none()
                 .h(px(26.0))
                 .px(px(10.0))
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(BORDER_COLOR))
-                .bg(rgb(if enabled { BAR_COLOR } else { SIDEBAR_COLOR }))
+                .bg(rgb(BAR_COLOR))
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
-                .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }))
-                .child(label);
-            if enabled {
-                btn = btn
-                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                    .cursor_pointer()
-                    .on_mouse_down(
+                .text_color(rgb(TEXT_PRIMARY))
+                .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                .cursor_pointer()
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                         this.pending_action.set(Some(action));
                         cx.notify();
                     }),
-                );
-            }
-            btn
-        };
-
-        let layout_scope_note = match (active_project, has_project_override) {
-            (Some(_), true) => "Active layout: project override",
-            _ => "Active layout: global default",
+                )
+                .child(label)
         };
 
         let shortcut_rows: Vec<Div> = Action::ALL
@@ -178,26 +158,9 @@ impl Render for SettingsPanel {
             .child(heading("WORKBENCH LAYOUT"))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .child(layout_scope_note),
-                    )
-                    .children(unsaved.then(|| {
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(BAR_COLOR))
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xe5a50a))
-                            .child("Unsaved changes")
-                    })),
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_COLOR))
+                    .child("Global layout (saved automatically across all projects)"),
             )
             .child(
                 div()
@@ -207,18 +170,7 @@ impl Render for SettingsPanel {
                     .flex_wrap()
                     .gap(px(6.0))
                     .child(action_btn(
-                        "Save as global default",
-                        true,
-                        SettingsAction::SaveGlobal,
-                    ))
-                    .child(action_btn(
-                        "Save for this project",
-                        active_project.is_some(),
-                        SettingsAction::SaveProject,
-                    ))
-                    .child(action_btn(
                         "Reset to default",
-                        true,
                         SettingsAction::ResetToDefault,
                     )),
             )

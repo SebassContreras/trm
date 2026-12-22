@@ -36,7 +36,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Div, FocusHandle, Focusable as _, FontStyle, FontWeight,
     Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point as GpuiPoint, Render, SharedString, Size, StrikethroughStyle,
-    TaskExt as _, TextAlign, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowOptions,
+    Task, TaskExt as _, TextAlign, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowOptions,
     canvas, div, fill, font,
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
@@ -67,6 +67,8 @@ pub(crate) const MIN_COLS: u16 = 10;
 pub(crate) const MIN_ROWS: u16 = 3;
 /// How often the view asks the daemon what changed behind its back.
 const SYNC_EVERY: Duration = Duration::from_secs(3);
+/// Debounce before persisting side-dock layout changes globally.
+const LAYOUT_AUTOSAVE_DELAY: Duration = Duration::from_millis(400);
 
 pub(crate) const BAR_COLOR: u32 = 0x202024;
 pub(crate) const SIDEBAR_COLOR: u32 = 0x161618;
@@ -170,8 +172,12 @@ struct TerminalView {
     palette: Option<Palette>,
     /// Whether the Panels menu popover is open.
     panels_menu_open: bool,
-    /// Last (active_project, workbench_layout_revision) whose layout was applied.
-    applied_layout_key: Option<(Option<ProjectId>, u64)>,
+    /// Whether the initial global workbench layout has been applied from the daemon.
+    applied_global_layout: bool,
+    /// Last side-dock layout JSON queued for debounced auto-save.
+    pending_layout_save_json: Option<String>,
+    /// Active debounce timer task for auto-saving the global workbench layout.
+    layout_save_task: Option<Task<()>>,
 }
 
 impl TerminalView {
@@ -246,6 +252,8 @@ impl TerminalView {
             },
         );
         workbench.push_subscription(toggle_sub);
+        let dock_observe_sub = cx.observe(&workbench.dock_area, |_, _, cx| cx.notify());
+        workbench.push_subscription(dock_observe_sub);
 
         // Shortcuts are matched before GPUI sees the key: Tab never reaches `on_key_down`
         // because GPUI consumes it for focus traversal. Forward Tab and cursor arrows
@@ -329,7 +337,9 @@ impl TerminalView {
             keymap_problems,
             palette: None,
             panels_menu_open: false,
-            applied_layout_key: None,
+            applied_global_layout: false,
+            pending_layout_save_json: None,
+            layout_save_task: None,
         }
     }
 
@@ -655,47 +665,12 @@ impl Render for TerminalView {
         }
 
         if let Some(action) = self.workbench.settings_action.take() {
-            let active_project = self.handle.read(|m| m.active_project());
             match action {
-                workbench::settings_panel::SettingsAction::SaveGlobal => {
-                    if let Ok(json) = workbench::dump_side_docks_json(&self.workbench, cx) {
-                        *self.workbench.last_saved_layout_json.borrow_mut() = Some(json.clone());
-                        self.handle
-                            .save_workbench_layout(trm_proto::WorkbenchScope::Global, json);
-                        self.handle
-                            .set_notice("Saved global workbench layout.".to_owned());
-                    }
-                }
-                workbench::settings_panel::SettingsAction::SaveProject => {
-                    if let Some(project) = active_project
-                        && let Ok(json) = workbench::dump_side_docks_json(&self.workbench, cx)
-                    {
-                        *self.workbench.last_saved_layout_json.borrow_mut() = Some(json.clone());
-                        self.handle.save_workbench_layout(
-                            trm_proto::WorkbenchScope::Project(project),
-                            json,
-                        );
-                        self.handle
-                            .set_notice("Saved project workbench layout.".to_owned());
-                    }
-                }
                 workbench::settings_panel::SettingsAction::ResetToDefault => {
-                    if let Some(project) = active_project {
-                        let has_override = self.handle.read(|m| {
-                            m.workbench_projects
-                                .get(&project)
-                                .is_some_and(Option::is_some)
-                        });
-                        let scope = if has_override {
-                            trm_proto::WorkbenchScope::Project(project)
-                        } else {
-                            trm_proto::WorkbenchScope::Global
-                        };
-                        self.handle.reset_workbench_layout(scope);
-                    } else {
-                        self.handle
-                            .reset_workbench_layout(trm_proto::WorkbenchScope::Global);
-                    }
+                    self.pending_layout_save_json = None;
+                    self.layout_save_task = None;
+                    self.handle
+                        .reset_workbench_layout(trm_proto::WorkbenchScope::Global);
                     workbench::reset_to_default_layout(&self.workbench, window, cx);
                     self.handle
                         .set_notice("Reset workbench layout to default.".to_owned());
@@ -706,29 +681,23 @@ impl Render for TerminalView {
             }
         }
 
-        let (active_project, focused, status, notice, layout_rev, chosen_layout) =
-            self.handle.read(|m| {
-                let proj = m.active_project();
-                let chosen = proj
-                    .and_then(|id| m.workbench_projects.get(&id).and_then(|v| v.clone()))
-                    .or_else(|| m.workbench_global.as_ref().and_then(|v| v.clone()));
-                (
-                    proj,
-                    m.focused,
-                    m.status.clone(),
-                    m.notice.clone(),
-                    m.workbench_layout_revision,
-                    chosen,
-                )
-            });
+        let (active_project, focused, status, notice, workbench_global) = self.handle.read(|m| {
+            (
+                m.active_project(),
+                m.focused,
+                m.status.clone(),
+                m.notice.clone(),
+                m.workbench_global.clone(),
+            )
+        });
         if let Some(proj) = active_project {
-            self.handle.ensure_project_workbench_layout(proj);
             self.handle.ensure_project_worktrees(proj);
         }
-        let layout_key = (active_project, layout_rev);
-        if self.applied_layout_key != Some(layout_key) && layout_rev > 0 {
-            self.applied_layout_key = Some(layout_key);
-            if let Some(json) = chosen_layout {
+        if !self.applied_global_layout
+            && let Some(saved_global) = workbench_global
+        {
+            self.applied_global_layout = true;
+            if let Some(json) = saved_global {
                 if let Err(err) = workbench::apply_saved_layout(&self.workbench, &json, window, cx)
                 {
                     workbench::reset_to_default_layout(&self.workbench, window, cx);
@@ -740,8 +709,45 @@ impl Render for TerminalView {
                 workbench::reset_to_default_layout(&self.workbench, window, cx);
             }
         }
+        if self.applied_global_layout
+            && let Ok(current_json) = workbench::dump_side_docks_json(&self.workbench, cx)
+        {
+            let differs_from_saved = self
+                .workbench
+                .last_saved_layout_json
+                .borrow()
+                .as_deref()
+                != Some(current_json.as_str());
+            if differs_from_saved {
+                if self.pending_layout_save_json.as_deref() != Some(current_json.as_str()) {
+                    self.pending_layout_save_json = Some(current_json);
+                    self.layout_save_task = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(LAYOUT_AUTOSAVE_DELAY).await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.pending_layout_save_json = None;
+                            view.layout_save_task = None;
+                            if let Ok(json) = workbench::dump_side_docks_json(&view.workbench, cx)
+                                && view
+                                    .workbench
+                                    .last_saved_layout_json
+                                    .borrow()
+                                    .as_deref()
+                                    != Some(json.as_str())
+                            {
+                                *view.workbench.last_saved_layout_json.borrow_mut() =
+                                    Some(json.clone());
+                                view.handle
+                                    .save_workbench_layout(trm_proto::WorkbenchScope::Global, json);
+                            }
+                        });
+                    }));
+                }
+            } else {
+                self.pending_layout_save_json = None;
+                self.layout_save_task = None;
+            }
+        }
         let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
-        workbench::refresh_layout_dirty(&self.workbench, cx);
 
         let git_visible = workbench::is_panel_visible(
             &self.workbench.dock_area,

@@ -88,7 +88,6 @@ pub struct Workbench {
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
     pub settings_action: Rc<Cell<Option<SettingsAction>>>,
     pub last_saved_layout_json: Rc<RefCell<Option<String>>>,
-    pub layout_dirty: Rc<Cell<bool>>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -165,7 +164,6 @@ pub fn create_workbench(
     let cron_form_request = Rc::new(Cell::new(None));
     let settings_action = Rc::new(Cell::new(None));
     let last_saved_layout_json = Rc::new(RefCell::new(None));
-    let layout_dirty = Rc::new(Cell::new(false));
     let centre = cx.new(|cx| CentrePanel::new(handle.clone(), cell_width, cx));
     let projects = cx.new(|cx| ProjectsPanel::new(handle.clone(), cx));
     let agents = cx.new(|cx| AgentsPanel::new(handle.clone(), cx));
@@ -192,7 +190,6 @@ pub fn create_workbench(
         SettingsPanel::new(
             handle,
             keymap,
-            layout_dirty.clone(),
             settings_action.clone(),
             cx,
         )
@@ -215,7 +212,6 @@ pub fn create_workbench(
         cron_form_request,
         settings_action,
         last_saved_layout_json,
-        layout_dirty,
         subscriptions: Vec::new(),
     };
     register_workbench_panels(&wb, cx);
@@ -306,16 +302,6 @@ pub fn apply_saved_layout(
 /// Dumps the current side docks of `dock_area` as JSON.
 pub fn dump_side_docks_json(workbench: &Workbench, cx: &App) -> Result<String, String> {
     serialize_side_docks(&workbench.dock_area.read(cx).dump(cx))
-}
-
-/// Refreshes the `layout_dirty` flag by comparing the live side-dock layout against
-/// `last_saved_layout_json`. Safe to call from the root view's render (never inside
-/// a panel's own render).
-pub fn refresh_layout_dirty(workbench: &Workbench, cx: &App) {
-    let dirty = dump_side_docks_json(workbench, cx)
-        .map(|current| workbench.last_saved_layout_json.borrow().as_deref() != Some(current.as_str()))
-        .unwrap_or(false);
-    workbench.layout_dirty.set(dirty);
 }
 
 /// Returns whether a panel with `panel_name` is currently placed in `dock_area`.
