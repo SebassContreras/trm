@@ -372,3 +372,73 @@ read finish
     client.type_line(session, "bye")?;
     Ok(())
 }
+
+#[test]
+fn late_attach_receives_status_line_and_braille_spinner_reports_working() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let script = r#"#!/bin/sh
+printf '\n⢿ Running command... 2s\n'
+printf '? for shortcuts                                accept-edits · Gemini Hydrogen · high\n'
+read finish
+"#;
+    let agy_path = bin.join("agy");
+    fs::write(&agy_path, script)?;
+    fs::set_permissions(&agy_path, fs::Permissions::from_mode(0o755))?;
+
+    let socket = dir.path().join("state/daemon.sock");
+    let mut command = Command::new(BIN);
+    command
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .env("HOME", dir.path())
+        .env("SHELL", "/bin/sh")
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .stdin(Stdio::null());
+    let daemon = Daemon {
+        child: command.spawn()?,
+        socket,
+        _dir: dir,
+    };
+
+    let mut client = daemon.client()?;
+    let session = client.create_session()?;
+    client.type_line(session, "agy")?;
+
+    assert_eq!(
+        client.next_status(session)?,
+        (AgentKind::Agy, AgentStatus::Working)
+    );
+    client.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session && status_line.model.as_deref() == Some("Gemini Hydrogen") => Some(()),
+        _ => None,
+    })?;
+
+    // A second client attaching afterwards receives both status and status_line via resync.
+    let mut late = daemon.client()?;
+    late.send(&ClientMessage::Attach { session })?;
+    assert_eq!(
+        late.next_status(session)?,
+        (AgentKind::Agy, AgentStatus::Working)
+    );
+    let sl = late.wait_for(|m| match m {
+        ServerMessage::AgentStatusLineChanged {
+            session: s,
+            status_line,
+        } if *s == session => Some(status_line.clone()),
+        _ => None,
+    })?;
+    assert_eq!(sl.model.as_deref(), Some("Gemini Hydrogen"));
+    assert_eq!(sl.effort.as_deref(), Some("high"));
+    assert_eq!(sl.cycle_mode.as_deref(), Some("accept-edits"));
+
+    client.type_line(session, "bye")?;
+    Ok(())
+}

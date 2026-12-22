@@ -137,6 +137,8 @@ impl Render for AgentsPanel {
 
                 let header = header.child(close_btn);
 
+                let meta_row = card.status_line.as_ref().and_then(status_meta_row);
+
                 let git_row = card.git.as_ref().map(|info| {
                     div()
                         .pt(px(5.0))
@@ -174,6 +176,7 @@ impl Render for AgentsPanel {
                         }),
                     )
                     .child(header)
+                    .children(meta_row)
                     .children(git_row)
             })
             .collect();
@@ -202,6 +205,16 @@ fn effort_color(effort: &str) -> u32 {
     }
 }
 
+fn ctx_color(pct: u8) -> u32 {
+    if pct >= 80 {
+        0xe05252
+    } else if pct >= 50 {
+        0xe0b84c
+    } else {
+        0x4caf50
+    }
+}
+
 fn pipe_sep() -> Div {
     div().flex_none().text_color(rgb(TEXT_MUTED)).child("|")
 }
@@ -221,30 +234,66 @@ fn header_status_line(sl: &AgentStatusLine) -> Div {
         return row;
     }
 
-    row = row.child(pipe_sep());
-
     if let Some(model) = &sl.model {
-        row = row
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(0xb374e0))
-                    .child(model.clone()),
-            )
-            .child(pipe_sep());
+        row = row.child(pipe_sep()).child(
+            div()
+                .flex_none()
+                .text_color(rgb(0xb374e0))
+                .child(model.clone()),
+        );
     }
 
     if let Some(effort) = &sl.effort {
-        row = row
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(effort_color(effort))),
-            )
-            .child(pipe_sep());
+        row = row.child(pipe_sep()).child(
+            div()
+                .flex_none()
+                .size(px(8.0))
+                .rounded(px(4.0))
+                .bg(rgb(effort_color(effort))),
+        );
     }
 
     row
+}
+
+fn status_meta_row(sl: &AgentStatusLine) -> Option<Div> {
+    if sl.context_pct.is_none() && sl.cycle_mode.is_none() {
+        return None;
+    }
+
+    let mut row = div()
+        .pt(px(4.0))
+        .pl(px(14.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.0));
+
+    if let Some(pct) = sl.context_pct {
+        row = row.child(
+            div()
+                .flex_none()
+                .text_color(rgb(ctx_color(pct)))
+                .child(format!("{pct}%")),
+        );
+    }
+
+    if let Some(mode) = &sl.cycle_mode {
+        let color = if mode == "plan" { 0x4caf50 } else { 0xb374e0 };
+        row = row.child(
+            div()
+                .flex_none()
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(SIDEBAR_COLOR))
+                .text_size(px(10.0))
+                .text_color(rgb(color))
+                .child(mode.clone()),
+        );
+    }
+
+    Some(row)
 }

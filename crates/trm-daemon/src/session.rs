@@ -275,24 +275,6 @@ impl Session {
             lagging: true,
         });
         self.resync_lagging(&mut emulator, &mut subscribers);
-        if let Some(status_line) = lock(&self.status_line).clone() {
-            let message = ServerMessage::AgentStatusLineChanged {
-                session: self.id,
-                status_line,
-            };
-            if let Some(sub) = subscribers.iter().find(|s| s.connection == connection) {
-                let _ = sub.queue.try_send(message);
-            }
-        }
-        if let Some(git) = lock(&self.pane_git).clone() {
-            let message = ServerMessage::PaneGitChanged {
-                session: self.id,
-                git: Some(git),
-            };
-            if let Some(sub) = subscribers.iter().find(|s| s.connection == connection) {
-                let _ = sub.queue.try_send(message);
-            }
-        }
     }
 
     pub fn detach(&self, connection: u64) {
@@ -322,6 +304,7 @@ impl Session {
             ),
         };
         let current_agent = lock(&self.agent).current();
+        let current_status_line = lock(&self.status_line).clone();
         let current_git = lock(&self.pane_git).clone();
         subscribers.retain_mut(|subscriber| {
             if !subscriber.lagging {
@@ -338,6 +321,14 @@ impl Session {
                             agent,
                             status,
                         });
+                    }
+                    if let Some(status_line) = current_status_line.clone() {
+                        let _ = subscriber
+                            .queue
+                            .try_send(ServerMessage::AgentStatusLineChanged {
+                                session: self.id,
+                                status_line,
+                            });
                     }
                     if let Some(git) = current_git.clone() {
                         let _ = subscriber.queue.try_send(ServerMessage::PaneGitChanged {

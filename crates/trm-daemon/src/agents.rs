@@ -70,10 +70,28 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     if asks_permission && offers_yes {
         return AgentStatus::WaitingApproval;
     }
-    if text.contains("esc to interrupt") || text.contains("esc to cancel") {
+    if text.contains("esc to interrupt")
+        || text.contains("esc to cancel")
+        || has_active_spinner(screen)
+    {
         return AgentStatus::Working;
     }
     AgentStatus::Idle
+}
+
+/// Detects an active Braille spinner line (used by `agy` while thinking/running tools)
+/// near the bottom of the screen, above the input box.
+fn has_active_spinner(screen: &[String]) -> bool {
+    screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(8)
+        .any(|line| {
+            let mut chars = line.trim_start().chars();
+            matches!(chars.next(), Some(c) if ('\u{2801}'..='\u{28FF}').contains(&c))
+                && chars.next() == Some(' ')
+        })
 }
 
 /// Passively parses the rendered `statusline.sh` line from the bottom of an agent's
@@ -1012,6 +1030,22 @@ mod tests {
         assert_eq!(
             classify(&screen("✻ Thinking… (12s · esc to interrupt)")),
             AgentStatus::Working
+        );
+        assert_eq!(
+            classify(&screen(
+                "● Ran 2 commands\n⣻ Running command...\n────────\n>\n────────"
+            )),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            classify(&screen(
+                "● Explored 1 file\n⣷ Reading file...\n────────\n>\n────────\n? for shortcuts   accept-edits · Gemini Hydrogen · high"
+            )),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            classify(&screen("● Done.\n────────\n>\n────────")),
+            AgentStatus::Idle
         );
         assert_eq!(
             classify(&screen(
