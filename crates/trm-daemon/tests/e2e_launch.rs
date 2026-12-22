@@ -316,3 +316,45 @@ fn unknown_command_emits_launch_failed_and_login_path_works() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn killing_a_fresh_command_session_does_not_emit_launch_failed() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+
+    let (pane, _) = client.create_pane(
+        tab,
+        Placement::ColumnsEqual,
+        Some(vec!["sleep".to_owned(), "60".to_owned()]),
+    )?;
+
+    write_frame(
+        &mut client.stream,
+        &ClientMessage::KillSession { session: pane.id },
+    )?;
+
+    let mut saw_killed = false;
+    let mut saw_exited = false;
+    while !(saw_killed && saw_exited) {
+        let Some(msg) = read_frame::<ServerMessage, _>(&mut client.stream)? else {
+            return Err("daemon closed the connection".into());
+        };
+        match msg {
+            ServerMessage::LaunchFailed { session, .. } if session == pane.id => {
+                return Err("KillSession must not emit LaunchFailed".into());
+            }
+            ServerMessage::SessionKilled { session } if session == pane.id => {
+                saw_killed = true;
+            }
+            ServerMessage::SessionExited { session, .. } if session == pane.id => {
+                saw_exited = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

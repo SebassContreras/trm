@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
     CREATE TABLE projects (

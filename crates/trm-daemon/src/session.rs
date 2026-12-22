@@ -18,6 +18,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
     thread,
@@ -150,6 +151,8 @@ pub struct Session {
     started: u64,
     /// Set when the pane was launched with an explicit command (`CreatePane.command`).
     launched_at: Option<Instant>,
+    /// Set when the user explicitly closed or killed the session.
+    terminated_by_user: AtomicBool,
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -911,6 +914,7 @@ impl Sessions {
         }
         let mut closing = lock(&self.closing);
         for (session, (project, tab, pane_name)) in removed {
+            session.terminated_by_user.store(true, Ordering::Relaxed);
             closing.insert(
                 session.id(),
                 ClosingSession {
@@ -1026,6 +1030,7 @@ impl Sessions {
         };
 
         let marker = if let Some((session, (project, tab, pane_name))) = running {
+            session.terminated_by_user.store(true, Ordering::Relaxed);
             let marker = session.marker.clone();
             lock(&self.closing).insert(
                 id,
@@ -1133,6 +1138,7 @@ impl Sessions {
             token,
             started: unix_now(),
             launched_at: record.command.as_ref().map(|_| Instant::now()),
+            terminated_by_user: AtomicBool::new(false),
             emulator: Mutex::new(Emulator {
                 term,
                 processor: Processor::default(),
@@ -1373,10 +1379,11 @@ impl Pump {
                 None
             }
         };
-        if self
-            .session
-            .launched_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        if !self.session.terminated_by_user.load(Ordering::Relaxed)
+            && self
+                .session
+                .launched_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             && exit_code != Some(0)
         {
             self.session.announce_launch_failed(exit_code);

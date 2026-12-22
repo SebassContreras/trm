@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -125,22 +125,8 @@ pub struct AgentCronCommand {
     pub deny_prompts: bool,
     /// `--disable-slash-commands` (Agy: Background `-p` only; Claude: both modes)
     pub disable_slash_commands: bool,
-    /// `agy --print-timeout <dur>` (Background `-p` only)
-    pub print_timeout: Option<String>,
-    /// `claude --max-budget-usd <usd>` (Background `-p` only)
-    pub max_budget_usd: Option<String>,
     /// `--output-format json|stream-json` (Background `-p` only)
     pub output_format: Option<String>,
-    /// `--agent <name>` (both Agy and Claude)
-    pub agent_name: Option<String>,
-    /// Repeatable `--add-dir <dir>` (both Agy and Claude)
-    pub add_dirs: Vec<String>,
-    /// `--json-schema <schema-or-path>` (both Agy and Claude, Background `-p` only)
-    pub json_schema: Option<String>,
-    /// `claude --fallback-model <models>`
-    pub fallback_model: Option<String>,
-    /// `claude --allowed-tools <tools>`
-    pub allowed_tools: Option<String>,
     pub prompt: String,
 }
 
@@ -160,14 +146,7 @@ impl AgentCronCommand {
             no_session_persistence: false,
             deny_prompts: false,
             disable_slash_commands: false,
-            print_timeout: None,
-            max_budget_usd: None,
             output_format: None,
-            agent_name: None,
-            add_dirs: Vec::new(),
-            json_schema: None,
-            fallback_model: None,
-            allowed_tools: None,
             prompt: prompt.into(),
         }
     }
@@ -232,21 +211,12 @@ impl CronCommand {
                 for opt in [
                     spec.model.as_deref(),
                     spec.effort.as_deref(),
-                    spec.print_timeout.as_deref(),
-                    spec.max_budget_usd.as_deref(),
                     spec.output_format.as_deref(),
-                    spec.agent_name.as_deref(),
-                    spec.json_schema.as_deref(),
-                    spec.fallback_model.as_deref(),
-                    spec.allowed_tools.as_deref(),
                 ]
                 .into_iter()
                 .flatten()
                 {
                     check_field(opt)?;
-                }
-                for dir in &spec.add_dirs {
-                    check_field(dir)?;
                 }
                 if self.to_shell_line(CronMode::Background).len() > MAX_CRON_COMMAND_LEN {
                     return Err("rendered agent command exceeds length limit".to_owned());
@@ -273,15 +243,6 @@ impl CronCommand {
         if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             argv.push("--effort".to_owned());
             argv.push(e.to_owned());
-        }
-        if let Some(a) = spec
-            .agent_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            argv.push("--agent".to_owned());
-            argv.push(a.to_owned());
         }
         match (kind, spec.permission) {
             (_, CronPermission::Standard) => {}
@@ -326,7 +287,7 @@ impl CronCommand {
                 argv.push("--no-server".to_owned());
             }
         }
-        // Claude-specific variadic/optional-arg flags that could swallow a positional
+        // Claude-specific optional-arg flags that could swallow a positional
         // prompt in PersistentPane mode unless separated by `--`.
         let mut claude_needs_prompt_sep = false;
         if kind == AgentKind::Claude {
@@ -340,37 +301,6 @@ impl CronCommand {
             if spec.disable_slash_commands {
                 argv.push("--disable-slash-commands".to_owned());
             }
-            if let Some(fb) = spec
-                .fallback_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                argv.push("--fallback-model".to_owned());
-                argv.push(fb.to_owned());
-            }
-            if let Some(tools) = spec
-                .allowed_tools
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                argv.push("--allowed-tools".to_owned());
-                argv.push(tools.to_owned());
-                claude_needs_prompt_sep = true;
-            }
-        }
-        for dir in spec
-            .add_dirs
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            argv.push("--add-dir".to_owned());
-            argv.push(dir.to_owned());
-            if kind == AgentKind::Claude {
-                claude_needs_prompt_sep = true;
-            }
         }
         if mode == CronMode::Background {
             if kind == AgentKind::Agy && spec.disable_slash_commands {
@@ -383,26 +313,6 @@ impl CronCommand {
                 argv.push("--permission-prompts".to_owned());
                 argv.push("none".to_owned());
             }
-            if kind == AgentKind::Agy
-                && let Some(t) = spec
-                    .print_timeout
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                argv.push("--print-timeout".to_owned());
-                argv.push(t.to_owned());
-            }
-            if kind == AgentKind::Claude
-                && let Some(b) = spec
-                    .max_budget_usd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                argv.push("--max-budget-usd".to_owned());
-                argv.push(b.to_owned());
-            }
             if let Some(fmt) = spec
                 .output_format
                 .as_deref()
@@ -411,15 +321,6 @@ impl CronCommand {
             {
                 argv.push("--output-format".to_owned());
                 argv.push(fmt.to_owned());
-            }
-            if let Some(schema) = spec
-                .json_schema
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                argv.push("--json-schema".to_owned());
-                argv.push(schema.to_owned());
             }
         }
         if !trimmed.is_empty() {
@@ -2287,17 +2188,14 @@ mod tests {
         claude.effort = Some("high".to_owned());
         claude.permission = CronPermission::AcceptEdits;
         claude.worktree = true;
-        claude.allowed_tools = Some("Bash(git:*) Read".to_owned());
-        claude.add_dirs = vec!["../shared".to_owned()];
         claude.no_session_persistence = true;
         claude.deny_prompts = true;
-        claude.max_budget_usd = Some("2".to_owned());
         claude.output_format = Some("json".to_owned());
         let claude_cmd = CronCommand::Agent(Box::new(claude));
 
         assert_eq!(
             claude_cmd.to_shell_line(CronMode::Background),
-            "claude --model sonnet --effort high --permission-mode acceptEdits --worktree --allowed-tools 'Bash(git:*) Read' --add-dir ../shared --no-session-persistence --permission-prompts none --max-budget-usd 2 --output-format json -p 'review PRs'"
+            "claude --model sonnet --effort high --permission-mode acceptEdits --worktree --no-session-persistence --permission-prompts none --output-format json -p 'review PRs'"
         );
         assert_eq!(
             claude_cmd.agent_argv(CronMode::PersistentPane),
@@ -2310,10 +2208,6 @@ mod tests {
                 "--permission-mode".to_owned(),
                 "acceptEdits".to_owned(),
                 "--worktree".to_owned(),
-                "--allowed-tools".to_owned(),
-                "Bash(git:*) Read".to_owned(),
-                "--add-dir".to_owned(),
-                "../shared".to_owned(),
                 "--".to_owned(),
                 "review PRs".to_owned(),
             ])
@@ -2324,11 +2218,10 @@ mod tests {
         agy.permission = CronPermission::Plan;
         agy.sandbox = true;
         agy.no_server = true;
-        agy.print_timeout = Some("15m".to_owned());
         let agy_cmd = CronCommand::Agent(Box::new(agy));
         assert_eq!(
             agy_cmd.to_shell_line(CronMode::Background),
-            "agy --model gemini-4-neon-high --mode plan --sandbox --no-server --print-timeout 15m -p 'check '\\''logs'\\'''"
+            "agy --model gemini-4-neon-high --mode plan --sandbox --no-server -p 'check '\\''logs'\\'''"
         );
         assert_eq!(
             agy_cmd.agent_argv(CronMode::PersistentPane),

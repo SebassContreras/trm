@@ -513,6 +513,32 @@ impl Model {
             None => self.tabs.push(tab),
         }
     }
+
+    fn remove_pane_from_tabs(&mut self, session: SessionId) {
+        let Some(idx) = self.tabs.iter().position(|tab| {
+            tab.layout
+                .as_ref()
+                .is_some_and(|layout| layout.panes().contains(&session))
+        }) else {
+            return;
+        };
+        let tab_id = self.tabs[idx].id;
+        let next_layout = self.tabs[idx].layout.take().and_then(|l| l.without(session));
+        if let Some(layout) = next_layout {
+            self.tabs[idx].layout = Some(layout);
+            self.repair_selection();
+        } else {
+            self.remove_tab(tab_id);
+        }
+    }
+
+    fn drop_pane_state(&mut self, session: SessionId) {
+        self.panes.remove(&session);
+        self.agents.remove(&session);
+        self.status_lines.remove(&session);
+        self.pane_git.remove(&session);
+        self.remove_pane_from_tabs(session);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -658,9 +684,10 @@ impl Handle {
     pub fn send_input(&self, session: SessionId, data: Vec<u8>) {
         let snapped = {
             let mut model = lock(&self.shared.model);
-            if let Some(pane) = model.panes.get_mut(&session)
-                && pane.term.grid().display_offset() != 0
-            {
+            let Some(pane) = model.panes.get_mut(&session) else {
+                return;
+            };
+            if pane.term.grid().display_offset() != 0 {
                 pane.term.scroll_display(Scroll::Bottom);
                 true
             } else {
@@ -1079,6 +1106,17 @@ impl Handle {
     }
 
     pub fn kill_session(&self, session: SessionId) {
+        {
+            let mut model = lock(&self.shared.model);
+            model.drop_pane_state(session);
+            model.processes.retain(|p| p.session != session);
+        }
+        self.shared.touch(
+            DirtyFlags::TERMINAL
+                .union(DirtyFlags::PROJECTS)
+                .union(DirtyFlags::AGENTS)
+                .union(DirtyFlags::PROCESSES),
+        );
         self.shared.post(ClientMessage::KillSession { session });
         self.shared.post(ClientMessage::ListProcesses);
     }
@@ -1980,8 +2018,14 @@ impl Shared {
                 DirtyFlags::PROCESSES
             }
             ServerMessage::SessionKilled { session } => {
+                self.drop_pane(sync, session);
                 lock(&self.model).processes.retain(|p| p.session != session);
-                DirtyFlags::PROCESSES
+                sync.closed.insert(session);
+                self.post(ClientMessage::ListTabs);
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::PROJECTS)
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::CronRunKilled { run } => {
                 let mut model = lock(&self.model);
@@ -2128,13 +2172,7 @@ impl Shared {
     }
 
     fn drop_pane(&self, sync: &mut Sync, session: SessionId) {
-        {
-            let mut model = lock(&self.model);
-            model.panes.remove(&session);
-            model.agents.remove(&session);
-            model.status_lines.remove(&session);
-            model.pane_git.remove(&session);
-        }
+        lock(&self.model).drop_pane_state(session);
         sync.processors.remove(&session);
         sync.attached.remove(&session);
     }
@@ -2631,5 +2669,72 @@ mod tab_tests {
         assert!(m.git_diff.is_none());
         assert!(!m.fs_opened.contains(&P));
         assert!(m.pending_launch.is_none());
+    }
+
+    #[test]
+    fn kill_session_drops_pane_updates_tabs_and_skips_subsequent_pty_input() {
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let mut m = model(1);
+        let killed = SessionId(10);
+        let survivor = SessionId(11);
+        m.tabs[0].layout = Some(Layout::Split {
+            axis: trm_proto::SplitAxis::Vertical,
+            ratio: 500,
+            first: Box::new(Layout::Pane(killed)),
+            second: Box::new(Layout::Pane(survivor)),
+        });
+        m.panes.insert(
+            survivor,
+            PaneView::new(
+                PaneInfo {
+                    id: survivor,
+                    tab: TabId(1),
+                    name: "s11".to_owned(),
+                    running: true,
+                    pinned_cells: None,
+                },
+                80,
+                24,
+            ),
+        );
+        m.agents
+            .insert(killed, (trm_proto::AgentKind::Claude, trm_proto::AgentStatus::Working));
+        m.focused = Some(killed);
+
+        let handle = Handle {
+            shared: Arc::new(Shared {
+                model: Mutex::new(m),
+                dirty: DirtySignal::new(DirtyFlags::NONE),
+                requests,
+                default_size: (80, 24),
+            }),
+        };
+
+        handle.kill_session(killed);
+
+        // Immediately removed from panes, agents, and tab layout; focus moves to survivor.
+        handle.read(|m| {
+            assert!(!m.panes.contains_key(&killed));
+            assert!(!m.agents.contains_key(&killed));
+            assert_eq!(m.focused, Some(survivor));
+            assert_eq!(
+                m.tabs[0].layout,
+                Some(Layout::Pane(survivor))
+            );
+        });
+
+        // Subsequent input to the killed session must not be posted to the daemon.
+        handle.send_input(killed, b"abc".to_vec());
+        let mut messages = Vec::new();
+        while let Ok(msg) = inbox.try_recv() {
+            messages.push(msg);
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                ClientMessage::KillSession { session },
+                ClientMessage::ListProcesses,
+            ] if *session == killed
+        ));
     }
 }

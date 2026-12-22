@@ -1,5 +1,5 @@
-//! Pure UI helpers for the scheduled-jobs panel: runner options, labels, directory splitting,
-//! and timestamp/run-history formatting.
+//! Pure UI helpers for the scheduled-jobs panel: runner options, labels, and
+//! timestamp/run-history formatting.
 
 use trm_proto::{AgentKind, CronPermission, CronRunInfo, CronRunStatus};
 
@@ -51,48 +51,8 @@ pub const EFFORT_LEVELS: &[Option<&str>] = &[
     Some("max"),
 ];
 
-/// Effort levels accepted by `agy --effort` (optional override; most `agy` model IDs include it).
-pub const EFFORT_LEVELS_AGY: &[Option<&str>] = &[
-    None,
-    Some("none"),
-    Some("low"),
-    Some("medium"),
-    Some("high"),
-    Some("xhigh"),
-    Some("max"),
-];
-
-/// Preset durations for `agy --print-timeout` (Background `-p` mode only).
-pub const PRINT_TIMEOUTS: &[Option<&str>] = &[
-    None,
-    Some("2m"),
-    Some("5m"),
-    Some("15m"),
-    Some("30m"),
-    Some("1h"),
-];
-
-/// Preset USD spend ceilings for `claude --max-budget-usd` (Background `-p` mode only).
-pub const MAX_BUDGETS: &[Option<&str>] = &[
-    None,
-    Some("0.50"),
-    Some("1"),
-    Some("2"),
-    Some("5"),
-    Some("10"),
-];
-
 /// Output formats accepted by both `agy --output-format` and `claude --output-format` (`-p` mode).
 pub const OUTPUT_FORMATS: &[Option<&str>] = &[None, Some("json"), Some("stream-json")];
-
-/// Splits a comma-separated directory list from the form into clean non-empty paths.
-pub fn split_add_dirs(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
 
 /// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS` in `zone_name` (falling back to UTC).
 pub fn format_datetime(unix_secs: u64, zone_name: &str) -> String {
@@ -184,14 +144,5 @@ mod tests {
             ..run
         };
         assert_eq!(run_line(&pane_run, "UTC"), "ok · 2025-12-22 13:00:05");
-    }
-
-    #[test]
-    fn split_add_dirs_trims_and_ignores_blanks() {
-        assert_eq!(
-            split_add_dirs(" ../shared , , /opt/tools "),
-            vec!["../shared", "/opt/tools"]
-        );
-        assert!(split_add_dirs("   ").is_empty());
     }
 }
