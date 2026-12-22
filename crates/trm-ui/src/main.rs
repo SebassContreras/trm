@@ -7,6 +7,7 @@ mod client;
 mod closing;
 mod commands;
 mod cron;
+mod daemons;
 mod files;
 mod geometry;
 mod keymap;
@@ -163,6 +164,7 @@ pub(crate) struct Drag {
 
 struct TerminalView {
     handle: Handle,
+    daemons: daemons::DaemonManager,
     focus: FocusHandle,
     workbench: workbench::Workbench,
     keymap: Keymap,
@@ -178,6 +180,8 @@ struct TerminalView {
     pending_layout_save_json: Option<String>,
     /// Active debounce timer task for auto-saving the global workbench layout.
     layout_save_task: Option<Task<()>>,
+    /// Active push-wakeup watcher bound to the currently selected daemon.
+    _watch_task: Task<()>,
 }
 
 impl TerminalView {
@@ -189,10 +193,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let handle = Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS);
-        Self::new_with_handle(handle, keymap, keymap_problems, window, cx)
+        let cfg_path = daemons::config_path();
+        let (config, warning) = match cfg_path.as_deref() {
+            Some(path) => daemons::load_from(path, &daemon_path, socket.as_deref()),
+            None => (daemons::default_config(&daemon_path, socket.as_deref()), None),
+        };
+        let daemons =
+            daemons::DaemonManager::start(config, cfg_path, warning, INITIAL_COLS, INITIAL_ROWS);
+        let handle = daemons
+            .active_handle()
+            .unwrap_or_else(|| Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS));
+        Self::new_with_daemons(handle, daemons, keymap, keymap_problems, window, cx)
     }
 
+    #[cfg(test)]
     fn new_with_handle(
         handle: Handle,
         keymap: Keymap,
@@ -200,27 +214,85 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let daemons = daemons::DaemonManager::single_for_test(handle.clone());
+        Self::new_with_daemons(handle, daemons, keymap, keymap_problems, window, cx)
+    }
 
-        // Wake GPUI immediately when the daemon thread mutates the model (zero polling) and
-        // notify only the cached panel(s) whose data actually changed.
-        let watched = handle.clone();
+    fn spawn_dirty_watcher(
+        handle: Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let dirty = watched.wait_dirty().await;
+                let dirty = handle.wait_dirty().await;
                 let updated = this.update(cx, |view, cx| view.apply_dirty(dirty, cx));
                 if updated.is_err() {
                     break;
                 }
             }
         })
+    }
+
+    fn switch_to_daemon(&mut self, handle: Handle, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle = handle.clone();
+        let daemon_name = self.daemons.active_name();
+        self._watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
+        self.workbench.set_handle(handle.clone(), cx);
+        self.workbench.cron_global.update(cx, |panel, cx| {
+            panel.set_daemon_name(Some(daemon_name));
+            cx.notify();
+        });
+        handle.refresh();
+        self.apply_dirty(DirtyFlags::ALL, cx);
+    }
+
+    fn new_with_daemons(
+        handle: Handle,
+        daemons: daemons::DaemonManager,
+        keymap: Keymap,
+        keymap_problems: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Wake GPUI immediately when the active daemon mutates its model.
+        let watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
+
+        // Drain daemon switch requests from ProjectsPanel / DaemonsPanel promptly.
+        let switch_daemons = daemons.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let Some((_, next_handle)) = switch_daemons.take_switch_request() else {
+                    continue;
+                };
+                let ok = this.update_in(cx, |view, window, cx| {
+                    view.switch_to_daemon(next_handle, window, cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
         .detach();
 
-        // Background sync for out-of-band daemon changes (cron runs, CLI tabs, git/proc panels).
-        let sync_handle = handle.clone();
-        cx.spawn_in(window, async move |_this, cx| {
+        // Background sync for out-of-band daemon changes across all connected daemons.
+        let sync_daemons = daemons.clone();
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(SYNC_EVERY).await;
-                sync_handle.refresh();
+                for (_, h) in sync_daemons.all_handles() {
+                    h.refresh();
+                }
+                let ok = this.update(cx, |view, cx| {
+                    view.workbench.projects.update(cx, |_, cx| cx.notify());
+                    view.workbench.daemons.update(cx, |_, cx| cx.notify());
+                });
+                if ok.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -234,11 +306,16 @@ impl TerminalView {
         let focus = cx.focus_handle();
         let mut workbench = workbench::create_workbench(
             handle.clone(),
+            daemons.clone(),
             keymap.clone(),
             cell_width,
             window,
             cx,
         );
+        let initial_daemon_name = daemons.active_name();
+        workbench.cron_global.update(cx, |panel, _| {
+            panel.set_daemon_name(Some(initial_daemon_name));
+        });
         let centre_focus = workbench.centre.read(cx).focus_handle(cx);
         let centre_for_toggle = workbench.centre.clone();
         let toggle_sub = cx.subscribe_in(
@@ -331,6 +408,7 @@ impl TerminalView {
 
         Self {
             handle,
+            daemons,
             focus,
             workbench,
             keymap,
@@ -340,6 +418,7 @@ impl TerminalView {
             applied_global_layout: false,
             pending_layout_save_json: None,
             layout_save_task: None,
+            _watch_task: watch_task,
         }
     }
 

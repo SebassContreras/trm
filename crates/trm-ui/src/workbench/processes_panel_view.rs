@@ -32,6 +32,10 @@ impl ProcessesPanel {
             state: ProcessesState::default(),
         }
     }
+
+    pub fn set_handle(&mut self, handle: Handle) {
+        self.handle = handle;
+    }
 }
 
 impl BasePanel for ProcessesPanel {

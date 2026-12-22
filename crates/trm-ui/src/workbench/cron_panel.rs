@@ -306,6 +306,7 @@ fn format_bytes(bytes: u64) -> String {
 pub struct CronPanel {
     scope: CronScope,
     handle: Handle,
+    daemon_name: Option<String>,
     focus: FocusHandle,
     expanded: HashSet<CronJobId>,
     expanded_runs: HashSet<CronRunId>,
@@ -325,6 +326,7 @@ impl CronPanel {
         Self {
             scope,
             handle,
+            daemon_name: None,
             focus: cx.focus_handle(),
             expanded: HashSet::new(),
             expanded_runs: HashSet::new(),
@@ -333,6 +335,19 @@ impl CronPanel {
             confirm_delete: None,
             form_request,
         }
+    }
+
+    pub fn set_daemon_name(&mut self, name: Option<String>) {
+        self.daemon_name = name;
+    }
+
+    pub fn set_handle(&mut self, handle: Handle) {
+        self.handle = handle;
+        self.form = None;
+        self.confirm_delete = None;
+        self.expanded.clear();
+        self.expanded_runs.clear();
+        self.full_log_runs.clear();
     }
 
     pub fn open_new_job_form(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
@@ -457,8 +472,11 @@ impl BasePanel for CronPanel {
 impl Panel for CronPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match self.scope {
-            CronScope::Project => "Cron (project)",
-            CronScope::Global => "Cron (global)",
+            CronScope::Project => "Cron (project)".to_owned(),
+            CronScope::Global => match self.daemon_name.as_deref() {
+                Some(name) if !name.is_empty() => format!("Cron ({name})"),
+                _ => "Cron (global)".to_owned(),
+            },
         }
     }
 }

@@ -38,6 +38,7 @@ use trm_proto::{
 use crate::{
     changes::{DiffView, GitView},
     closing::{self, Closing},
+    daemons::DaemonTransport,
     files::{Listing, Preview, parent_of},
     geometry::GridSpot,
     processes_panel::Target,
@@ -631,7 +632,7 @@ impl DirtySignal {
 struct Shared {
     model: Mutex<Model>,
     dirty: DirtySignal,
-    requests: SyncSender<ClientMessage>,
+    requests: Mutex<Option<SyncSender<ClientMessage>>>,
     /// Size given to panes created before the view has measured them.
     default_size: (u16, u16),
 }
@@ -647,17 +648,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Handle {
     /// Connects through `wsl.exe` on a background thread and returns immediately.
+    #[allow(dead_code)]
     pub fn start(daemon_path: String, socket: Option<String>, cols: u16, rows: u16) -> Self {
+        Self::start_transport(
+            DaemonTransport::Wsl {
+                distro: None,
+                daemon_path,
+                socket,
+            },
+            cols,
+            rows,
+        )
+    }
+
+    /// Connects through the configured transport (`wsl.exe` or `ssh.exe`) on a background thread.
+    pub fn start_transport(transport: DaemonTransport, cols: u16, rows: u16) -> Self {
         let (requests, inbox) = sync_channel(REQUEST_QUEUE);
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
             dirty: DirtySignal::new(DirtyFlags::ALL),
-            requests,
+            requests: Mutex::new(Some(requests)),
             default_size: (cols, rows),
         });
         let worker = Arc::clone(&shared);
-        thread::spawn(move || worker.run(&daemon_path, socket.as_deref(), inbox));
+        thread::spawn(move || worker.run(&transport, inbox));
         Self { shared }
+    }
+
+    /// Closes the request channel so the worker thread terminates and drops the child transport.
+    /// The remote/local daemon and its shells keep running.
+    pub fn disconnect(&self) {
+        let _ = lock(&self.shared.requests).take();
+        self.shared.touch(DirtyFlags::ALL);
     }
 
     #[cfg(test)]
@@ -666,7 +688,7 @@ impl Handle {
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
             dirty: DirtySignal::new(DirtyFlags::NONE),
-            requests,
+            requests: Mutex::new(Some(requests)),
             default_size: (80, 24),
         });
         Self { shared }
@@ -1512,9 +1534,14 @@ impl Shared {
     }
 
     fn post(&self, message: ClientMessage) {
-        match self.requests.try_send(message) {
+        let guard = lock(&self.requests);
+        let Some(sender) = guard.as_ref() else {
+            return;
+        };
+        match sender.try_send(message) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                drop(guard);
                 self.fail("request queue is full: the daemon is not reading".to_owned());
             }
             // The worker already ended and recorded why in the status.
@@ -1527,13 +1554,30 @@ impl Shared {
         self.touch(DirtyFlags::ALL);
     }
 
-    fn run(
-        self: &Arc<Self>,
-        daemon_path: &str,
-        socket: Option<&str>,
-        inbox: Receiver<ClientMessage>,
-    ) {
-        let transport = match StdioTransport::spawn_wsl(daemon_path, socket) {
+    fn run(self: &Arc<Self>, transport_cfg: &DaemonTransport, inbox: Receiver<ClientMessage>) {
+        let (transport_label, spawned) = match transport_cfg {
+            DaemonTransport::Wsl {
+                distro,
+                daemon_path,
+                socket,
+            } => (
+                "wsl",
+                StdioTransport::spawn_wsl_distro(
+                    distro.as_deref(),
+                    daemon_path,
+                    socket.as_deref(),
+                ),
+            ),
+            DaemonTransport::Ssh {
+                host,
+                daemon_path,
+                socket,
+            } => (
+                "ssh",
+                StdioTransport::spawn_ssh(host, daemon_path, socket.as_deref()),
+            ),
+        };
+        let transport = match spawned {
             Ok(transport) => transport,
             Err(e) => return self.fail(e.to_string()),
         };
@@ -1547,7 +1591,7 @@ impl Shared {
             let message = if stderr.is_empty() {
                 e.to_string()
             } else {
-                format!("{e} (wsl: {stderr})")
+                format!("{e} ({transport_label}: {stderr})")
             };
             self.fail(message);
         }
@@ -2405,7 +2449,7 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
-                requests,
+                requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
         };
@@ -2444,7 +2488,7 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
-                requests,
+                requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
         };
@@ -2508,7 +2552,7 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
-                requests,
+                requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
         };
@@ -2705,7 +2749,7 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
-                requests,
+                requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
         };

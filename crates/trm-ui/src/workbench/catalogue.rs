@@ -20,6 +20,7 @@ pub const GIT_PANEL_NAME: &str = "trm.git";
 pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
 pub const CRON_GLOBAL_PANEL_NAME: &str = "trm.cron_global";
 pub const PROCESSES_PANEL_NAME: &str = "trm.processes";
+pub const DAEMONS_PANEL_NAME: &str = "trm.daemons";
 pub const SETTINGS_PANEL_NAME: &str = "trm.settings";
 
 /// Which side dock a tool panel belongs to by default.
@@ -118,11 +119,19 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         default_open: false,
     },
     PanelEntry {
+        panel_name: DAEMONS_PANEL_NAME,
+        title: "Daemons",
+        icon: "server",
+        default_dock: DefaultDock::Right,
+        default_order: 3,
+        default_open: false,
+    },
+    PanelEntry {
         panel_name: SETTINGS_PANEL_NAME,
         title: "Settings",
         icon: "settings",
         default_dock: DefaultDock::Right,
-        default_order: 3,
+        default_order: 4,
         default_open: false,
     },
 ];
@@ -196,7 +205,7 @@ mod tests {
     #[test]
     fn catalogue_has_unique_names_and_default_places() {
         assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
-        assert_eq!(PANEL_CATALOGUE.len(), 8);
+        assert_eq!(PANEL_CATALOGUE.len(), 9);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
             vec![PROJECTS_PANEL_NAME, AGENTS_PANEL_NAME]

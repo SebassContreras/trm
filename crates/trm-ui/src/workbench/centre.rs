@@ -140,6 +140,16 @@ pub struct CentrePanel {
 }
 
 impl CentrePanel {
+    pub fn set_handle(&mut self, handle: Handle) {
+        self.handle = handle;
+        self.drag = None;
+        self.selecting = None;
+        self.pane_menu = None;
+        self.renaming_tab = None;
+        self.worktree_menu_open = false;
+        self.creating_worktree = None;
+    }
+
     pub fn new(handle: Handle, cell_width: Pixels, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         Self {

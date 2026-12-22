@@ -31,6 +31,10 @@ impl FilesPanel {
             focus: cx.focus_handle(),
         }
     }
+
+    pub fn set_handle(&mut self, handle: Handle) {
+        self.handle = handle;
+    }
 }
 
 impl BasePanel for FilesPanel {

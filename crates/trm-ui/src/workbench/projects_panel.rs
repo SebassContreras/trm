@@ -1,11 +1,12 @@
 //! Dockable Projects panel with project lifecycle actions (close, remove, trash folder).
 
+use std::collections::HashSet;
+
 use gpui_kit::{
     App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, Render, Window,
     component::{
-        IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        button::Button,
         dock::{BasePanel, Panel, PanelEvent},
     },
     div,
@@ -17,9 +18,14 @@ use trm_proto::{ProjectId, WorkbenchScope};
 use super::{catalogue::PROJECTS_PANEL_NAME, small_button};
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR,
-    TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
+    TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY,
+    client::{Handle, Status},
+    daemons::{DaemonId, DaemonManager, DaemonTransport},
     pick_project_folder_with_handle, status_dot,
 };
+
+const COLOR_CONNECTED: u32 = 0x22c55e;
+const COLOR_CONNECTING: u32 = 0xeab308;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LifecycleConfirm {
@@ -54,31 +60,86 @@ enum LifecycleConfirm {
 
 pub struct ProjectsPanel {
     handle: Handle,
+    daemons: DaemonManager,
     focus: FocusHandle,
-    menu_project: Option<ProjectId>,
+    menu_project: Option<(DaemonId, ProjectId)>,
     confirm: Option<LifecycleConfirm>,
+    collapsed: HashSet<DaemonId>,
+    adding_remote_for: Option<DaemonId>,
+    remote_path_input: String,
 }
 
 impl ProjectsPanel {
-    pub fn new(handle: Handle, cx: &mut Context<Self>) -> Self {
+    pub fn new(handle: Handle, daemons: DaemonManager, cx: &mut Context<Self>) -> Self {
         Self {
             handle,
+            daemons,
             focus: cx.focus_handle(),
             menu_project: None,
             confirm: None,
+            collapsed: HashSet::new(),
+            adding_remote_for: None,
+            remote_path_input: String::new(),
         }
     }
 
-    fn project_choices(&self) -> Vec<(ProjectId, String, String)> {
-        self.handle.read(|m| {
-            m.projects
-                .iter()
-                .map(|p| (p.id, p.name.clone(), p.root.clone()))
-                .collect()
-        })
+    pub fn set_handle(&mut self, handle: Handle) {
+        self.handle = handle;
+        self.menu_project = None;
+        self.confirm = None;
+    }
+
+    fn submit_remote_project(&mut self, daemon_id: &DaemonId, cx: &mut Context<Self>) {
+        let path = self.remote_path_input.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        if let Some(handle) = self.daemons.handle_for(daemon_id) {
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            let name = trimmed
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or(trimmed)
+                .to_owned();
+            handle.new_project(name, path);
+        }
+        self.adding_remote_for = None;
+        self.remote_path_input.clear();
+        cx.notify();
     }
 
     fn on_confirm_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if let Some(daemon_id) = self.adding_remote_for.clone() {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.adding_remote_for = None;
+                    self.remote_path_input.clear();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.submit_remote_project(&daemon_id, cx);
+                }
+                "backspace" => {
+                    self.remote_path_input.pop();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {
+                    if !(keystroke.modifiers.control || keystroke.modifiers.alt)
+                        && let Some(ch) = keystroke.key_char.as_deref()
+                    {
+                        self.remote_path_input
+                            .extend(ch.chars().filter(|c| !c.is_control()));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         let Some(confirm) = &mut self.confirm else {
             return;
         };
@@ -132,19 +193,9 @@ impl Panel for ProjectsPanel {
     fn toolbar_buttons(
         &mut self,
         _: &mut Window,
-        cx: &mut Context<Self>,
+        _: &mut Context<Self>,
     ) -> Option<Vec<Button>> {
-        let handle = self.handle.clone();
-        let add = Button::new("projects-add-folder")
-            .icon(IconName::Plus)
-            .xsmall()
-            .ghost()
-            .tooltip("Add project folder")
-            .on_click(move |_, _, cx| {
-                pick_project_folder_with_handle(handle.clone(), cx);
-            });
-        let _ = cx;
-        Some(vec![add])
+        None
     }
 }
 
@@ -158,30 +209,243 @@ impl Focusable for ProjectsPanel {
 
 impl Render for ProjectsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_project = self.handle.read(|m| m.active_project());
-        let choices = self.project_choices();
+        let active_daemon = self.daemons.active_id();
+        let entries = self.daemons.entries();
 
-        let body: Vec<Div> = if choices.is_empty() {
-            vec![
-                div()
-                    .px(px(12.0))
-                    .py(px(16.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child("No projects open. Use + to add a folder."),
-            ]
-        } else {
-            choices
-                .into_iter()
-                .map(|(id, name, root)| {
-                    let active = active_project == Some(id);
-                    let menu_open = self.menu_project == Some(id);
-                    let ((tabs, panes, crons), agent_statuses) = self.handle.read(|m| {
+        let body: Vec<Div> = entries
+            .into_iter()
+            .map(|entry| {
+                let daemon_id = entry.id.clone();
+                let is_active_daemon = daemon_id == active_daemon;
+                let expanded = !self.collapsed.contains(&daemon_id);
+                let daemon_handle = self.daemons.handle_for(&daemon_id);
+                let status = daemon_handle
+                    .as_ref()
+                    .map(|h| h.read(|m| m.status.clone()));
+                let dot_color = match &status {
+                    Some(Status::Connected) => COLOR_CONNECTED,
+                    Some(Status::Connecting) => COLOR_CONNECTING,
+                    Some(Status::Failed(_)) => DANGER_COLOR,
+                    None => TEXT_MUTED,
+                };
+                let arrow = if expanded { "▾" } else { "▸" };
+                let is_ssh = matches!(entry.transport, DaemonTransport::Ssh { .. });
+                let id_toggle = daemon_id.clone();
+                let id_add = daemon_id.clone();
+                let handle_for_add = daemon_handle.clone();
+
+                let header_row = div()
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .bg(rgb(BAR_COLOR))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_COLOR))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    if !this.collapsed.remove(&id_toggle) {
+                                        this.collapsed.insert(id_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(arrow),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if is_active_daemon {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_COLOR
+                                    }))
+                                    .child(entry.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                            .cursor_pointer()
+                            .child("+")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.collapsed.remove(&id_add);
+                                    if is_ssh {
+                                        this.adding_remote_for = Some(id_add.clone());
+                                        this.remote_path_input.clear();
+                                        this.focus.focus(window, cx);
+                                    } else if let Some(handle) = handle_for_add.clone() {
+                                        pick_project_folder_with_handle(handle, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+
+                let mut section = div().flex_none().flex().flex_col().child(header_row);
+                if !expanded {
+                    return section;
+                }
+
+                if self.adding_remote_for.as_ref() == Some(&daemon_id) {
+                    let submit_id = daemon_id.clone();
+                    let display = if self.remote_path_input.is_empty() {
+                        "/path/to/project".to_owned()
+                    } else {
+                        self.remote_path_input.clone()
+                    };
+                    let color = if self.remote_path_input.is_empty() {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    section = section.child(
+                        div()
+                            .mx(px(8.0))
+                            .my(px(6.0))
+                            .p(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(BAR_COLOR))
+                            .border_1()
+                            .border_color(rgb(FOCUS_COLOR))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("Remote path on {}:", entry.name)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(SIDEBAR_COLOR))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(color))
+                                    .child(display),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(4.0))
+                                    .child(small_button("Cancel").on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            this.adding_remote_for = None;
+                                            this.remote_path_input.clear();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(small_button("Add").on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.submit_remote_project(&submit_id, cx);
+                                        }),
+                                    )),
+                            ),
+                    );
+                }
+
+                let Some(daemon_handle) = daemon_handle else {
+                    return section.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Disconnected"),
+                    );
+                };
+
+                if let Some(Status::Failed(err)) = status {
+                    return section.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(DANGER_COLOR))
+                            .child(err),
+                    );
+                }
+
+                let (active_project, choices) = daemon_handle.read(|m| {
+                    (
+                        m.active_project(),
+                        m.projects
+                            .iter()
+                            .map(|p| (p.id, p.name.clone(), p.root.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+
+                if choices.is_empty() {
+                    return section.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("No projects open. Use + to add a folder."),
+                    );
+                }
+
+                for (id, name, root) in choices {
+                    let active = is_active_daemon && active_project == Some(id);
+                    let menu_key = (daemon_id.clone(), id);
+                    let menu_open = self.menu_project.as_ref() == Some(&menu_key);
+                    let ((tabs, panes, crons), agent_statuses) = daemon_handle.read(|m| {
                         (
                             m.project_destruction_counts(id),
                             m.project_agent_statuses(id),
                         )
                     });
+                    let row_daemon_id = daemon_id.clone();
+                    let row_handle = daemon_handle.clone();
+                    let menu_key_click = menu_key.clone();
 
                     let header = div()
                         .flex()
@@ -207,11 +471,12 @@ impl Render for ProjectsPanel {
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                                         cx.stop_propagation();
-                                        this.menu_project = if this.menu_project == Some(id) {
-                                            None
+                                        if this.menu_project.as_ref() == Some(&menu_key_click) {
+                                            this.menu_project = None;
                                         } else {
-                                            Some(id)
-                                        };
+                                            this.daemons.request_switch(&menu_key_click.0);
+                                            this.menu_project = Some(menu_key_click.clone());
+                                        }
                                         cx.notify();
                                     }),
                                 ),
@@ -238,7 +503,10 @@ impl Render for ProjectsPanel {
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                                 this.menu_project = None;
-                                this.handle.select_project(id);
+                                if !is_active_daemon {
+                                    this.daemons.request_switch(&row_daemon_id);
+                                }
+                                row_handle.select_project(id);
                                 cx.notify();
                             }),
                         );
@@ -404,10 +672,11 @@ impl Render for ProjectsPanel {
                                 ),
                         );
                     }
-                    container
-                })
-                .collect()
-        };
+                    section = section.child(container);
+                }
+                section
+            })
+            .collect();
 
         let confirm_box = self.confirm.as_ref().map(|confirm| match confirm {
             LifecycleConfirm::Close {

@@ -5,6 +5,7 @@ pub mod cards;
 pub mod catalogue;
 pub mod centre;
 pub mod cron_panel;
+pub mod daemons_panel;
 pub mod files_panel;
 pub mod git_panel;
 pub mod git_strip;
@@ -34,11 +35,13 @@ use self::{
     agents_panel::AgentsPanel,
     catalogue::{
         AGENTS_PANEL_NAME, CENTRE_PANEL_NAME, CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME,
-        DefaultDock, FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE, PROCESSES_PANEL_NAME,
-        PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME, default_dock_panels, validate_catalogue,
+        DAEMONS_PANEL_NAME, DefaultDock, FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE,
+        PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME, default_dock_panels,
+        validate_catalogue,
     },
     centre::CentrePanel,
     cron_panel::{CronFormRequest, CronPanel, CronScope},
+    daemons_panel::DaemonsPanel,
     files_panel::FilesPanel,
     git_panel::GitPanel,
     layout_math::{DEFAULT_LEFT_DOCK_WIDTH, clamp_dock_extent},
@@ -47,7 +50,10 @@ use self::{
     projects_panel::ProjectsPanel,
     settings_panel::{SettingsAction, SettingsPanel},
 };
-use crate::{BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle, keymap::Keymap};
+use crate::{
+    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
+    daemons::DaemonManager, keymap::Keymap,
+};
 
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -84,6 +90,7 @@ pub struct Workbench {
     pub cron_project: Entity<CronPanel>,
     pub cron_global: Entity<CronPanel>,
     pub processes: Entity<ProcessesPanel>,
+    pub daemons: Entity<DaemonsPanel>,
     pub settings: Entity<SettingsPanel>,
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
     pub settings_action: Rc<Cell<Option<SettingsAction>>>,
@@ -96,6 +103,47 @@ impl Workbench {
         self.subscriptions.push(sub);
     }
 
+    /// Points every panel in the workbench at `handle` when switching active daemons.
+    pub fn set_handle(&mut self, handle: Handle, cx: &mut App) {
+        self.centre.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.projects.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.agents.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.files.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.git.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.cron_project.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.cron_global.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.processes.update(cx, |p, cx| {
+            p.set_handle(handle.clone());
+            cx.notify();
+        });
+        self.settings.update(cx, |p, cx| {
+            p.set_handle(handle);
+            cx.notify();
+        });
+        self.daemons.update(cx, |_, cx| cx.notify());
+    }
+
     fn panel_handle_for(&self, panel_name: &str) -> Option<Arc<dyn BasePanelView>> {
         match panel_name {
             PROJECTS_PANEL_NAME => Some(panel_handle(self.projects.clone())),
@@ -105,6 +153,7 @@ impl Workbench {
             CRON_PROJECT_PANEL_NAME => Some(panel_handle(self.cron_project.clone())),
             CRON_GLOBAL_PANEL_NAME => Some(panel_handle(self.cron_global.clone())),
             PROCESSES_PANEL_NAME => Some(panel_handle(self.processes.clone())),
+            DAEMONS_PANEL_NAME => Some(panel_handle(self.daemons.clone())),
             SETTINGS_PANEL_NAME => Some(panel_handle(self.settings.clone())),
             _ => None,
         }
@@ -145,6 +194,10 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
     register_panel(cx, PROCESSES_PANEL_NAME, move |_, _, _| {
         panel_handle(processes.clone())
     });
+    let daemons = wb.daemons.clone();
+    register_panel(cx, DAEMONS_PANEL_NAME, move |_, _, _| {
+        panel_handle(daemons.clone())
+    });
     let settings = wb.settings.clone();
     register_panel(cx, SETTINGS_PANEL_NAME, move |_, _, _| {
         panel_handle(settings.clone())
@@ -154,6 +207,7 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
 /// Creates the `DockArea` with `CentrePanel` and default docks from `PANEL_CATALOGUE`.
 pub fn create_workbench(
     handle: Handle,
+    daemons: DaemonManager,
     keymap: Keymap,
     cell_width: gpui_kit::Pixels,
     window: &mut Window,
@@ -165,7 +219,7 @@ pub fn create_workbench(
     let settings_action = Rc::new(Cell::new(None));
     let last_saved_layout_json = Rc::new(RefCell::new(None));
     let centre = cx.new(|cx| CentrePanel::new(handle.clone(), cell_width, cx));
-    let projects = cx.new(|cx| ProjectsPanel::new(handle.clone(), cx));
+    let projects = cx.new(|cx| ProjectsPanel::new(handle.clone(), daemons.clone(), cx));
     let agents = cx.new(|cx| AgentsPanel::new(handle.clone(), cx));
     let files = cx.new(|cx| FilesPanel::new(handle.clone(), cx));
     let git = cx.new(|cx| GitPanel::new(handle.clone(), cx));
@@ -186,6 +240,7 @@ pub fn create_workbench(
         )
     });
     let processes = cx.new(|cx| ProcessesPanel::new(handle.clone(), cx));
+    let daemons_panel = cx.new(|cx| DaemonsPanel::new(daemons, cx));
     let settings = cx.new(|cx| {
         SettingsPanel::new(
             handle,
@@ -208,6 +263,7 @@ pub fn create_workbench(
         cron_project,
         cron_global,
         processes,
+        daemons: daemons_panel,
         settings,
         cron_form_request,
         settings_action,
@@ -513,7 +569,14 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let mut wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
+            let mut wb = create_workbench(
+                handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
             let centre_for_toggle = wb.centre.clone();
             let sub = cx.subscribe_in(
                 &wb.dock_area,
@@ -577,7 +640,14 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
+            let wb = create_workbench(
+                handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
             TestWorkbenchView { wb }
         });
         window_cx.run_until_parked();
@@ -601,7 +671,14 @@ mod gpui_tests {
 
         let handle = Handle::disconnected_for_test();
         let (view, window_cx) = cx.add_window_view(|window, cx| {
-            let wb = create_workbench(handle.clone(), crate::keymap::Keymap::defaults(), px(9.0), window, cx);
+            let wb = create_workbench(
+                handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
             TestWorkbenchView { wb }
         });
         window_cx.run_until_parked();
@@ -641,6 +718,7 @@ mod gpui_tests {
         let (view, window_cx) = cx.add_window_view(|window, cx| {
             let wb = create_workbench(
                 handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -700,6 +778,7 @@ mod gpui_tests {
         let (view, window_cx) = cx.add_window_view(|window, cx| {
             let wb = create_workbench(
                 handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
