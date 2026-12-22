@@ -148,6 +148,8 @@ impl CentrePanel {
         self.renaming_tab = None;
         self.worktree_menu_open = false;
         self.creating_worktree = None;
+        self.placed_panes.clear();
+        self.placed_dividers.clear();
     }
 
     pub fn new(handle: Handle, cell_width: Pixels, cx: &mut Context<Self>) -> Self {

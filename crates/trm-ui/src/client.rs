@@ -2157,7 +2157,13 @@ impl Shared {
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("command failed")
                     .trim();
-                lock(&self.model).notice = Some(format!("Launch failed ({code}): {last}"));
+                let message = if crate::cron::is_cli_missing(exit_code, last) {
+                    format!("CLI not installed on this daemon: {last}")
+                } else {
+                    format!("Launch failed ({code}): {last}")
+                };
+                crate::daemons::log_event(&message);
+                lock(&self.model).notice = Some(message);
                 DirtyFlags::CHROME
             }
             ServerMessage::WindowsPathResolved { linux_path } => {

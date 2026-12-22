@@ -577,21 +577,22 @@ fn serve_requests(
                     attached.push(found);
                     sessions.nudge_git_monitor();
                 }
-                Err(e) => send(queue, ServerMessage::Error(e))?,
+                Err(e) => reply_error(queue, "attach", e)?,
             },
             ClientMessage::Detach { session } => {
                 if let Some(index) = attached.iter().position(|s| s.id() == session) {
                     attached.remove(index).detach(connection);
                 } else {
-                    send(
+                    reply_error(
                         queue,
-                        ServerMessage::Error(ProtocolError::UnknownSession { session }),
+                        "detach",
+                        ProtocolError::UnknownSession { session },
                     )?;
                 }
             }
             ClientMessage::PtyInput { session, data } => {
                 if let Err(e) = sessions.get(session).and_then(|s| s.write_input(&data)) {
-                    send(queue, ServerMessage::Error(e))?;
+                    reply_error(queue, "pty_input", e)?;
                 }
             }
             ClientMessage::CreateCronJob {
@@ -847,8 +848,12 @@ fn serve_requests(
                 cols,
                 rows,
             } => {
-                if let Err(e) = sessions.get(session).and_then(|s| s.resize(cols, rows)) {
-                    send(queue, ServerMessage::Error(e))?;
+                // A resize can race with a pane that just exited or failed to start;
+                // never raise a misleading UnknownSession banner over the real error.
+                if let Err(e) = sessions.get(session).and_then(|s| s.resize(cols, rows))
+                    && !matches!(e, ProtocolError::UnknownSession { .. })
+                {
+                    reply_error(queue, "resize", e)?;
                 }
             }
         }
@@ -856,20 +861,25 @@ fn serve_requests(
     Ok(())
 }
 
+fn reply_error(
+    queue: &SyncSender<ServerMessage>,
+    context: &str,
+    err: ProtocolError,
+) -> Result<(), ConnectionError> {
+    if !matches!(err, ProtocolError::NotAGitRepository { .. }) {
+        log_line(&format!("rpc error ({context}): {err}"));
+    }
+    send(queue, ServerMessage::Error(err))
+}
+
 fn reply(
     queue: &SyncSender<ServerMessage>,
     result: Result<ServerMessage, ProtocolError>,
 ) -> Result<(), ConnectionError> {
-    let message = match result {
-        Ok(msg) => msg,
-        Err(err) => {
-            if !matches!(err, ProtocolError::NotAGitRepository { .. }) {
-                log_line(&format!("rpc error: {err}"));
-            }
-            ServerMessage::Error(err)
-        }
-    };
-    send(queue, message)
+    match result {
+        Ok(msg) => send(queue, msg),
+        Err(err) => reply_error(queue, "rpc", err),
+    }
 }
 
 /// Tells this client which processes outlived the pane or tab it closed.

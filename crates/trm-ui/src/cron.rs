@@ -86,16 +86,16 @@ pub fn format_datetime(unix_secs: u64, zone_name: &str) -> String {
     )
 }
 
+/// Returns true when an exit code or output line indicates a missing CLI binary.
+pub fn is_cli_missing(exit_code: Option<i32>, line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    exit_code == Some(127)
+        || lower.contains("command not found")
+        || lower.contains("not found")
+}
+
 /// One line describing a run, for the history list.
 pub fn run_line(run: &CronRunInfo, zone_name: &str) -> String {
-    let outcome = match (run.status, run.exit_code) {
-        (CronRunStatus::Running, _) => "running".to_owned(),
-        (CronRunStatus::Succeeded, Some(code)) => format!("ok (exit {code})"),
-        (CronRunStatus::Succeeded, None) => "ok".to_owned(),
-        (CronRunStatus::Failed, Some(code)) => format!("failed (exit {code})"),
-        (CronRunStatus::Failed, None) => "failed".to_owned(),
-        (CronRunStatus::Skipped, _) => "skipped".to_owned(),
-    };
     let first = run
         .summary
         .lines()
@@ -103,6 +103,18 @@ pub fn run_line(run: &CronRunInfo, zone_name: &str) -> String {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
+    let outcome = match (run.status, run.exit_code) {
+        (CronRunStatus::Running, _) => "running".to_owned(),
+        (CronRunStatus::Succeeded, Some(code)) => format!("ok (exit {code})"),
+        (CronRunStatus::Succeeded, None) => "ok".to_owned(),
+        (CronRunStatus::Failed, code) if is_cli_missing(code, first) => match code {
+            Some(c) => format!("cli not installed (exit {c})"),
+            None => "cli not installed".to_owned(),
+        },
+        (CronRunStatus::Failed, Some(code)) => format!("failed (exit {code})"),
+        (CronRunStatus::Failed, None) => "failed".to_owned(),
+        (CronRunStatus::Skipped, _) => "skipped".to_owned(),
+    };
     let mut line = format!("{outcome} · {}", format_datetime(run.started, zone_name));
     if !first.is_empty() {
         line.push_str(" · ");
@@ -157,5 +169,22 @@ mod tests {
             ..run
         };
         assert_eq!(run_line(&pane_run, "UTC"), "ok · 2025-12-22 13:00:05");
+
+        let missing = CronRunInfo {
+            id: CronRunId(3),
+            job: CronJobId(1),
+            started: 0,
+            finished: Some(1),
+            status: CronRunStatus::Failed,
+            exit_code: Some(127),
+            summary: "sh: 1: claude: not found\n".to_owned(),
+            pane: None,
+            run_dir: None,
+            artifact_count: 0,
+        };
+        assert_eq!(
+            run_line(&missing, "UTC"),
+            "cli not installed (exit 127) · 1970-01-01 00:00:00 · sh: 1: claude: not found"
+        );
     }
 }
