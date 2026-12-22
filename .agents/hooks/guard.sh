@@ -110,9 +110,24 @@ is_secret_path() {
   return 1
 }
 
+# User-global agent config paths (do NOT match repo-local .claude/ or .agents/).
+is_global_agent_config_path() {
+  local target="$1"
+  local home_prefix='^(~|\$HOME|\$\{HOME\}|/home/[^/]+|/root|/Users/[^/]+)'
+  [[ "$target" =~ ${home_prefix}/(\.claude(/|$)|\.gemini/(antigravity-cli|config)(/|$)|\.codex(/|$)|\.config/claude(/|$)) ]] && return 0
+  return 1
+}
+
 # 1. Protect secret files in file tools
 if [[ -n "$file_path" ]] && is_secret_path "$file_path"; then
   deny "Access to secret path \"$file_path\" is blocked."
+fi
+
+# 1b. Block writes/edits to user-global agent configuration files so trm stays agent-agnostic.
+if [[ -n "$file_path" ]] &&
+   [[ "$tool_name" == "write_file" || "$tool_name" == "edit_file" || "$tool_name" == "Write" || "$tool_name" == "Edit" || "$tool_name" == "NotebookEdit" ]] &&
+   is_global_agent_config_path "$file_path"; then
+  deny "Modifying user-global agent config \"$file_path\" is forbidden; trm must stay agent-config-agnostic."
 fi
 
 # 2. Inspect shell commands
@@ -158,6 +173,16 @@ if [[ "$tool_name" == "run_command" || "$tool_name" == "Bash" ]]; then
   if [[ "$command_str" =~ rm[[:space:]]+((-[a-zA-Z]+|--recursive|--force|--)[[:space:]]+)+(/|/\*|\.|\./|\*|\./\*|~|~/|~/\*|\$HOME|\$HOME/|\"\$HOME\"|\$\{HOME\})([[:space:]\;\&\|]|$) ]] ||
      [[ "$cmd_lc" =~ (^|[[:space:]\;\"\'\(])(drop[[:space:]]+(database|table)|truncate[[:space:]]+table)[[:space:]] ]]; then
     deny "Destructive command requires explicit user execution."
+  fi
+
+  # Block shell commands that write/modify user-global agent config files.
+  agent_cfg_re='(~|\$HOME|\$\{HOME\}|/home/[^/[:space:]"'\'']+|/root|/Users/[^/[:space:]"'\'']+)/(\.claude(/|$|[[:space:]"'\''])|\.gemini/(antigravity-cli|config)(/|$|[[:space:]"'\''])|\.codex(/|$|[[:space:]"'\''])|\.config/claude(/|$|[[:space:]"'\'']))'
+  agent_redir_re='>>?'
+  if [[ "$command_str" =~ ${agent_cfg_re} ]] &&
+     { [[ "$command_str" =~ ${agent_redir_re} ]] ||
+       [[ "$command_str" =~ (^|[[:space:]\;\&\|\(])(tee|cp|mv|rm|rmdir|touch|truncate|install|chmod|chown|ln)[[:space:]] ]] ||
+       [[ "$command_str" =~ (^|[[:space:]\;\&\|\(])(sed|perl)[[:space:]]+(-[a-zA-Z]*i|--in-place) ]]; }; then
+    deny "Modifying user-global agent config via shell is forbidden; trm must stay agent-config-agnostic."
   fi
 fi
 

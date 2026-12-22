@@ -20,7 +20,17 @@
       "Write(**/*.pem)",
       "Read(**/*.key)",
       "Edit(**/*.key)",
-      "Write(**/*.key)"
+      "Write(**/*.key)",
+      "Edit(~/.claude/**)",
+      "Write(~/.claude/**)",
+      "Edit(~/.gemini/antigravity-cli/**)",
+      "Write(~/.gemini/antigravity-cli/**)",
+      "Edit(~/.gemini/config/**)",
+      "Write(~/.gemini/config/**)",
+      "Edit(~/.codex/**)",
+      "Write(~/.codex/**)",
+      "Edit(~/.config/claude/**)",
+      "Write(~/.config/claude/**)"
     ]
   },
   "hooks": {
