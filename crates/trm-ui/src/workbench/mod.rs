@@ -289,6 +289,7 @@ pub fn apply_saved_layout(
         .dock_area
         .update(cx, |area, cx| area.load(state, window, cx))
         .map_err(|e| format!("failed to load workbench layout: {e}"))?;
+    remove_empty_docks(&workbench.dock_area, window, cx);
 
     if let Ok(canonical) = serialize_side_docks(&workbench.dock_area.read(cx).dump(cx)) {
         *workbench.last_saved_layout_json.borrow_mut() = Some(canonical);
@@ -417,6 +418,30 @@ pub fn open_or_focus_panel(
     });
 }
 
+/// Removes any side dock that no longer contains a visible panel so it does not
+/// leave an empty gap in the workbench layout.
+fn remove_empty_docks(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut App) {
+    let empty: Vec<DockPlacement> = [
+        DockPlacement::Left,
+        DockPlacement::Right,
+        DockPlacement::Bottom,
+    ]
+    .into_iter()
+    .filter(|&placement| {
+        let area = dock_area.read(cx);
+        area.has_dock(placement) && area.is_empty(placement, cx)
+    })
+    .collect();
+    if empty.is_empty() {
+        return;
+    }
+    dock_area.update(cx, |area, cx| {
+        for placement in empty {
+            area.remove_dock(placement, window, cx);
+        }
+    });
+}
+
 /// Closes a panel from the workbench if it is currently open.
 pub fn close_panel(
     workbench: &Workbench,
@@ -435,6 +460,7 @@ pub fn close_panel(
         SETTINGS_PANEL_NAME => area.remove_panel(workbench.settings.clone(), window, cx),
         _ => {}
     });
+    remove_empty_docks(&workbench.dock_area, window, cx);
     let centre_focus = workbench.centre.read(cx).focus_handle(cx);
     centre_focus.focus(window, cx);
 }
@@ -656,6 +682,81 @@ mod gpui_tests {
                 open_or_focus_panel(&v.wb, SETTINGS_PANEL_NAME, window, cx);
             });
             assert!(is_panel_open(&area, SETTINGS_PANEL_NAME, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_last_panel_in_dock_removes_empty_dock(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+        });
+
+        let handle = Handle::disconnected_for_test();
+        let (view, window_cx) = cx.add_window_view(|window, cx| {
+            let wb = create_workbench(
+                handle.clone(),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
+            TestWorkbenchView { wb }
+        });
+        window_cx.run_until_parked();
+
+        window_cx.update(|window, cx| {
+            let area = view.read(cx).wb.dock_area.clone();
+
+            // Right dock: open Git, then close it. The empty dock must be removed.
+            view.update(cx, |v, cx| {
+                open_or_focus_panel(&v.wb, GIT_PANEL_NAME, window, cx);
+            });
+            assert!(area.read(cx).has_dock(DockPlacement::Right));
+            assert!(area.read(cx).is_dock_open(DockPlacement::Right));
+
+            view.update(cx, |v, cx| {
+                close_panel(&v.wb, GIT_PANEL_NAME, window, cx);
+            });
+            assert!(!is_panel_open(&area, GIT_PANEL_NAME, cx));
+            assert!(area.read(cx).is_empty(DockPlacement::Right, cx));
+            assert!(
+                !area.read(cx).has_dock(DockPlacement::Right),
+                "empty Right dock should be removed after closing its last panel"
+            );
+
+            // Bottom dock: toggle Processes open then closed.
+            view.update(cx, |v, cx| {
+                toggle_panel_by_name(&v.wb, PROCESSES_PANEL_NAME, window, cx);
+            });
+            assert!(area.read(cx).has_dock(DockPlacement::Bottom));
+
+            view.update(cx, |v, cx| {
+                toggle_panel_by_name(&v.wb, PROCESSES_PANEL_NAME, window, cx);
+            });
+            assert!(
+                !area.read(cx).has_dock(DockPlacement::Bottom),
+                "empty Bottom dock should be removed after toggling its last panel closed"
+            );
+
+            // Left dock: closing one of two panels keeps the dock; closing the last removes it.
+            view.update(cx, |v, cx| {
+                close_panel(&v.wb, PROJECTS_PANEL_NAME, window, cx);
+            });
+            assert!(area.read(cx).has_dock(DockPlacement::Left));
+            assert!(is_panel_open(&area, AGENTS_PANEL_NAME, cx));
+
+            view.update(cx, |v, cx| {
+                close_panel(&v.wb, AGENTS_PANEL_NAME, window, cx);
+            });
+            assert!(
+                !area.read(cx).has_dock(DockPlacement::Left),
+                "empty Left dock should be removed after closing its last panel"
+            );
         });
     }
 }
