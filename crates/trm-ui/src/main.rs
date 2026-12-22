@@ -305,11 +305,13 @@ impl TerminalView {
                 };
                 let target = tab_handle.read(|m| {
                     let id = m.focused?;
-                    let app_cursor = m.panes.get(&id)?.term.mode().contains(TermMode::APP_CURSOR);
-                    Some((id, app_cursor))
+                    let mode = m.panes.get(&id)?.term.mode();
+                    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+                    let kitty_keyboard = mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+                    Some((id, app_cursor, kitty_keyboard))
                 });
-                if let Some((session, app_cursor)) = target
-                    && let Some(bytes) = key_bytes(&key, app_cursor)
+                if let Some((session, app_cursor, kitty_keyboard)) = target
+                    && let Some(bytes) = key_bytes(&key, app_cursor, kitty_keyboard)
                 {
                     tab_handle.clear_selection(session);
                     tab_handle.send_input(session, bytes);
@@ -627,13 +629,15 @@ impl TerminalView {
         }
         let target = self.handle.read(|m| {
             let id = m.focused?;
-            let app_cursor = m.panes.get(&id)?.term.mode().contains(TermMode::APP_CURSOR);
-            Some((id, app_cursor))
+            let mode = m.panes.get(&id)?.term.mode();
+            let app_cursor = mode.contains(TermMode::APP_CURSOR);
+            let kitty_keyboard = mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+            Some((id, app_cursor, kitty_keyboard))
         });
-        let Some((session, app_cursor)) = target else {
+        let Some((session, app_cursor, kitty_keyboard)) = target else {
             return;
         };
-        if let Some(bytes) = key_bytes(&key, app_cursor) {
+        if let Some(bytes) = key_bytes(&key, app_cursor, kitty_keyboard) {
             self.handle.clear_selection(session);
             self.handle.send_input(session, bytes);
             cx.stop_propagation();

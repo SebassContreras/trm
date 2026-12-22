@@ -120,7 +120,10 @@ impl PaneView {
 
     fn new(info: PaneInfo, cols: u16, rows: u16) -> Self {
         let term = Term::new(
-            Config::default(),
+            Config {
+                kitty_keyboard: true,
+                ..Config::default()
+            },
             &GridSize {
                 cols: usize::from(cols),
                 rows: usize::from(rows),

@@ -147,6 +147,30 @@ fn modes<L: EventListener>(term: &Term<L>, out: &mut String) {
     } else {
         "\x1b[?25l"
     });
+    let kitty_bits = kitty_keyboard_bits(*mode);
+    if kitty_bits != 0 {
+        let _ = write!(out, "\x1b[>{kitty_bits}u");
+    }
+}
+
+fn kitty_keyboard_bits(mode: TermMode) -> u8 {
+    let mut bits = 0u8;
+    if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        bits |= 1 << 0;
+    }
+    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+        bits |= 1 << 1;
+    }
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        bits |= 1 << 2;
+    }
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        bits |= 1 << 3;
+    }
+    if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        bits |= 1 << 4;
+    }
+    bits
 }
 
 /// A cell that prints nothing and changes nothing: trailing ones need not be sent.
@@ -312,5 +336,26 @@ mod tests {
         assert!(term.mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(text_of(&term), before);
         assert_eq!(term.grid().cursor.point, cursor);
+    }
+
+    #[test]
+    fn capturing_preserves_kitty_keyboard_mode() {
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let mut term = Term::new(config.clone(), &Size(40, 5), VoidListener);
+        let mut processor = Processor::default();
+        processor.advance(&mut term, b"\x1b[>5u");
+        assert!(term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        assert!(term.mode().contains(TermMode::REPORT_ALTERNATE_KEYS));
+
+        let data = capture(&mut term, &mut processor, usize::MAX);
+        let mut copy = Term::new(config, &Size(40, 5), VoidListener);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::default()
+            .advance(&mut copy, &data);
+        assert!(copy.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        assert!(copy.mode().contains(TermMode::REPORT_ALTERNATE_KEYS));
+        assert!(!copy.mode().contains(TermMode::REPORT_EVENT_TYPES));
     }
 }

@@ -13,8 +13,9 @@ pub struct Key<'a> {
 
 /// Returns the bytes to send to the shell, or `None` for keys that produce nothing.
 /// `app_cursor` is the terminal's "application cursor keys" mode (DECCKM).
-pub fn key_bytes(key: &Key<'_>, app_cursor: bool) -> Option<Vec<u8>> {
-    if let Some(sequence) = named_key(key, app_cursor) {
+/// `kitty_keyboard` is true when the running application enabled the Kitty keyboard protocol.
+pub fn key_bytes(key: &Key<'_>, app_cursor: bool, kitty_keyboard: bool) -> Option<Vec<u8>> {
+    if let Some(sequence) = named_key(key, app_cursor, kitty_keyboard) {
         return Some(sequence);
     }
     if key.control {
@@ -37,10 +38,13 @@ fn modifier_param(key: &Key<'_>) -> Option<u8> {
     (value > 1).then_some(value)
 }
 
-fn named_key(key: &Key<'_>, app_cursor: bool) -> Option<Vec<u8>> {
+fn named_key(key: &Key<'_>, app_cursor: bool, kitty_keyboard: bool) -> Option<Vec<u8>> {
     let modifiers = modifier_param(key);
     let text = match key.name {
-        "enter" => alt_prefixed(key.alt, b"\r".to_vec()),
+        "enter" => match modifiers {
+            Some(m) if kitty_keyboard => format!("\x1b[13;{m}u").into_bytes(),
+            _ => alt_prefixed(key.alt, b"\r".to_vec()),
+        },
         "escape" => alt_prefixed(key.alt, b"\x1b".to_vec()),
         "backspace" => alt_prefixed(key.alt, b"\x7f".to_vec()),
         "tab" if key.shift => b"\x1b[Z".to_vec(),
@@ -187,7 +191,7 @@ mod tests {
     }
 
     fn bytes(key: &Key<'_>) -> Option<Vec<u8>> {
-        key_bytes(key, false)
+        key_bytes(key, false, false)
     }
 
     #[test]
@@ -243,13 +247,58 @@ mod tests {
     }
 
     #[test]
+    fn modified_enter_uses_kitty_csi_u_when_enabled() {
+        let shift_enter = Key {
+            shift: true,
+            ..press("enter", Some("\r"))
+        };
+        assert_eq!(key_bytes(&shift_enter, false, false), Some(b"\r".to_vec()));
+        assert_eq!(
+            key_bytes(&shift_enter, false, true),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+
+        let alt_enter = Key {
+            alt: true,
+            ..press("enter", None)
+        };
+        assert_eq!(key_bytes(&alt_enter, false, false), Some(b"\x1b\r".to_vec()));
+        assert_eq!(
+            key_bytes(&alt_enter, false, true),
+            Some(b"\x1b[13;3u".to_vec())
+        );
+
+        let ctrl_enter = Key {
+            control: true,
+            ..press("enter", None)
+        };
+        assert_eq!(
+            key_bytes(&ctrl_enter, false, true),
+            Some(b"\x1b[13;5u".to_vec())
+        );
+
+        let ctrl_shift_enter = Key {
+            control: true,
+            shift: true,
+            ..press("enter", None)
+        };
+        assert_eq!(
+            key_bytes(&ctrl_shift_enter, false, true),
+            Some(b"\x1b[13;6u".to_vec())
+        );
+
+        let plain_enter = press("enter", Some("\r"));
+        assert_eq!(key_bytes(&plain_enter, false, true), Some(b"\r".to_vec()));
+    }
+
+    #[test]
     fn arrows_follow_application_cursor_mode() {
         let up = press("up", None);
-        assert_eq!(key_bytes(&up, false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(key_bytes(&up, true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(key_bytes(&up, false, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_bytes(&up, true, false), Some(b"\x1bOA".to_vec()));
         let home = press("home", None);
-        assert_eq!(key_bytes(&home, false), Some(b"\x1b[H".to_vec()));
-        assert_eq!(key_bytes(&home, true), Some(b"\x1bOH".to_vec()));
+        assert_eq!(key_bytes(&home, false, false), Some(b"\x1b[H".to_vec()));
+        assert_eq!(key_bytes(&home, true, false), Some(b"\x1bOH".to_vec()));
     }
 
     #[test]
@@ -258,7 +307,10 @@ mod tests {
             control: true,
             ..press("right", None)
         };
-        assert_eq!(key_bytes(&ctrl_right, true), Some(b"\x1b[1;5C".to_vec()));
+        assert_eq!(
+            key_bytes(&ctrl_right, true, false),
+            Some(b"\x1b[1;5C".to_vec())
+        );
         let shift_up = Key {
             shift: true,
             ..press("up", None)

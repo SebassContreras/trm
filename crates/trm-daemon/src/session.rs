@@ -1127,6 +1127,7 @@ impl Sessions {
         let term = Term::new(
             Config {
                 scrolling_history: SCROLLBACK_LINES,
+                kitty_keyboard: true,
                 ..Config::default()
             },
             &TermSize {
