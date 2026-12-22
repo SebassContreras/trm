@@ -203,6 +203,7 @@ time.sleep(0.15)
         rows: 24,
         placement: Placement::Bottom,
         command: Some(vec!["claude".to_owned()]),
+        cwd: None,
     })? {
         ServerMessage::PaneCreated { pane, .. } => pane,
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),

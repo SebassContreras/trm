@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -82,6 +82,10 @@ const MIGRATION_5: &str = "
 
 const MIGRATION_7: &str = "
     ALTER TABLE panes ADD COLUMN pinned_cells INTEGER;
+";
+
+const MIGRATION_8: &str = "
+    ALTER TABLE panes ADD COLUMN cwd TEXT;
 ";
 
 const DEFAULT_PROJECT: &str = "default";
@@ -173,6 +177,11 @@ impl Store {
         if version < 7 {
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_7} PRAGMA user_version = 7; COMMIT;"
+            ))?;
+        }
+        if version < 8 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_8} PRAGMA user_version = 8; COMMIT;"
             ))?;
         }
         forget_closed_panes(&conn)?;
@@ -471,7 +480,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command, panes.pinned_cells
+            "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells
              FROM panes
              JOIN tabs ON tabs.id = panes.tab_id
              JOIN projects ON projects.id = tabs.project_id
@@ -486,7 +495,7 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT panes.id, panes.tab_id, panes.name, projects.root, panes.command, panes.pinned_cells
+                "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells
                  FROM panes
                  JOIN tabs ON tabs.id = panes.tab_id
                  JOIN projects ON projects.id = tabs.project_id
@@ -678,10 +687,11 @@ impl Store {
         name: Option<&str>,
         placement: Placement,
         command: Option<&[String]>,
+        cwd: Option<&str>,
     ) -> Result<(PaneRecord, TabInfo), StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let (info, root) = load_tab(&tx, tab)?;
+        let (info, project_root) = load_tab(&tx, tab)?;
         let highest = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM panes", [], |row| {
             uid(row, 0)
         })?;
@@ -691,9 +701,10 @@ impl Store {
             .map(|argv| postcard::to_allocvec(&argv.to_vec()))
             .transpose()?;
         tx.execute(
-            "INSERT INTO panes (id, tab_id, name, command) VALUES (?1, ?2, ?3, ?4)",
-            params![sql(id.0), sql(tab.0), name, encoded_command],
+            "INSERT INTO panes (id, tab_id, name, command, cwd) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![sql(id.0), sql(tab.0), name, encoded_command, cwd],
         )?;
+        let root = cwd.map_or(project_root, str::to_owned);
 
         let layout = match (info.layout, placement) {
             (None, _) => Layout::Pane(id),
@@ -1096,7 +1107,7 @@ mod tests {
         let store = Store::in_memory()?;
         let tab = tab_with_project(&store)?;
 
-        let (first, info) = store.create_pane(tab, None, Placement::Beside, None)?;
+        let (first, info) = store.create_pane(tab, None, Placement::Beside, None, None)?;
         assert_eq!(info.layout, Some(Layout::Pane(first.id)));
         assert_eq!(first.name, format!("pane-{}", first.id.0));
         assert_eq!(first.root, "/tmp");
@@ -1105,14 +1116,15 @@ mod tests {
             target: first.id,
             axis: SplitAxis::Vertical,
         };
-        let (second, info) = store.create_pane(tab, Some("logs"), Placement::Split(split), None)?;
+        let (second, info) =
+            store.create_pane(tab, Some("logs"), Placement::Split(split), None, None)?;
         assert_eq!(second.name, "logs");
         assert_eq!(
             info.layout.map(|l| l.panes()),
             Some(vec![first.id, second.id])
         );
 
-        let (third, _) = store.create_pane(tab, None, Placement::Beside, None)?;
+        let (third, _) = store.create_pane(tab, None, Placement::Beside, None, None)?;
         let info = store.delete_pane(second.id)?.ok_or("pane vanished")?;
         assert_eq!(
             info.layout.map(|l| l.panes()),
@@ -1139,18 +1151,18 @@ mod tests {
             Err(StoreError::UnknownProject(ProjectId(9)))
         ));
         assert!(matches!(
-            store.create_pane(TabId(9), None, Placement::Beside, None),
+            store.create_pane(TabId(9), None, Placement::Beside, None, None),
             Err(StoreError::UnknownTab(TabId(9)))
         ));
 
         let tab = tab_with_project(&store)?;
-        let (pane, _) = store.create_pane(tab, None, Placement::Beside, None)?;
+        let (pane, _) = store.create_pane(tab, None, Placement::Beside, None, None)?;
         let foreign = SplitRequest {
             target: SessionId(99),
             axis: SplitAxis::Horizontal,
         };
         assert!(matches!(
-            store.create_pane(tab, None, Placement::Split(foreign), None),
+            store.create_pane(tab, None, Placement::Split(foreign), None, None),
             Err(StoreError::InvalidLayout(_))
         ));
         // The failed attempt must not leave a half-created pane behind.
@@ -1169,8 +1181,8 @@ mod tests {
     fn closing_a_project_tab_removes_its_panes() -> TestResult {
         let store = Store::in_memory()?;
         let tab = tab_with_project(&store)?;
-        store.create_pane(tab, None, Placement::Beside, None)?;
-        let (last, _) = store.create_pane(tab, None, Placement::Beside, None)?;
+        store.create_pane(tab, None, Placement::Beside, None, None)?;
+        let (last, _) = store.create_pane(tab, None, Placement::Beside, None, None)?;
         assert_eq!(store.panes_of_tab(tab)?.len(), 2);
         assert_eq!(store.delete_tab(tab)?.len(), 2);
         assert!(store.panes()?.is_empty(), "foreign keys must cascade");
@@ -1182,7 +1194,14 @@ mod tests {
         // Late news about the closed panes must not reach new ones.
         let p2 = store.create_project("p2", "/var/tmp")?;
         let other = store.create_tab(p2.id, "t")?.id;
-        assert!(store.create_pane(other, None, Placement::Beside, None)?.0.id.0 > last.id.0);
+        assert!(
+            store
+                .create_pane(other, None, Placement::Beside, None, None)?
+                .0
+                .id
+                .0
+                > last.id.0
+        );
         Ok(())
     }
 
@@ -1202,7 +1221,7 @@ mod tests {
         let (pane, tab) = {
             let store = Store::open(&path)?;
             let tab = tab_with_project(&store)?;
-            let (pane, _) = store.create_pane(tab, Some("keep"), Placement::Beside, None)?;
+            let (pane, _) = store.create_pane(tab, Some("keep"), Placement::Beside, None, None)?;
             (pane, tab)
         };
         let store = Store::open(&path)?;

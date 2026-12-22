@@ -136,6 +136,7 @@ impl Client {
             rows: 24,
             placement: trm_proto::Placement::Beside,
             command: None,
+            cwd: None,
         })? {
             ServerMessage::PaneCreated { pane, .. } => Ok(pane.id),
             other => Err(format!("expected PaneCreated, got {other:?}").into()),

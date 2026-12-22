@@ -149,6 +149,7 @@ impl Client {
             rows: 24,
             placement,
             command,
+            cwd: None,
         })? {
             ServerMessage::PaneCreated { pane, tab } => Ok((pane, tab)),
             other => Err(format!("expected PaneCreated, got {other:?}").into()),
@@ -259,6 +260,7 @@ fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResu
         rows: 24,
         placement: Placement::Bottom,
         command: Some(Vec::new()),
+        cwd: None,
     })?;
     assert!(matches!(
         err,

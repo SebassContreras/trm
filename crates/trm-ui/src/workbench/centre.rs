@@ -16,13 +16,18 @@ use gpui_kit::{
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
-use trm_proto::{Layout, MAX_TERMINAL_DIMENSION, MoveEdge, SessionId, SplitAxis, TabId};
+use trm_proto::{
+    Layout, MAX_TERMINAL_DIMENSION, MoveEdge, PaneGitInfo, ProjectId, SessionId, SplitAxis, TabId,
+    WorktreeInfo,
+};
 
-use super::{catalogue::CENTRE_PANEL_NAME, layout_math::centre_pane_area};
+use super::{
+    catalogue::CENTRE_PANEL_NAME, git_strip::render_git_strip, layout_math::centre_pane_area,
+};
 use crate::{
-    AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, LINE_HEIGHT, MIN_COLS,
-    MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
-    TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
+    AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, FONT_FAMILY,
+    LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR,
+    TAB_ACTIVE_COLOR, TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
     client::{Handle, Status},
     geometry::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
@@ -113,6 +118,11 @@ struct TabRenameState {
     text: String,
 }
 
+struct WorktreeCreateState {
+    project: ProjectId,
+    text: String,
+}
+
 pub struct CentrePanel {
     handle: Handle,
     focus: FocusHandle,
@@ -121,6 +131,8 @@ pub struct CentrePanel {
     selecting: Option<SessionId>,
     pane_menu: Option<PaneMenuState>,
     renaming_tab: Option<TabRenameState>,
+    worktree_menu_open: bool,
+    creating_worktree: Option<WorktreeCreateState>,
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
     pane_area_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -137,6 +149,8 @@ impl CentrePanel {
             selecting: None,
             pane_menu: None,
             renaming_tab: None,
+            worktree_menu_open: false,
+            creating_worktree: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
             pane_area_bounds: Rc::new(Cell::new(Bounds::new(
@@ -152,6 +166,9 @@ impl CentrePanel {
 
     pub fn has_menu_open(&self) -> bool {
         self.pane_menu.is_some()
+            || self.renaming_tab.is_some()
+            || self.worktree_menu_open
+            || self.creating_worktree.is_some()
     }
 
     /// Grid size that fits a pane of this pixel size (accounting for the pane header).
@@ -198,6 +215,44 @@ impl CentrePanel {
     }
 
     pub fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if let Some(creating) = &mut self.creating_worktree {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.creating_worktree = None;
+                    self.worktree_menu_open = false;
+                }
+                "enter" => {
+                    let project = creating.project;
+                    let name = creating.text.trim().to_owned();
+                    self.creating_worktree = None;
+                    self.worktree_menu_open = false;
+                    if !name.is_empty() {
+                        self.handle.create_worktree(project, name);
+                    }
+                }
+                "backspace" => {
+                    creating.text.pop();
+                }
+                _ => {
+                    let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
+                    if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
+                        for ch in text.chars() {
+                            if !ch.is_control() {
+                                creating.text.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if self.worktree_menu_open && event.keystroke.key.as_str() == "escape" {
+            self.worktree_menu_open = false;
+            cx.notify();
+            return true;
+        }
         if let Some(rename) = &mut self.renaming_tab {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
@@ -282,6 +337,8 @@ impl CentrePanel {
     fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
         self.pane_menu = None;
         self.renaming_tab = None;
+        self.worktree_menu_open = false;
+        self.creating_worktree = None;
         self.handle.focus(pane);
         if let Some(spot) = self.spot(pane, event.position) {
             let kind = match event.click_count {
@@ -351,7 +408,14 @@ impl CentrePanel {
         }
     }
 
-    fn footer_launchers(&self, can_launch: bool, cx: &mut Context<Self>) -> Div {
+    fn footer_launchers(
+        &self,
+        can_launch: bool,
+        active_project: Option<ProjectId>,
+        worktrees: &[WorktreeInfo],
+        selected_wt_path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let launcher = |label: &'static str, cmd: Option<Vec<String>>| {
             let mut btn = div()
                 .flex_none()
@@ -378,6 +442,8 @@ impl CentrePanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.worktree_menu_open = false;
+                            this.creating_worktree = None;
                             focus_handle.focus(window, cx);
                             this.handle.launch_bottom(cmd.clone());
                             cx.notify();
@@ -386,6 +452,54 @@ impl CentrePanel {
             }
             btn
         };
+
+        let selected_wt = selected_wt_path
+            .and_then(|path| worktrees.iter().find(|wt| wt.path == path))
+            .or_else(|| worktrees.first());
+        let show_picker = active_project.is_some() && !worktrees.is_empty();
+        let wt_picker = show_picker.then(|| {
+            let project = active_project.unwrap_or(ProjectId(0));
+            let is_secondary = selected_wt.is_some_and(|wt| !wt.is_main);
+            let label = selected_wt.map_or("principal", |wt| wt.name.as_str());
+            let focus_handle = self.focus.clone();
+            div()
+                .flex_none()
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(if is_secondary { 0x6b5635 } else { BORDER_COLOR }))
+                .bg(rgb(if is_secondary { 0x2b251b } else { BAR_COLOR }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .font_family(FONT_FAMILY)
+                .text_size(px(11.0))
+                .text_color(rgb(if is_secondary { 0xf0c987 } else { TEXT_PRIMARY }))
+                .hover(|d| d.bg(rgb(if is_secondary { 0x383022 } else { DIVIDER_COLOR })))
+                .cursor_pointer()
+                .child(format!("wt: {label}"))
+                .child(div().text_color(rgb(TEXT_MUTED)).child("▾"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        focus_handle.focus(window, cx);
+                        this.pane_menu = None;
+                        this.worktree_menu_open = !this.worktree_menu_open;
+                        if this.worktree_menu_open {
+                            this.handle.list_worktrees(project);
+                        } else {
+                            this.creating_worktree = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+        });
+
+        let sep = show_picker.then(|| div().flex_none().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER_COLOR)));
+
         div()
             .flex_none()
             .h(px(32.0))
@@ -397,9 +511,183 @@ impl CentrePanel {
             .flex_row()
             .items_center()
             .gap(px(8.0))
+            .children(wt_picker)
+            .children(sep)
             .child(launcher("claude", Some(vec!["claude".to_owned()])))
             .child(launcher("agy", Some(vec!["agy".to_owned()])))
             .child(launcher("shell", None))
+    }
+
+    fn worktree_menu_overlay(
+        &self,
+        active_project: Option<ProjectId>,
+        worktrees: &[WorktreeInfo],
+        selected_wt_path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.worktree_menu_open && self.creating_worktree.is_none() {
+            return None;
+        }
+        let project = active_project?;
+        let focus_handle = self.focus.clone();
+
+        let rows: Vec<Div> = worktrees
+            .iter()
+            .map(|wt| {
+                let is_selected = match selected_wt_path {
+                    Some(p) => p == wt.path,
+                    None => wt.is_main,
+                };
+                let target_path = if wt.is_main {
+                    None
+                } else {
+                    Some(wt.path.clone())
+                };
+                let name_color = if wt.is_main { TEXT_PRIMARY } else { 0xf0c987 };
+                let branch_label = wt.branch.as_deref().unwrap_or("(detached)").to_owned();
+                let branch_color = if matches!(wt.branch.as_deref(), Some("main" | "master")) {
+                    TEXT_MUTED
+                } else {
+                    0x93c5fd
+                };
+                div()
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .bg(rgb(if is_selected {
+                        TAB_ACTIVE_COLOR
+                    } else {
+                        BAR_COLOR
+                    }))
+                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                    .cursor_pointer()
+                    .font_family(FONT_FAMILY)
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(name_color))
+                            .child(wt.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(branch_color))
+                            .child(branch_label),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle
+                                .set_launch_worktree(project, target_path.clone());
+                            this.worktree_menu_open = false;
+                            this.creating_worktree = None;
+                            cx.notify();
+                        }),
+                    )
+            })
+            .collect();
+
+        let create_row = if let Some(creating) = &self.creating_worktree {
+            div()
+                .flex_none()
+                .px(px(10.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(rgb(BORDER_COLOR))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("New branch / worktree name (Enter to create, Esc to cancel):"),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(SIDEBAR_COLOR))
+                        .border_1()
+                        .border_color(rgb(FOCUS_COLOR))
+                        .font_family(FONT_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(if creating.text.is_empty() {
+                            "feat/my-task".to_owned()
+                        } else {
+                            creating.text.clone()
+                        })
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(FOCUS_COLOR))),
+                )
+        } else {
+            div()
+                .flex_none()
+                .h(px(26.0))
+                .px(px(10.0))
+                .border_t_1()
+                .border_color(rgb(BORDER_COLOR))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(rgb(0x93c5fd))
+                .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                .cursor_pointer()
+                .child("+ New worktree…")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        focus_handle.focus(window, cx);
+                        this.creating_worktree = Some(WorktreeCreateState {
+                            project,
+                            text: String::new(),
+                        });
+                        cx.notify();
+                    }),
+                )
+        };
+
+        Some(
+            div()
+                .absolute()
+                .bottom(px(36.0))
+                .left(px(12.0))
+                .w(px(276.0))
+                .py(px(4.0))
+                .bg(rgb(BAR_COLOR))
+                .border_1()
+                .border_color(rgb(BORDER_COLOR))
+                .rounded(px(5.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .border_b_1()
+                        .border_color(rgb(BORDER_COLOR))
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("LAUNCH NEXT PANE IN WORKTREE"),
+                )
+                .children(rows)
+                .child(create_row),
+        )
     }
 }
 
@@ -474,13 +762,16 @@ impl Render for CentrePanel {
             self.handle.resize(place.id, cols, rows);
         }
 
-        let focused = self.handle.read(|m| m.focused);
+        let (focused, pane_git_map) = self
+            .handle
+            .read(|m| (m.focused, m.pane_git.clone()));
         let focus = self.focus.clone();
         let pane_elements: Vec<Div> = panes
             .iter()
             .map(|place| {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
+                let pane_git: Option<&PaneGitInfo> = pane_git_map.get(&id);
                 let rows_data = self.handle.read(|m| {
                     m.panes
                         .get(&id)
@@ -552,6 +843,15 @@ impl Render for CentrePanel {
                         )
                 });
 
+                let git_left = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .children(pane_git.map(render_git_strip));
+
                 let header = div()
                     .flex_none()
                     .h(px(PANE_HEADER_HEIGHT))
@@ -566,8 +866,9 @@ impl Render for CentrePanel {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(6.0))
+                    .child(git_left)
                     .child(
                         div()
                             .flex_none()
@@ -885,12 +1186,32 @@ impl Render for CentrePanel {
             .children(pane_elements)
             .children(divider_elements);
 
-        let can_launch = active_tab.is_some() || self.handle.read(|m| !m.projects.is_empty());
-        let footer = self.footer_launchers(can_launch, cx);
+        let (can_launch, active_project, worktrees, selected_wt) = self.handle.read(|m| {
+            let proj = m.active_project();
+            let wts = proj
+                .and_then(|id| m.worktrees.get(&id).cloned())
+                .unwrap_or_default();
+            let sel = proj.and_then(|id| m.launch_worktree.get(&id).cloned());
+            (active_tab.is_some() || !m.projects.is_empty(), proj, wts, sel)
+        });
+        let footer = self.footer_launchers(
+            can_launch,
+            active_project,
+            &worktrees,
+            selected_wt.as_deref(),
+            cx,
+        );
+        let worktree_overlay = self.worktree_menu_overlay(
+            active_project,
+            &worktrees,
+            selected_wt.as_deref(),
+            cx,
+        );
 
         div()
             .id("trm-centre")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -898,6 +1219,7 @@ impl Render for CentrePanel {
             .child(tab_bar)
             .child(pane_area)
             .child(footer)
+            .children(worktree_overlay)
     }
 }
 

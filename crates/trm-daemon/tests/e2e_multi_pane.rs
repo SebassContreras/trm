@@ -204,6 +204,7 @@ impl Client {
             rows: 24,
             placement,
             command: None,
+            cwd: None,
         })? {
             ServerMessage::PaneCreated { pane, tab } => Ok((pane, tab)),
             other => Err(format!("expected PaneCreated, got {other:?}").into()),
@@ -601,6 +602,7 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             rows: 24,
             placement: trm_proto::Placement::Beside,
             command: None,
+            cwd: None,
         },
         ProtocolError::UnknownTab { tab: TabId(99) },
     )?;
@@ -613,6 +615,7 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             rows: 24,
             placement: trm_proto::Placement::Beside,
             command: None,
+            cwd: None,
         },
         ProtocolError::InvalidName,
     )?;
@@ -625,6 +628,7 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             rows: 24,
             placement: trm_proto::Placement::Beside,
             command: None,
+            cwd: None,
         },
         ProtocolError::InvalidSize { cols: 0, rows: 24 },
     )?;
@@ -648,6 +652,7 @@ fn invalid_workspace_requests_get_typed_errors_and_leave_nothing_behind() -> Tes
             axis: SplitAxis::Horizontal,
         }),
         command: None,
+        cwd: None,
     };
     // A first pane makes the split target meaningful; 77 is not in the tab.
     client.pane(tab.id, None, None)?;

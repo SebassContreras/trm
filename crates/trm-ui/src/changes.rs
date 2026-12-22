@@ -1,14 +1,15 @@
 //! What the source-control panel shows: git's changed files grouped like VS Code ("Staged
 //! Changes" and "Changes") and a diff split into styled lines. Pure, so it is unit tested.
 
-use trm_proto::{GitChange, GitChangeKind, ProjectId};
+use trm_proto::{GitChange, GitChangeKind, PaneGitInfo, ProjectId, SessionId};
 
-/// What the daemon last said about a project's repository.
+/// What the daemon last said about a project's repository (or a focused pane's worktree).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitView {
     NotARepository,
     Repo {
         branch: Option<String>,
+        summary: Option<Box<PaneGitInfo>>,
         changes: Vec<GitChange>,
         truncated: bool,
     },
@@ -18,6 +19,7 @@ pub enum GitView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffView {
     pub project: ProjectId,
+    pub session: Option<SessionId>,
     pub path: String,
     pub staged: bool,
     pub text: String,

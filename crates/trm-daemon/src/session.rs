@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         mpsc::{SyncSender, TrySendError},
     },
     thread,
@@ -37,17 +37,21 @@ use rustix::{
 };
 use trm_proto::{
     AgentKind, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
-    PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError, ServerMessage,
-    SessionId, TabId, TabInfo,
+    PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError,
+    ServerMessage, SessionId, TabId, TabInfo,
 };
 
 use crate::{
     agents::{self, Tracker},
     cron::unix_now,
+    git,
     reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
 };
+
+/// Interval between daemon-wide deduplicated git status checks for subscribed panes.
+const GIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Output arriving within this window during a sustained burst is sent as one batch.
 const BATCH_WINDOW: Duration = Duration::from_millis(6);
@@ -138,6 +142,8 @@ impl EventListener for PtyReplies {
 
 pub struct Session {
     id: SessionId,
+    /// Initial working directory used when this pane's shell was spawned.
+    root: String,
     /// Recognizes the processes started from this pane.
     marker: Marker,
     token: String,
@@ -153,11 +159,56 @@ pub struct Session {
     status_line: Mutex<Option<trm_proto::AgentStatusLine>>,
     /// True once `trm statusline` has pushed structured JSON for this session.
     status_line_from_hook: Mutex<bool>,
+    /// Latest daemon-computed git/worktree summary for this pane's live CWD.
+    pane_git: Mutex<Option<PaneGitInfo>>,
 }
 
 impl Session {
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Resolves the live working directory of this pane via `/proc/<pid>/cwd` (preferring the
+    /// PTY foreground process group leader, falling back to the shell leader, then initial root).
+    pub fn live_cwd(&self) -> PathBuf {
+        if let Ok(group) = tcgetpgrp(&*lock(&self.writer)) {
+            let fg_pid = group.as_raw_nonzero();
+            if let Ok(path) = std::fs::read_link(format!("/proc/{fg_pid}/cwd"))
+                && path.is_dir()
+            {
+                return path;
+            }
+        }
+        let leader = self.marker.leader();
+        if let Ok(path) = std::fs::read_link(format!("/proc/{leader}/cwd"))
+            && path.is_dir()
+        {
+            return path;
+        }
+        PathBuf::from(&self.root)
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        !lock(&self.subscribers).is_empty()
+    }
+
+    pub fn pane_git(&self) -> Option<PaneGitInfo> {
+        lock(&self.pane_git).clone()
+    }
+
+    /// Updates cached git state and broadcasts `PaneGitChanged` only when it actually changed.
+    pub fn set_pane_git(&self, next: Option<PaneGitInfo>) {
+        let mut slot = lock(&self.pane_git);
+        if *slot == next {
+            return;
+        }
+        *slot = next.clone();
+        drop(slot);
+        let message = ServerMessage::PaneGitChanged {
+            session: self.id,
+            git: next,
+        };
+        Self::broadcast(&mut lock(&self.subscribers), &message);
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), ProtocolError> {
@@ -231,6 +282,15 @@ impl Session {
                 let _ = sub.queue.try_send(message);
             }
         }
+        if let Some(git) = lock(&self.pane_git).clone() {
+            let message = ServerMessage::PaneGitChanged {
+                session: self.id,
+                git: Some(git),
+            };
+            if let Some(sub) = subscribers.iter().find(|s| s.connection == connection) {
+                let _ = sub.queue.try_send(message);
+            }
+        }
     }
 
     pub fn detach(&self, connection: u64) {
@@ -260,6 +320,7 @@ impl Session {
             ),
         };
         let current_agent = lock(&self.agent).current();
+        let current_git = lock(&self.pane_git).clone();
         subscribers.retain_mut(|subscriber| {
             if !subscriber.lagging {
                 return true;
@@ -274,6 +335,12 @@ impl Session {
                             session: self.id,
                             agent,
                             status,
+                        });
+                    }
+                    if let Some(git) = current_git.clone() {
+                        let _ = subscriber.queue.try_send(ServerMessage::PaneGitChanged {
+                            session: self.id,
+                            git: Some(git),
                         });
                     }
                     true
@@ -494,18 +561,50 @@ pub struct Sessions {
     /// Canonical roots of projects removed via `RemoveProject`, so `DeleteProjectFolder`
     /// can still locate and validate the directory afterwards.
     removed_roots: Mutex<HashMap<ProjectId, String>>,
+    /// Signals the background git monitor to scan immediately (or stop on drop).
+    git_signal: Arc<(Mutex<GitSignal>, Condvar)>,
+}
+
+#[derive(Default)]
+struct GitSignal {
+    nudge: bool,
+    stop: bool,
+}
+
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.git_signal;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            cv.notify_all();
+        }
+    }
 }
 
 impl Sessions {
     pub fn new(store: Arc<Store>, socket: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
+        let git_signal = Arc::new((Mutex::new(GitSignal::default()), Condvar::new()));
+        let sessions = Arc::new(Self {
             store,
             socket,
             map: Mutex::new(HashMap::new()),
             closing: Arc::new(Mutex::new(HashMap::new())),
             preserve_rows: Mutex::new(HashSet::new()),
             removed_roots: Mutex::new(HashMap::new()),
-        })
+            git_signal: Arc::clone(&git_signal),
+        });
+        spawn_git_monitor(Arc::downgrade(&sessions), git_signal);
+        sessions
+    }
+
+    /// Wakes the background git monitor immediately so newly attached/created panes or fetched
+    /// repos report updated git/worktree info without waiting for the next periodic tick.
+    pub fn nudge_git_monitor(&self) {
+        let (lock, cv) = &*self.git_signal;
+        if let Ok(mut guard) = lock.lock() {
+            guard.nudge = true;
+            cv.notify_one();
+        }
     }
 
     pub fn store(&self) -> &Store {
@@ -578,6 +677,16 @@ impl Sessions {
                 });
             }
         }
+        let validated_cwd = match request.cwd {
+            Some(dir) => {
+                let project = self
+                    .store
+                    .project_of_tab(request.tab)?
+                    .ok_or(ProtocolError::UnknownTab { tab: request.tab })?;
+                Some(git::validate_pane_cwd(&project.root, dir)?)
+            }
+            None => None,
+        };
         // Held until the session is registered: a tab closed meanwhile would leave it behind.
         let mut map = lock(&self.map);
         let (record, tab) = self.store.create_pane(
@@ -585,6 +694,7 @@ impl Sessions {
             request.name,
             request.placement,
             request.command,
+            validated_cwd.as_deref(),
         )?;
         let started = self.start(&record, request.cols, request.rows, subscriber);
         let (session, pump) = match started {
@@ -600,6 +710,8 @@ impl Sessions {
             }
         };
         map.insert(record.id, Arc::clone(&session));
+        drop(map);
+        self.nudge_git_monitor();
         let pane = PaneInfo {
             id: record.id,
             tab: record.tab,
@@ -1013,6 +1125,7 @@ impl Sessions {
         );
         let session = Arc::new(Session {
             id: record.id,
+            root: record.root.clone(),
             writer,
             marker: Marker::new(&token, child.id()),
             token,
@@ -1026,6 +1139,7 @@ impl Sessions {
             agent: Mutex::new(Tracker::default()),
             status_line: Mutex::new(None),
             status_line_from_hook: Mutex::new(false),
+            pane_git: Mutex::new(None),
             subscribers: Mutex::new(
                 subscriber
                     .map(|(connection, queue)| Subscriber {
@@ -1141,6 +1255,65 @@ pub struct NewPane<'a> {
     pub rows: u16,
     pub placement: Placement,
     pub command: Option<&'a [String]>,
+    pub cwd: Option<&'a str>,
+}
+
+/// Runs a single background thread per daemon that inspects `/proc/<pid>/cwd` for subscribed
+/// panes, deduplicates directories, runs `git` once per unique repo/worktree directory, and
+/// broadcasts `PaneGitChanged` only when a pane's git state changes.
+fn spawn_git_monitor(weak: Weak<Sessions>, signal: Arc<(Mutex<GitSignal>, Condvar)>) {
+    thread::spawn(move || {
+        loop {
+            let Some(sessions) = weak.upgrade() else {
+                return;
+            };
+            refresh_subscribed_panes_git(&sessions);
+            drop(sessions);
+
+            let (lock, cv) = &*signal;
+            let Ok(mut guard) = lock.lock() else {
+                return;
+            };
+            if guard.stop {
+                return;
+            }
+            if guard.nudge {
+                guard.nudge = false;
+                continue;
+            }
+            let Ok((mut guard, _)) = cv.wait_timeout(guard, GIT_POLL_INTERVAL) else {
+                return;
+            };
+            if guard.stop {
+                return;
+            }
+            guard.nudge = false;
+        }
+    });
+}
+
+fn refresh_subscribed_panes_git(sessions: &Sessions) {
+    let active: Vec<Arc<Session>> = lock(&sessions.map)
+        .values()
+        .filter(|s| s.has_subscribers())
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+
+    let mut by_cwd: HashMap<PathBuf, Vec<Arc<Session>>> = HashMap::new();
+    for session in active {
+        let cwd = session.live_cwd();
+        by_cwd.entry(cwd).or_default().push(session);
+    }
+
+    for (cwd, group) in by_cwd {
+        let info = git::pane_summary(&cwd);
+        for session in group {
+            session.set_pane_git(info.clone());
+        }
+    }
 }
 
 /// Reads the PTY until the shell is gone, mirroring every byte into the emulator and the

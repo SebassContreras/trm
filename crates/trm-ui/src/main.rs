@@ -681,21 +681,24 @@ impl Render for TerminalView {
             }
         }
 
-        let (active_project, status, notice, layout_rev, chosen_layout) = self.handle.read(|m| {
-            let proj = m.active_project();
-            let chosen = proj
-                .and_then(|id| m.workbench_projects.get(&id).and_then(|v| v.clone()))
-                .or_else(|| m.workbench_global.as_ref().and_then(|v| v.clone()));
-            (
-                proj,
-                m.status.clone(),
-                m.notice.clone(),
-                m.workbench_layout_revision,
-                chosen,
-            )
-        });
+        let (active_project, focused, status, notice, layout_rev, chosen_layout) =
+            self.handle.read(|m| {
+                let proj = m.active_project();
+                let chosen = proj
+                    .and_then(|id| m.workbench_projects.get(&id).and_then(|v| v.clone()))
+                    .or_else(|| m.workbench_global.as_ref().and_then(|v| v.clone()));
+                (
+                    proj,
+                    m.focused,
+                    m.status.clone(),
+                    m.notice.clone(),
+                    m.workbench_layout_revision,
+                    chosen,
+                )
+            });
         if let Some(proj) = active_project {
             self.handle.ensure_project_workbench_layout(proj);
+            self.handle.ensure_project_worktrees(proj);
         }
         let layout_key = (active_project, layout_rev);
         if self.applied_layout_key != Some(layout_key) && layout_rev > 0 {
@@ -721,7 +724,7 @@ impl Render for TerminalView {
             cx,
         );
         self.handle.watch_git(if git_visible {
-            active_project
+            active_project.map(|p| (p, focused))
         } else {
             None
         });

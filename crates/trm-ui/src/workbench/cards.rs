@@ -5,7 +5,7 @@ use alacritty_terminal::{
     grid::Dimensions as _,
     index::{Column, Line, Point},
 };
-use trm_proto::{AgentKind, AgentStatus, AgentStatusLine, SessionId};
+use trm_proto::{AgentKind, AgentStatus, AgentStatusLine, PaneGitInfo, SessionId};
 
 use crate::client::Model;
 
@@ -18,6 +18,8 @@ pub struct AgentCard {
     pub cwd: String,
     pub tail_lines: Vec<String>,
     pub status_line: Option<AgentStatusLine>,
+    /// Live daemon-computed git/worktree summary (independent of agent statusline hooks).
+    pub git: Option<PaneGitInfo>,
 }
 
 pub fn status_label(status: AgentStatus) -> &'static str {
@@ -97,6 +99,7 @@ pub fn cards_for_tab(model: &Model) -> Vec<AgentCard> {
                 cwd: cwd.clone(),
                 tail_lines: screen_tail(pane, 4),
                 status_line: model.status_lines.get(&session).cloned(),
+                git: model.pane_git.get(&session).cloned(),
             })
         })
         .collect();

@@ -110,6 +110,7 @@ impl Fixture {
                 rows: 30,
                 placement: trm_proto::Placement::Beside,
                 command: None,
+                cwd: None,
             })?
         else {
             return Err("no PaneCreated".into());

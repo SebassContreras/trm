@@ -16,7 +16,7 @@ use std::{
 
 use trm_proto::{
     ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, Placement,
-    ProjectId, ProtocolError, ServerMessage, TabInfo, read_frame, write_frame,
+    ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo, read_frame, write_frame,
 };
 
 use crate::{
@@ -46,11 +46,24 @@ enum SlowRpc {
     },
     GitStatus {
         project: ProjectId,
+        session: Option<SessionId>,
     },
     GitDiff {
         project: ProjectId,
+        session: Option<SessionId>,
         path: String,
         staged: bool,
+    },
+    GitFetch {
+        project: ProjectId,
+        session: Option<SessionId>,
+    },
+    ListWorktrees {
+        project: ProjectId,
+    },
+    CreateWorktree {
+        project: ProjectId,
+        name: String,
     },
 }
 
@@ -167,26 +180,45 @@ fn slow_rpc_loop(
                 .map(|processes| ServerMessage::Processes { processes }),
             SlowRpc::ResolveWindowsPath { path } => resolve_windows_path(&path)
                 .map(|linux_path| ServerMessage::WindowsPathResolved { linux_path }),
-            SlowRpc::GitStatus { project } => project_root(sessions, project)
+            SlowRpc::GitStatus { project, session } => git_dir_for(sessions, project, session)
                 .and_then(|root| git::status(&root))
                 .map(|status| ServerMessage::GitStatus {
                     project,
+                    session,
                     branch: status.branch,
+                    summary: status.summary,
                     changes: status.changes,
                     truncated: status.truncated,
                 }),
             SlowRpc::GitDiff {
                 project,
+                session,
                 path,
                 staged,
-            } => project_root(sessions, project)
+            } => git_dir_for(sessions, project, session)
                 .and_then(|root| git::diff(&root, &path, staged))
                 .map(|diff| ServerMessage::GitDiff {
                     project,
+                    session,
                     path,
                     staged,
                     text: diff.text,
                     truncated: diff.truncated,
+                }),
+            SlowRpc::GitFetch { project, session } => git_dir_for(sessions, project, session)
+                .and_then(|root| git::fetch(&root))
+                .map(|()| {
+                    sessions.nudge_git_monitor();
+                    ServerMessage::GitFetched { project, session }
+                }),
+            SlowRpc::ListWorktrees { project } => project_root(sessions, project)
+                .and_then(|root| git::list_worktrees(&root))
+                .map(|worktrees| ServerMessage::Worktrees { project, worktrees }),
+            SlowRpc::CreateWorktree { project, name } => project_root(sessions, project)
+                .and_then(|root| git::create_worktree(&root, &name))
+                .map(|worktree| {
+                    sessions.nudge_git_monitor();
+                    ServerMessage::WorktreeCreated { project, worktree }
                 }),
         };
         if reply(queue, result).is_err() {
@@ -295,6 +327,7 @@ fn serve_requests(
                             rows,
                             placement: Placement::Beside,
                             command: None,
+                            cwd: None,
                         };
                         start_pane(sessions, request, connection, queue, attached, |pane, _| {
                             ServerMessage::SessionCreated { session: pane.id }
@@ -310,6 +343,7 @@ fn serve_requests(
                 rows,
                 placement,
                 command,
+                cwd,
             } => match check_name(name.as_deref()) {
                 Ok(()) => {
                     let request = NewPane {
@@ -319,6 +353,7 @@ fn serve_requests(
                         rows,
                         placement,
                         command: command.as_deref(),
+                        cwd: cwd.as_deref(),
                     };
                     start_pane(
                         sessions,
@@ -526,6 +561,7 @@ fn serve_requests(
                     found.attach(connection, queue.clone());
                     attached.retain(|s| s.id() != session);
                     attached.push(found);
+                    sessions.nudge_git_monitor();
                 }
                 Err(e) => send(queue, ServerMessage::Error(e))?,
             },
@@ -670,16 +706,17 @@ fn serve_requests(
                     });
                 reply(queue, file)?;
             }
-            ClientMessage::GitStatus { project } => enqueue_slow(
+            ClientMessage::GitStatus { project, session } => enqueue_slow(
                 slow_tx,
                 queue,
-                SlowRpc::GitStatus { project },
+                SlowRpc::GitStatus { project, session },
                 ProtocolError::GitFailed {
                     reason: "background request queue is full".to_owned(),
                 },
             )?,
             ClientMessage::GitDiff {
                 project,
+                session,
                 path,
                 staged,
             } => enqueue_slow(
@@ -687,10 +724,35 @@ fn serve_requests(
                 queue,
                 SlowRpc::GitDiff {
                     project,
+                    session,
                     path,
                     staged,
                 },
                 ProtocolError::GitFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
+            ClientMessage::GitFetch { project, session } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::GitFetch { project, session },
+                ProtocolError::GitFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
+            ClientMessage::ListWorktrees { project } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::ListWorktrees { project },
+                ProtocolError::GitFailed {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
+            ClientMessage::CreateWorktree { project, name } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::CreateWorktree { project, name },
+                ProtocolError::InvalidWorktree {
                     reason: "background request queue is full".to_owned(),
                 },
             )?,
@@ -786,6 +848,38 @@ fn project_root(sessions: &Sessions, project: ProjectId) -> Result<String, Proto
         .find(|p| p.id == project)
         .map(|p| p.root)
         .ok_or(ProtocolError::UnknownProject { project })
+}
+
+/// Resolves the directory to run git RPCs in: when `session` is given and belongs to `project`,
+/// uses that session's live worktree toplevel (or live CWD), falling back to `project`'s root.
+fn git_dir_for(
+    sessions: &Sessions,
+    project: ProjectId,
+    session: Option<SessionId>,
+) -> Result<String, ProtocolError> {
+    let root = project_root(sessions, project)?;
+    let Some(sid) = session else {
+        return Ok(root);
+    };
+    let belongs = sessions
+        .store()
+        .pane(sid)?
+        .and_then(|pane| sessions.store().project_of_tab(pane.tab).ok().flatten())
+        .is_some_and(|p| p.id == project);
+    if !belongs {
+        return Ok(root);
+    }
+    let Ok(live) = sessions.get(sid) else {
+        return Ok(root);
+    };
+    let cwd = live.live_cwd();
+    if let Some(meta) = git::discover_repo(&cwd) {
+        return Ok(meta.toplevel.to_string_lossy().into_owned());
+    }
+    if cwd.is_dir() {
+        return Ok(cwd.to_string_lossy().into_owned());
+    }
+    Ok(root)
 }
 
 fn check_command(command: &str) -> Result<(), ProtocolError> {

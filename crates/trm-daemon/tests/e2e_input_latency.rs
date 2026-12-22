@@ -193,7 +193,10 @@ fn slow_rpcs_do_not_head_of_line_block_pty_input() -> TestResult {
     std::thread::sleep(Duration::from_millis(20));
     // Queue slow RPCs (ListProcesses + GitStatus) right before an interactive PtyInput.
     client.send(&ClientMessage::ListProcesses)?;
-    client.send(&ClientMessage::GitStatus { project })?;
+    client.send(&ClientMessage::GitStatus {
+        project,
+        session: None,
+    })?;
     let t0 = Instant::now();
     client.send(&ClientMessage::PtyInput {
         session,

@@ -7,6 +7,7 @@ pub mod centre;
 pub mod cron_panel;
 pub mod files_panel;
 pub mod git_panel;
+pub mod git_strip;
 pub mod layout_math;
 pub mod layout_persistence;
 pub mod processes_panel_view;

@@ -332,6 +332,7 @@ impl Scheduler {
             rows: PANE_ROWS,
             placement: Placement::Beside,
             command: None,
+            cwd: None,
         })?;
         // The tty holds the input until the shell is ready to read it.
         session.write_input(format!("{}\n", job.command).as_bytes())?;

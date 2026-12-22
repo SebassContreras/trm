@@ -3,7 +3,11 @@
 use gpui_kit::{
     App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
     MouseDownEvent, Render, Window,
-    component::dock::{BasePanel, Panel, PanelEvent},
+    component::{
+        Sizable as _,
+        button::{Button, ButtonVariants as _},
+        dock::{BasePanel, Panel, PanelEvent},
+    },
     div,
     prelude::{
         InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
@@ -11,9 +15,10 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{catalogue::GIT_PANEL_NAME, small_button};
+use super::{catalogue::GIT_PANEL_NAME, git_strip::render_git_strip, small_button};
 use crate::{
-    BAR_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TAB_ACTIVE_COLOR, TEXT_COLOR,
+    BAR_COLOR, BORDER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
+    TEXT_COLOR, TEXT_MUTED,
     changes::{self, GitView, LineKind},
     client::Handle,
 };
@@ -50,6 +55,28 @@ impl Panel for GitPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         "Source Control"
     }
+
+    fn toolbar_buttons(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Vec<Button>> {
+        let (target, fetching) = self
+            .handle
+            .read(|m| (m.active_project().map(|p| (p, m.focused)), m.git_fetching));
+        let (project, session) = target?;
+        let handle = self.handle.clone();
+        let label = if fetching { "Fetching…" } else { "↻ Fetch" };
+        let fetch_btn = Button::new("git-fetch")
+            .label(label)
+            .xsmall()
+            .ghost()
+            .tooltip("Run git fetch --prune to refresh ahead/behind counts")
+            .on_click(move |_, _, _| {
+                handle.git_fetch(project, session);
+            });
+        Some(vec![fetch_btn])
+    }
 }
 
 impl EventEmitter<PanelEvent> for GitPanel {}
@@ -73,29 +100,39 @@ impl Render for GitPanel {
                 .text_color(rgb(TEXT_COLOR))
                 .child(text)
         };
-        let Some(project) = self.handle.read(|m| m.active_tab_info().map(|t| t.project)) else {
+        let Some((project, focused)) = self
+            .handle
+            .read(|m| m.active_project().map(|p| (p, m.focused)))
+        else {
             return message("Open a project to see its changes.".to_owned());
         };
         let (view, diff) = self.handle.read(|m| {
+            let matched_git = m
+                .git
+                .clone()
+                .filter(|(p, _, _)| *p == project)
+                .map(|(_, s, view)| (s, view));
             (
-                m.git
-                    .clone()
-                    .filter(|(p, _)| *p == project)
-                    .map(|(_, view)| view),
+                matched_git,
                 m.git_diff.clone().filter(|d| d.project == project),
             )
         });
-        let (branch, change_list, truncated) = match view {
+        let (view_session, branch, summary, change_list, truncated) = match view {
             None => return message("Reading git…".to_owned()),
-            Some(GitView::NotARepository) => {
-                return message("This project is not in a git repository.".to_owned());
+            Some((_, GitView::NotARepository)) => {
+                return message("This directory is not in a git repository.".to_owned());
             }
-            Some(GitView::Repo {
-                branch,
-                changes,
-                truncated,
-            }) => (branch, changes, truncated),
+            Some((
+                session,
+                GitView::Repo {
+                    branch,
+                    summary,
+                    changes,
+                    truncated,
+                },
+            )) => (session, branch, summary, changes, truncated),
         };
+        let active_session = view_session.or(focused);
         let sections = changes::sections(&change_list);
 
         let heading = |text: String| {
@@ -137,7 +174,8 @@ impl Render for GitPanel {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                this.handle.git_diff(project, path.clone(), staged);
+                                this.handle
+                                    .git_diff(project, active_session, path.clone(), staged);
                                 cx.notify();
                             }),
                         )
@@ -165,19 +203,47 @@ impl Render for GitPanel {
                 .collect()
         };
 
-        let title = match &branch {
-            Some(name) => format!("on {name}"),
-            None => "detached HEAD".to_owned(),
-        };
-        let mut list = div().id("git-changes").flex_1().overflow_y_scroll().child(
-            div()
+        let header_box = match &summary {
+            Some(info) => div()
                 .flex_none()
                 .px(px(12.0))
-                .py(px(6.0))
-                .text_size(px(11.0))
-                .text_color(rgb(TEXT_COLOR))
-                .child(title),
-        );
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgb(BORDER_COLOR))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(render_git_strip(info))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(FONT_FAMILY)
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(info.toplevel.clone()),
+                ),
+            None => {
+                let title = match &branch {
+                    Some(name) => format!("on {name}"),
+                    None => "detached HEAD".to_owned(),
+                };
+                div()
+                    .flex_none()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_COLOR))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_COLOR))
+                    .child(title)
+            }
+        };
+        let mut list = div()
+            .id("git-changes")
+            .flex_1()
+            .overflow_y_scroll()
+            .child(header_box);
         if sections.staged.is_empty() && sections.unstaged.is_empty() {
             list = list.child(
                 div()

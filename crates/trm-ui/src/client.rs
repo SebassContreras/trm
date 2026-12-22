@@ -28,9 +28,10 @@ use alacritty_terminal::{
 };
 use trm_proto::{
     AgentKind, AgentStatus, AgentStatusLine, ClientMessage, CronJobId, CronJobInfo, CronMode,
-    CronRunId, CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneInfo, Placement, ProcessInfo,
-    ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId, SplitAxis, SplitRequest,
-    TabId, TabInfo, WorkbenchScope, WorkspaceTemplate, read_frame, write_frame,
+    CronRunId, CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneGitInfo, PaneInfo,
+    Placement, ProcessInfo, ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId,
+    SplitAxis, SplitRequest, TabId, TabInfo, WorkbenchScope, WorkspaceTemplate, WorktreeInfo,
+    read_frame, write_frame,
 };
 
 use crate::{
@@ -162,6 +163,12 @@ pub struct Model {
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
     /// Latest structured status-line telemetry reported by `trm statusline` per pane.
     pub status_lines: HashMap<SessionId, AgentStatusLine>,
+    /// Live daemon-computed git/worktree summary per pane (independent of agents).
+    pub pane_git: HashMap<SessionId, PaneGitInfo>,
+    /// Known git worktrees per project.
+    pub worktrees: HashMap<ProjectId, Vec<WorktreeInfo>>,
+    /// Selected target worktree path for launching new panes in each project (`None` = principal).
+    pub launch_worktree: HashMap<ProjectId, String>,
     pub cron_jobs: Vec<CronJobInfo>,
     /// The latest runs of all jobs, newest first.
     pub cron_runs: Vec<CronRunInfo>,
@@ -176,10 +183,11 @@ pub struct Model {
     pub fs_preview: Option<Preview>,
     /// The IANA zone `daily` schedules are read in, once the daemon has said.
     pub timezone: Option<String>,
-    /// The project whose source-control panel is open, if any; polled while it is.
-    pub git_wanted: Option<ProjectId>,
-    pub git: Option<(ProjectId, GitView)>,
+    /// The project (and focused pane, if any) whose source-control panel is open; polled while it is.
+    pub git_wanted: Option<(ProjectId, Option<SessionId>)>,
+    pub git: Option<(ProjectId, Option<SessionId>, GitView)>,
     pub git_diff: Option<DiffView>,
+    pub git_fetching: bool,
     /// Whether the process control panel is open; `/proc` is scanned only while it is.
     pub processes_wanted: bool,
     pub processes: Vec<ProcessInfo>,
@@ -195,8 +203,8 @@ pub struct Model {
     pub apply_global_template_on_add: bool,
     /// Pending project root waiting for `ProjectCreated` to auto-apply the global template.
     pending_template_for_root: Option<String>,
-    /// Command waiting for `TabCreated` when launching an agent or shell with no open tabs.
-    pending_launch: Option<(ProjectId, Option<Vec<String>>)>,
+    /// Command and optional worktree cwd waiting for `TabCreated` when launching with no open tabs.
+    pending_launch: Option<(ProjectId, Option<Vec<String>>, Option<String>)>,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -233,6 +241,9 @@ impl Model {
             focused: None,
             agents: HashMap::new(),
             status_lines: HashMap::new(),
+            pane_git: HashMap::new(),
+            worktrees: HashMap::new(),
+            launch_worktree: HashMap::new(),
             cron_jobs: Vec::new(),
             cron_runs: Vec::new(),
             previewing: false,
@@ -244,6 +255,7 @@ impl Model {
             git_wanted: None,
             git: None,
             git_diff: None,
+            git_fetching: false,
             processes_wanted: false,
             processes: Vec::new(),
             workbench_global: None,
@@ -268,6 +280,10 @@ impl Model {
             .collect();
         self.tabs.retain(|t| t.project != project);
         self.panes.retain(|_, p| !removed_tabs.contains(&p.info.tab));
+        let live_panes: HashSet<SessionId> = self.panes.keys().copied().collect();
+        self.pane_git.retain(|id, _| live_panes.contains(id));
+        self.worktrees.remove(&project);
+        self.launch_worktree.remove(&project);
         if remove_crons {
             self.cron_jobs.retain(|j| j.project != Some(project));
         }
@@ -277,10 +293,10 @@ impl Model {
         if self.fs_preview.as_ref().is_some_and(|p| p.project == project) {
             self.fs_preview = None;
         }
-        if self.git_wanted == Some(project) {
+        if self.git_wanted.is_some_and(|(p, _)| p == project) {
             self.git_wanted = None;
         }
-        if self.git.as_ref().is_some_and(|(p, _)| *p == project) {
+        if self.git.as_ref().is_some_and(|(p, _, _)| *p == project) {
             self.git = None;
         }
         if self.git_diff.as_ref().is_some_and(|d| d.project == project) {
@@ -289,7 +305,7 @@ impl Model {
         if self
             .pending_launch
             .as_ref()
-            .is_some_and(|(p, _)| *p == project)
+            .is_some_and(|(p, _, _)| *p == project)
         {
             self.pending_launch = None;
         }
@@ -761,11 +777,13 @@ impl Handle {
     }
 
     /// Opens a pane at the bottom of the focused tab, or creates a new tab in the active
-    /// project when no tab is open yet.
+    /// project when no tab is open yet. Uses the project's selected launch worktree, if any.
     pub fn launch_bottom(&self, command: Option<Vec<String>>) {
         let request = {
             let mut model = lock(&self.shared.model);
             if let Some(tab) = model.active_tab {
+                let project = model.active_tab_info().map(|t| t.project);
+                let cwd = project.and_then(|p| model.launch_worktree.get(&p).cloned());
                 let (cols, rows) = model
                     .focused
                     .and_then(|id| model.panes.get(&id))
@@ -781,6 +799,7 @@ impl Handle {
                     rows,
                     placement: Placement::Bottom,
                     command,
+                    cwd,
                 }
             } else {
                 let Some(project) = model
@@ -789,12 +808,13 @@ impl Handle {
                 else {
                     return;
                 };
+                let cwd = model.launch_worktree.get(&project).cloned();
                 let title = command
                     .as_ref()
                     .and_then(|argv| argv.first())
                     .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
                     .unwrap_or_else(|| "shell".to_owned());
-                model.pending_launch = Some((project, command));
+                model.pending_launch = Some((project, command, cwd));
                 ClientMessage::CreateTab { project, title }
             }
         };
@@ -832,52 +852,59 @@ impl Handle {
             limit: CRON_RUNS_SHOWN,
         });
         // The source-control panel stays current by polling while it is open.
-        let (wanted, diff, processes_wanted) = {
+        let (wanted, diff, processes_wanted, active_project) = {
             let model = lock(&self.shared.model);
             let has_project = |id: ProjectId| model.projects.iter().any(|p| p.id == id);
             (
-                model.git_wanted.filter(|id| has_project(*id)),
+                model.git_wanted.filter(|(id, _)| has_project(*id)),
                 model
                     .git_diff
                     .as_ref()
                     .filter(|d| has_project(d.project))
-                    .map(|d| (d.project, d.path.clone(), d.staged)),
+                    .map(|d| (d.project, d.session, d.path.clone(), d.staged)),
                 model.processes_wanted,
+                model.active_project().filter(|id| has_project(*id)),
             )
         };
-        if let Some(project) = wanted {
-            self.shared.post(ClientMessage::GitStatus { project });
+        if let Some((project, session)) = wanted {
+            self.shared
+                .post(ClientMessage::GitStatus { project, session });
         }
-        if let Some((project, path, staged)) = diff {
+        if let Some((project, session, path, staged)) = diff {
             self.shared.post(ClientMessage::GitDiff {
                 project,
+                session,
                 path,
                 staged,
             });
+        }
+        if let Some(project) = active_project {
+            self.shared.post(ClientMessage::ListWorktrees { project });
         }
         if processes_wanted {
             self.shared.post(ClientMessage::ListProcesses);
         }
     }
 
-    /// Says which project's source-control panel is open (`None` when none is). Called on
-    /// every frame; it only does something when the answer changes.
-    pub fn watch_git(&self, project: Option<ProjectId>) {
+    /// Says which project (and focused pane) the source-control panel is showing (`None` when
+    /// closed). Called on every frame; only posts when the target actually changes.
+    pub fn watch_git(&self, target: Option<(ProjectId, Option<SessionId>)>) {
         let changed = {
             let mut model = lock(&self.shared.model);
-            if model.git_wanted == project {
+            if model.git_wanted == target {
                 false
             } else {
-                model.git_wanted = project;
-                if project.is_none() {
+                model.git_wanted = target;
+                model.git_diff = None;
+                if target.is_none() {
                     model.git = None;
-                    model.git_diff = None;
                 }
                 true
             }
         };
-        if let (true, Some(project)) = (changed, project) {
-            self.shared.post(ClientMessage::GitStatus { project });
+        if let (true, Some((project, session))) = (changed, target) {
+            self.shared
+                .post(ClientMessage::GitStatus { project, session });
         }
     }
 
@@ -929,12 +956,74 @@ impl Handle {
         });
     }
 
-    pub fn git_diff(&self, project: ProjectId, path: String, staged: bool) {
+    pub fn git_diff(
+        &self,
+        project: ProjectId,
+        session: Option<SessionId>,
+        path: String,
+        staged: bool,
+    ) {
         self.shared.post(ClientMessage::GitDiff {
             project,
+            session,
             path,
             staged,
         });
+    }
+
+    pub fn git_fetch(&self, project: ProjectId, session: Option<SessionId>) {
+        {
+            let mut model = lock(&self.shared.model);
+            if model.git_fetching {
+                return;
+            }
+            model.git_fetching = true;
+        }
+        self.shared.touch(DirtyFlags::GIT);
+        self.shared
+            .post(ClientMessage::GitFetch { project, session });
+    }
+
+    pub fn list_worktrees(&self, project: ProjectId) {
+        self.shared.post(ClientMessage::ListWorktrees { project });
+    }
+
+    /// Requests the project's git worktrees once if not yet cached in the model.
+    pub fn ensure_project_worktrees(&self, project: ProjectId) {
+        let should_fetch = {
+            let mut model = lock(&self.shared.model);
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                model.worktrees.entry(project)
+            {
+                // Insert empty sentinel so subsequent frames do not spam requests before reply.
+                entry.insert(Vec::new());
+                true
+            } else {
+                false
+            }
+        };
+        if should_fetch {
+            self.shared.post(ClientMessage::ListWorktrees { project });
+        }
+    }
+
+    pub fn create_worktree(&self, project: ProjectId, name: String) {
+        self.shared
+            .post(ClientMessage::CreateWorktree { project, name });
+    }
+
+    pub fn set_launch_worktree(&self, project: ProjectId, path: Option<String>) {
+        let mut model = lock(&self.shared.model);
+        match path {
+            Some(p) => {
+                model.launch_worktree.insert(project, p);
+            }
+            None => {
+                model.launch_worktree.remove(&project);
+            }
+        }
+        drop(model);
+        self.shared.touch(DirtyFlags::TERMINAL);
     }
 
     pub fn git_close_diff(&self) {
@@ -1083,6 +1172,10 @@ impl Handle {
                 .panes
                 .get(&target)
                 .map_or(self.shared.default_size, |p| (p.cols, p.rows));
+            let cwd = model
+                .pane_git
+                .get(&target)
+                .and_then(|g| g.worktree.as_ref().map(|_| g.toplevel.clone()));
             ClientMessage::CreatePane {
                 tab,
                 name: None,
@@ -1090,6 +1183,7 @@ impl Handle {
                 rows,
                 placement: Placement::Split(SplitRequest { target, axis }),
                 command: None,
+                cwd,
             }
         };
         self.shared.post(request);
@@ -1460,9 +1554,9 @@ impl Shared {
                     model.replace_tab(tab);
                     model.active_tab = Some(id);
                     model.focused = None;
-                    model.pending_launch.take_if(|(p, _)| *p == project)
+                    model.pending_launch.take_if(|(p, _, _)| *p == project)
                 };
-                if let Some((_, command)) = pending {
+                if let Some((_, command, cwd)) = pending {
                     let name = command
                         .as_ref()
                         .and_then(|argv| argv.first())
@@ -1474,6 +1568,7 @@ impl Shared {
                         rows,
                         placement: Placement::Beside,
                         command,
+                        cwd,
                     });
                 }
                 DirtyFlags::TERMINAL
@@ -1585,6 +1680,47 @@ impl Shared {
                     .insert(session, status_line);
                 DirtyFlags::AGENTS
             }
+            ServerMessage::PaneGitChanged { session, git } => {
+                let mut model = lock(&self.model);
+                match git {
+                    Some(info) => {
+                        model.pane_git.insert(session, info);
+                    }
+                    None => {
+                        model.pane_git.remove(&session);
+                    }
+                }
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::GIT)
+            }
+            ServerMessage::Worktrees { project, worktrees } => {
+                let mut model = lock(&self.model);
+                if let Some(selected) = model.launch_worktree.get(&project)
+                    && !worktrees.iter().any(|wt| &wt.path == selected)
+                {
+                    model.launch_worktree.remove(&project);
+                }
+                model.worktrees.insert(project, worktrees);
+                DirtyFlags::TERMINAL
+            }
+            ServerMessage::WorktreeCreated { project, worktree } => {
+                {
+                    let mut model = lock(&self.model);
+                    model.launch_worktree.insert(project, worktree.path.clone());
+                    let entry = model.worktrees.entry(project).or_default();
+                    if !entry.iter().any(|wt| wt.path == worktree.path) {
+                        entry.push(worktree);
+                    }
+                }
+                self.post(ClientMessage::ListWorktrees { project });
+                DirtyFlags::TERMINAL
+            }
+            ServerMessage::GitFetched { project, session } => {
+                lock(&self.model).git_fetching = false;
+                self.post(ClientMessage::GitStatus { project, session });
+                DirtyFlags::GIT
+            }
             ServerMessage::FsListing {
                 project,
                 path,
@@ -1675,14 +1811,18 @@ impl Shared {
             }
             ServerMessage::GitStatus {
                 project,
+                session,
                 branch,
+                summary,
                 changes,
                 truncated,
             } => {
                 lock(&self.model).git = Some((
                     project,
+                    session,
                     GitView::Repo {
                         branch,
+                        summary: summary.map(Box::new),
                         changes,
                         truncated,
                     },
@@ -1691,6 +1831,7 @@ impl Shared {
             }
             ServerMessage::GitDiff {
                 project,
+                session,
                 path,
                 staged,
                 text,
@@ -1698,13 +1839,16 @@ impl Shared {
             } => {
                 let mut model = lock(&self.model);
                 // A late answer for a diff the user has since closed or replaced is dropped.
-                let wanted = model
-                    .git_diff
-                    .as_ref()
-                    .is_none_or(|d| d.project == project && d.path == path && d.staged == staged);
+                let wanted = model.git_diff.as_ref().is_none_or(|d| {
+                    d.project == project
+                        && d.session == session
+                        && d.path == path
+                        && d.staged == staged
+                });
                 if wanted {
                     model.git_diff = Some(DiffView {
                         project,
+                        session,
                         path,
                         staged,
                         text,
@@ -1716,13 +1860,15 @@ impl Shared {
             // Not a failure: the panel says so instead of raising a notice every poll.
             ServerMessage::Error(ProtocolError::NotAGitRepository { .. }) => {
                 let mut model = lock(&self.model);
-                if let Some(project) = model.git_wanted {
-                    model.git = Some((project, GitView::NotARepository));
+                model.git_fetching = false;
+                if let Some((project, session)) = model.git_wanted {
+                    model.git = Some((project, session, GitView::NotARepository));
                 }
                 DirtyFlags::GIT
             }
             ServerMessage::Error(e) => {
                 let mut model = lock(&self.model);
+                model.git_fetching = false;
                 // The tab was closed by someone else while the user was being asked.
                 if let ProtocolError::UnknownTab { tab } = e {
                     model.closing.take_if(|c| c.tab == tab);
@@ -1860,6 +2006,7 @@ impl Shared {
             model.panes.remove(&session);
             model.agents.remove(&session);
             model.status_lines.remove(&session);
+            model.pane_git.remove(&session);
         }
         sync.processors.remove(&session);
         sync.attached.remove(&session);
@@ -2168,17 +2315,18 @@ mod tab_tests {
             name: "p".to_owned(),
             root: "/p".to_owned(),
         });
-        m.git_wanted = Some(P);
-        m.git = Some((P, GitView::NotARepository));
+        m.git_wanted = Some((P, None));
+        m.git = Some((P, None, GitView::NotARepository));
         m.git_diff = Some(DiffView {
             project: P,
+            session: None,
             path: "a".to_owned(),
             staged: false,
             text: String::new(),
             truncated: false,
         });
         m.fs_opened.insert(P);
-        m.pending_launch = Some((P, Some(vec!["claude".to_owned()])));
+        m.pending_launch = Some((P, Some(vec!["claude".to_owned()]), None));
 
         m.purge_project(P, true);
 

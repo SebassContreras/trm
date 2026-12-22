@@ -128,6 +128,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         rows: 24,
         placement: Placement::Bottom,
         command: Some(vec!["sleep".to_owned(), "60".to_owned()]),
+        cwd: None,
     })? {
         ServerMessage::PaneCreated { pane, .. } => pane,
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),

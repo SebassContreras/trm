@@ -13,8 +13,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronMode, GitChange, GitChangeKind, PROTOCOL_VERSION, ProjectId, ProtocolError,
-    ServerMessage, read_frame, write_frame,
+    ClientMessage, CronMode, GitChange, GitChangeKind, PROTOCOL_VERSION, PaneGitInfo, Placement,
+    ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -81,7 +81,10 @@ impl Fixture {
     }
 
     fn status(&mut self, project: ProjectId) -> Result<ServerMessage, Box<dyn Error>> {
-        self.call(&ClientMessage::GitStatus { project })
+        self.call(&ClientMessage::GitStatus {
+            project,
+            session: None,
+        })
     }
 
     fn diff(
@@ -92,9 +95,67 @@ impl Fixture {
     ) -> Result<ServerMessage, Box<dyn Error>> {
         self.call(&ClientMessage::GitDiff {
             project,
+            session: None,
             path: path.to_owned(),
             staged,
         })
+    }
+
+    /// Reads frames until `pred` matches a `PaneGitChanged` for `session`, ignoring async PTY output.
+    fn wait_pane_git(
+        &mut self,
+        session: SessionId,
+        pred: impl Fn(Option<&PaneGitInfo>) -> bool,
+    ) -> Result<Option<PaneGitInfo>, Box<dyn Error>> {
+        self.client.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut last: Option<Option<PaneGitInfo>> = None;
+        loop {
+            match read_frame::<ServerMessage, _>(&mut self.client) {
+                Ok(Some(ServerMessage::PaneGitChanged {
+                    session: sid,
+                    git,
+                })) if sid == session => {
+                    if pred(git.as_ref()) {
+                        self.client.set_read_timeout(None)?;
+                        return Ok(git);
+                    }
+                    last = Some(git);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("connection closed while waiting for PaneGitChanged".into()),
+                Err(trm_proto::FrameError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if Instant::now() > deadline {
+                self.client.set_read_timeout(None)?;
+                return Err(format!("timed out waiting for PaneGitChanged; last={last:?}").into());
+            }
+        }
+    }
+
+    /// Calls `request` and skips asynchronous `PtyOutput` / `PaneGitChanged` frames until a matching reply arrives.
+    fn call_filtered(
+        &mut self,
+        request: &ClientMessage,
+        is_reply: impl Fn(&ServerMessage) -> bool,
+    ) -> Result<ServerMessage, Box<dyn Error>> {
+        write_frame(&mut self.client, request)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let msg = read_frame::<ServerMessage, _>(&mut self.client)?
+                .ok_or_else(|| "closed".to_owned())?;
+            if is_reply(&msg) {
+                return Ok(msg);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("timed out waiting for reply to {request:?}").into());
+            }
+        }
     }
 }
 
@@ -375,5 +436,203 @@ fn the_time_zone_survives_a_daemon_restart() -> TestResult {
             name: "Asia/Tokyo".to_owned()
         })
     );
+    Ok(())
+}
+
+#[test]
+fn daemon_tracks_pane_git_worktree_stash_ahead_behind_and_enforces_cwd_confinement() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let bare = fx.dir.path().join("origin.git");
+    fs::create_dir_all(&bare)?;
+    git(&bare, &["init", "--bare", "-q"])?;
+
+    let (project, root) = fx.project("repo")?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["remote", "add", "origin", &bare.to_string_lossy()])?;
+    fs::write(root.join("readme.md"), "hello\n")?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "initial"])?;
+    git(&root, &["push", "-q", "-u", "origin", "main"])?;
+
+    let tab = match fx.call(&ClientMessage::CreateTab {
+        project,
+        title: "dev".to_owned(),
+    })? {
+        ServerMessage::TabCreated { tab } => tab.id,
+        other => return Err(format!("expected TabCreated, got {other:?}").into()),
+    };
+
+    // Plain shell (zero agents): daemon must push PaneGitChanged directly from git + /proc cwd.
+    let main_pane = match fx.call(&ClientMessage::CreatePane {
+        tab,
+        name: Some("shell".to_owned()),
+        cols: 80,
+        rows: 24,
+        placement: Placement::Beside,
+        command: None,
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane.id,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    let initial = fx
+        .wait_pane_git(main_pane, |g| {
+            g.is_some_and(|info| info.branch.as_deref() == Some("main") && info.dirty_count == 0)
+        })?
+        .ok_or("expected git info")?;
+    assert_eq!(initial.worktree, None);
+    assert!(!initial.is_non_default_branch());
+    assert!(initial.has_upstream);
+    assert_eq!((initial.ahead, initial.behind, initial.stash), (0, 0, 0));
+
+    // Uncommitted change -> dirty_count = 1.
+    fs::write(root.join("readme.md"), "hello\ndirty\n")?;
+    let dirty = fx
+        .wait_pane_git(main_pane, |g| g.is_some_and(|i| i.dirty_count == 1))?
+        .ok_or("expected dirty info")?;
+    assert_eq!(dirty.dirty_count, 1);
+
+    // Stash -> dirty_count = 0, stash = 1.
+    git(&root, &["stash", "push", "-q", "-m", "wip"])?;
+    let stashed = fx
+        .wait_pane_git(main_pane, |g| {
+            g.is_some_and(|i| i.dirty_count == 0 && i.stash == 1)
+        })?
+        .ok_or("expected stash info")?;
+    assert_eq!(stashed.stash, 1);
+
+    // Local commit -> ahead = 1.
+    fs::write(root.join("local.txt"), "ahead\n")?;
+    git(&root, &["add", "local.txt"])?;
+    git(&root, &["commit", "-q", "-m", "local commit"])?;
+    let ahead = fx
+        .wait_pane_git(main_pane, |g| g.is_some_and(|i| i.ahead == 1))?
+        .ok_or("expected ahead info")?;
+    assert_eq!(ahead.ahead, 1);
+
+    // Push a commit from a second clone into origin, then call GitFetch -> behind = 1.
+    let other_clone = fx.dir.path().join("other");
+    git(
+        fx.dir.path(),
+        &["clone", "-q", &bare.to_string_lossy(), &other_clone.to_string_lossy()],
+    )?;
+    fs::write(other_clone.join("remote.txt"), "from remote\n")?;
+    git(&other_clone, &["add", "remote.txt"])?;
+    git(&other_clone, &["commit", "-q", "-m", "remote commit"])?;
+    git(&other_clone, &["push", "-q", "origin", "main"])?;
+
+    let fetched = fx.call_filtered(
+        &ClientMessage::GitFetch {
+            project,
+            session: Some(main_pane),
+        },
+        |m| matches!(m, ServerMessage::GitFetched { .. } | ServerMessage::Error(_)),
+    )?;
+    assert!(
+        matches!(fetched, ServerMessage::GitFetched { .. }),
+        "expected GitFetched, got {fetched:?}"
+    );
+    let diverged = fx
+        .wait_pane_git(main_pane, |g| {
+            g.is_some_and(|i| i.ahead == 1 && i.behind == 1)
+        })?
+        .ok_or("expected diverged info")?;
+    assert_eq!((diverged.ahead, diverged.behind), (1, 1));
+
+    // CreateWorktree + ListWorktrees + launch pane directly inside the new worktree.
+    let wt = match fx.call_filtered(
+        &ClientMessage::CreateWorktree {
+            project,
+            name: "feat/login".to_owned(),
+        },
+        |m| matches!(m, ServerMessage::WorktreeCreated { .. } | ServerMessage::Error(_)),
+    )? {
+        ServerMessage::WorktreeCreated { worktree, .. } => worktree,
+        other => return Err(format!("expected WorktreeCreated, got {other:?}").into()),
+    };
+    assert_eq!(wt.name, "feat-login");
+    assert_eq!(wt.branch.as_deref(), Some("feat/login"));
+    assert!(!wt.is_main);
+
+    let list = match fx.call_filtered(
+        &ClientMessage::ListWorktrees { project },
+        |m| matches!(m, ServerMessage::Worktrees { .. } | ServerMessage::Error(_)),
+    )? {
+        ServerMessage::Worktrees { worktrees, .. } => worktrees,
+        other => return Err(format!("expected Worktrees, got {other:?}").into()),
+    };
+    assert_eq!(list.len(), 2);
+    assert!(list[0].is_main);
+    assert_eq!(list[1].name, "feat-login");
+
+    // Launching outside the project/worktrees must be refused.
+    let escape_dir = fx.dir.path().join("outside");
+    fs::create_dir_all(&escape_dir)?;
+    let refused = fx.call_filtered(
+        &ClientMessage::CreatePane {
+            tab,
+            name: Some("escape".to_owned()),
+            cols: 80,
+            rows: 24,
+            placement: Placement::Bottom,
+            command: None,
+            cwd: Some(escape_dir.to_string_lossy().into_owned()),
+        },
+        |m| matches!(m, ServerMessage::PaneCreated { .. } | ServerMessage::Error(_)),
+    )?;
+    assert!(
+        matches!(refused, ServerMessage::Error(ProtocolError::PathOutsideProject { .. })),
+        "expected PathOutsideProject, got {refused:?}"
+    );
+
+    // Launching inside the created worktree succeeds and reports worktree + non-default branch.
+    let wt_pane = match fx.call_filtered(
+        &ClientMessage::CreatePane {
+            tab,
+            name: Some("wt-shell".to_owned()),
+            cols: 80,
+            rows: 24,
+            placement: Placement::Bottom,
+            command: None,
+            cwd: Some(wt.path.clone()),
+        },
+        |m| matches!(m, ServerMessage::PaneCreated { .. } | ServerMessage::Error(_)),
+    )? {
+        ServerMessage::PaneCreated { pane, .. } => pane.id,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    let wt_git = fx
+        .wait_pane_git(wt_pane, |g| {
+            g.is_some_and(|i| {
+                i.worktree.as_deref() == Some("feat-login")
+                    && i.branch.as_deref() == Some("feat/login")
+            })
+        })?
+        .ok_or("expected worktree git info")?;
+    assert!(wt_git.is_non_default_branch());
+    assert!(!wt_git.has_upstream);
+
+    // GitStatus following wt_pane sees only the linked worktree's changes.
+    fs::write(Path::new(&wt.path).join("wt_only.txt"), "isolated\n")?;
+    let ServerMessage::GitStatus {
+        summary, changes, ..
+    } = fx.call_filtered(
+        &ClientMessage::GitStatus {
+            project,
+            session: Some(wt_pane),
+        },
+        |m| matches!(m, ServerMessage::GitStatus { .. } | ServerMessage::Error(_)),
+    )?
+    else {
+        return Err("expected GitStatus for worktree pane".into());
+    };
+    let summary = summary.ok_or("expected summary")?;
+    assert_eq!(summary.worktree.as_deref(), Some("feat-login"));
+    assert_eq!(summary.branch.as_deref(), Some("feat/login"));
+    assert_eq!(summary.dirty_count, 1);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "wt_only.txt");
     Ok(())
 }

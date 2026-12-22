@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -634,8 +634,9 @@ pub enum ClientMessage {
         title: String,
     },
     ListTabs,
-    /// Starts a shell (or `command` argv) in `root` of the tab's project, shows it in the
-    /// tab's layout according to `placement`, and attaches this connection to it.
+    /// Starts a shell (or `command` argv) in `cwd` (must be the project's root or one of its
+    /// git worktrees; `None` uses the project root), shows it in the tab's layout according to
+    /// `placement`, and attaches this connection to it.
     CreatePane {
         tab: TabId,
         name: Option<String>,
@@ -643,6 +644,7 @@ pub enum ClientMessage {
         rows: u16,
         placement: Placement,
         command: Option<Vec<String>>,
+        cwd: Option<String>,
     },
     /// Removes the pane from its tab and ends every process it started.
     ClosePane {
@@ -706,15 +708,16 @@ pub enum ClientMessage {
     SetTimezone {
         name: String,
     },
-    /// The files git reports as changed in a project (untracked ones included, ignored ones
-    /// not), like a source-control view.
+    /// The files git reports as changed in a project (or the worktree of `session`, if set).
     GitStatus {
         project: ProjectId,
+        session: Option<SessionId>,
     },
     /// The diff of one file: `staged` compares the index with HEAD, otherwise the working
     /// tree with the index. Untracked files are shown as entirely added.
     GitDiff {
         project: ProjectId,
+        session: Option<SessionId>,
         path: String,
         staged: bool,
     },
@@ -826,6 +829,75 @@ pub enum ClientMessage {
         token: String,
         status_line: AgentStatusLine,
     },
+    /// Runs `git fetch --prune` in the project (or `session`'s worktree) to update ahead/behind.
+    GitFetch {
+        project: ProjectId,
+        session: Option<SessionId>,
+    },
+    /// Lists the git worktrees belonging to `project`.
+    ListWorktrees {
+        project: ProjectId,
+    },
+    /// Creates a new linked git worktree for `project` with branch/folder `name`.
+    CreateWorktree {
+        project: ProjectId,
+        name: String,
+    },
+}
+
+/// Live git and worktree state of a pane's working directory, computed directly by `trm-daemon`
+/// via `git` (independent of any coding agent).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PaneGitInfo {
+    /// Resolved working directory of the pane.
+    pub cwd: String,
+    /// Repository toplevel directory of the active worktree.
+    pub toplevel: String,
+    /// Secondary worktree name (basename of `toplevel`), or `None` for the primary worktree.
+    pub worktree: Option<String>,
+    /// Current branch name, or `None` on detached HEAD.
+    pub branch: Option<String>,
+    /// Short commit SHA (7 chars) when `branch` is `None` (detached HEAD).
+    pub detached_oid: Option<String>,
+    /// Repository default branch (from `origin/HEAD`, fallback `main`/`master`).
+    pub default_branch: Option<String>,
+    /// Total changed files (staged, unstaged, and untracked).
+    pub dirty_count: u32,
+    /// Number of git stash entries.
+    pub stash: u32,
+    /// True when the branch tracks an upstream (`@{u}`).
+    pub has_upstream: bool,
+    /// Commits ahead of upstream (committed, not pushed).
+    pub ahead: u32,
+    /// Commits behind upstream (available to pull, from local tracking refs).
+    pub behind: u32,
+}
+
+impl PaneGitInfo {
+    /// Returns true when the pane is on a detached HEAD or on a branch other than the repo's
+    /// default branch (`origin/HEAD`, or `main`/`master` when no default ref is configured).
+    pub fn is_non_default_branch(&self) -> bool {
+        let Some(branch) = self.branch.as_deref() else {
+            return true;
+        };
+        match self.default_branch.as_deref() {
+            Some(default) => branch != default,
+            None => !matches!(branch, "main" | "master"),
+        }
+    }
+}
+
+/// One git worktree of a project repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    /// Canonical absolute path of the worktree root.
+    pub path: String,
+    /// Display name: `"principal"` for the main worktree, or the directory basename otherwise.
+    pub name: String,
+    /// Checked-out branch name, or `None` on detached HEAD.
+    pub branch: Option<String>,
+    /// True for the primary worktree.
+    pub is_main: bool,
 }
 
 /// Structured status-line info reported by `trm statusline` for `claude` and `agy`.
@@ -970,14 +1042,19 @@ pub enum ServerMessage {
     },
     GitStatus {
         project: ProjectId,
+        /// The pane whose worktree was inspected, or `None` when using the project root.
+        session: Option<SessionId>,
         /// The checked-out branch, or `None` on a detached HEAD.
         branch: Option<String>,
+        /// Compact git/worktree summary for the inspected directory.
+        summary: Option<PaneGitInfo>,
         changes: Vec<GitChange>,
         /// More than `MAX_GIT_CHANGES` files changed; the rest are not listed.
         truncated: bool,
     },
     GitDiff {
         project: ProjectId,
+        session: Option<SessionId>,
         path: String,
         staged: bool,
         text: String,
@@ -1122,6 +1199,26 @@ pub enum ServerMessage {
         session: SessionId,
         status_line: AgentStatusLine,
     },
+    /// Broadcast whenever the daemon detects a change in a pane's git or worktree state.
+    PaneGitChanged {
+        session: SessionId,
+        git: Option<PaneGitInfo>,
+    },
+    /// Answer to `ListWorktrees`.
+    Worktrees {
+        project: ProjectId,
+        worktrees: Vec<WorktreeInfo>,
+    },
+    /// Answer to `CreateWorktree`.
+    WorktreeCreated {
+        project: ProjectId,
+        worktree: WorktreeInfo,
+    },
+    /// Answer to `GitFetch`.
+    GitFetched {
+        project: ProjectId,
+        session: Option<SessionId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1196,6 +1293,8 @@ pub enum ProtocolError {
     TemplateNotFound,
     #[error("cannot pin pane: {reason}")]
     InvalidPin { reason: String },
+    #[error("invalid worktree: {reason}")]
+    InvalidWorktree { reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1587,5 +1686,43 @@ mod tests {
         assert!(moved_right.validate(&[SessionId(1), SessionId(2), SessionId(3)]).is_ok());
 
         assert_eq!(nested.move_to_edge(SessionId(99), MoveEdge::Right), nested);
+    }
+
+    #[test]
+    fn pane_git_info_detects_non_default_branches_and_round_trips() -> Result<(), FrameError> {
+        let mut info = PaneGitInfo {
+            cwd: "/repo-wt/fix-auth".to_owned(),
+            toplevel: "/repo-wt/fix-auth".to_owned(),
+            worktree: Some("fix-auth".to_owned()),
+            branch: Some("main".to_owned()),
+            detached_oid: None,
+            default_branch: Some("main".to_owned()),
+            dirty_count: 3,
+            stash: 1,
+            has_upstream: true,
+            ahead: 2,
+            behind: 1,
+        };
+        assert!(!info.is_non_default_branch());
+        info.branch = Some("fix/login".to_owned());
+        assert!(info.is_non_default_branch());
+        info.branch = None;
+        info.detached_oid = Some("a1b2c3d".to_owned());
+        assert!(info.is_non_default_branch());
+        info.default_branch = None;
+        info.branch = Some("master".to_owned());
+        assert!(!info.is_non_default_branch());
+
+        let msg = ServerMessage::PaneGitChanged {
+            session: SessionId(7),
+            git: Some(info),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg)?;
+        assert_eq!(
+            read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
+            Some(msg)
+        );
+        Ok(())
     }
 }

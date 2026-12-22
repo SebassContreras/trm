@@ -136,6 +136,7 @@ fn templates_save_persist_apply_and_handle_partial_launch_failure() -> TestResul
         rows: 24,
         placement: Placement::Beside,
         command: None,
+        cwd: None,
     })? {
         ServerMessage::PaneCreated { pane, .. } => pane,
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),
@@ -150,6 +151,7 @@ fn templates_save_persist_apply_and_handle_partial_launch_failure() -> TestResul
             axis: SplitAxis::Horizontal,
         }),
         command: Some(vec!["sleep".to_owned(), "30".to_owned()]),
+        cwd: None,
     })? {
         ServerMessage::PaneCreated { pane, .. } => pane,
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),
@@ -169,6 +171,7 @@ fn templates_save_persist_apply_and_handle_partial_launch_failure() -> TestResul
         rows: 24,
         placement: Placement::Beside,
         command: Some(vec!["sleep".to_owned(), "30".to_owned()]),
+        cwd: None,
     })? {
         ServerMessage::PaneCreated { pane, .. } => pane,
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),
