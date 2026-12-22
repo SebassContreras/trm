@@ -391,11 +391,7 @@ impl Scheduler {
                 let run = store.start_cron_run(job.id, now, CronRunStatus::Running, "")?;
                 let outcome = self.open_pane(job);
                 let (status, summary, pane) = match outcome {
-                    Ok(pane) => (
-                        CronRunStatus::Succeeded,
-                        format!("started in pane {}", pane.0),
-                        Some(pane),
-                    ),
+                    Ok(pane) => (CronRunStatus::Succeeded, String::new(), Some(pane)),
                     Err(e) => (
                         CronRunStatus::Failed,
                         format!("could not open a pane: {e}"),

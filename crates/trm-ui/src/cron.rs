@@ -10,12 +10,11 @@ pub enum CronRunner {
     Agent(AgentKind),
 }
 
-/// Permission level granted to an agent scheduled job.
+/// Execution mode granted to an agent scheduled job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CronPermission {
     Standard,
     Auto,
-    FullAccess,
 }
 
 impl CronPermission {
@@ -24,12 +23,11 @@ impl CronPermission {
             (_, Self::Standard) => "Standard",
             (AgentKind::Claude, Self::Auto) => "Accept edits",
             (AgentKind::Agy, Self::Auto) => "Auto",
-            (_, Self::FullAccess) => "Full access",
         }
     }
 }
 
-/// Effort levels accepted by both `claude --effort` and `agy --effort`.
+/// Effort levels accepted by `claude --effort`. (`agy` encodes effort in the model id.)
 pub const EFFORT_LEVELS: &[Option<&str>] = &[
     None,
     Some("low"),
@@ -46,6 +44,7 @@ pub struct ParsedCommand {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission: CronPermission,
+    pub full_access: bool,
     pub sudo: bool,
     pub text: String,
 }
@@ -67,19 +66,11 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Builds the concrete shell command string stored in `CronJobInfo.command`.
-pub fn compose_command(
-    runner: CronRunner,
-    model: Option<&str>,
-    effort: Option<&str>,
-    permission: CronPermission,
-    sudo: bool,
-    mode: CronMode,
-    text: &str,
-) -> String {
-    let trimmed = text.trim();
-    match runner {
+pub fn compose_command(spec: &ParsedCommand, mode: CronMode) -> String {
+    let trimmed = spec.text.trim();
+    match spec.runner {
         CronRunner::Shell => {
-            if sudo && !trimmed.is_empty() {
+            if spec.sudo && !trimmed.is_empty() {
                 let prefix = match mode {
                     CronMode::Background => "sudo -n",
                     CronMode::PersistentPane => "sudo",
@@ -90,23 +81,20 @@ pub fn compose_command(
             }
         }
         CronRunner::Agent(kind) => {
+            // Never wrap `agy`/`claude` in `sudo`: both live under `~/.local/bin` (not in
+            // root's `secure_path`) and `sudo` resets `$HOME`, breaking auth/config and
+            // interactive pane detection.
             let mut parts = Vec::new();
-            if sudo {
-                parts.push(match mode {
-                    CronMode::Background => "sudo -n".to_owned(),
-                    CronMode::PersistentPane => "sudo".to_owned(),
-                });
-            }
             parts.push(kind.name().to_owned());
-            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(m) = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 parts.push("--model".to_owned());
                 parts.push(shell_quote(m));
             }
-            if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 parts.push("--effort".to_owned());
                 parts.push(shell_quote(e));
             }
-            match (kind, permission) {
+            match (kind, spec.permission) {
                 (_, CronPermission::Standard) => {}
                 (AgentKind::Claude, CronPermission::Auto) => {
                     parts.push("--permission-mode".to_owned());
@@ -116,9 +104,9 @@ pub fn compose_command(
                     parts.push("--mode".to_owned());
                     parts.push("auto".to_owned());
                 }
-                (_, CronPermission::FullAccess) => {
-                    parts.push("--dangerously-skip-permissions".to_owned());
-                }
+            }
+            if spec.full_access {
+                parts.push("--dangerously-skip-permissions".to_owned());
             }
             if !trimmed.is_empty() {
                 match (mode, kind) {
@@ -212,6 +200,7 @@ pub fn parse_command(command: &str) -> ParsedCommand {
         model: None,
         effort: None,
         permission: CronPermission::Standard,
+        full_access: false,
         sudo,
         text: text.to_owned(),
     };
@@ -247,6 +236,7 @@ pub fn parse_command(command: &str) -> ParsedCommand {
     let mut model = None;
     let mut effort = None;
     let mut permission = CronPermission::Standard;
+    let mut full_access = false;
     let mut prompt = None;
     let mut i = 1;
     while i < rest.len() {
@@ -262,7 +252,7 @@ pub fn parse_command(command: &str) -> ParsedCommand {
             "--permission-mode" if i + 1 < rest.len() => {
                 match rest[i + 1].as_str() {
                     "acceptEdits" => permission = CronPermission::Auto,
-                    "bypassPermissions" => permission = CronPermission::FullAccess,
+                    "bypassPermissions" => full_access = true,
                     _ => return shell_fallback(false, trimmed),
                 }
                 i += 2;
@@ -275,7 +265,7 @@ pub fn parse_command(command: &str) -> ParsedCommand {
                 i += 2;
             }
             "--dangerously-skip-permissions" => {
-                permission = CronPermission::FullAccess;
+                full_access = true;
                 i += 1;
             }
             "-p" | "--print" | "--prompt" | "-i" | "--prompt-interactive"
@@ -305,6 +295,7 @@ pub fn parse_command(command: &str) -> ParsedCommand {
         model,
         effort,
         permission,
+        full_access,
         sudo,
         text,
     }
@@ -344,29 +335,27 @@ pub fn parse_form(line: &str) -> Result<JobForm, String> {
     })
 }
 
-/// "in 5m", "3h ago", "just now": a time relative to `now` (both Unix seconds).
-pub fn relative(now: u64, then: u64) -> String {
-    let (distance, future) = if then >= now {
-        (then - now, true)
-    } else {
-        (now - then, false)
+/// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS` in `zone_name` (falling back to UTC).
+pub fn format_datetime(unix_secs: u64, zone_name: &str) -> String {
+    let secs = i64::try_from(unix_secs).unwrap_or(0);
+    let Ok(ts) = jiff::Timestamp::from_second(secs) else {
+        return unix_secs.to_string();
     };
-    let amount = match distance {
-        0..=4 => return "just now".to_owned(),
-        5..=59 => format!("{distance}s"),
-        60..=3599 => format!("{}m", distance / 60),
-        3600..=86_399 => format!("{}h", distance / 3600),
-        _ => format!("{}d", distance / 86_400),
-    };
-    if future {
-        format!("in {amount}")
-    } else {
-        format!("{amount} ago")
-    }
+    let tz = jiff::tz::TimeZone::get(zone_name).unwrap_or(jiff::tz::TimeZone::UTC);
+    let z = ts.to_zoned(tz);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        z.year(),
+        z.month(),
+        z.day(),
+        z.hour(),
+        z.minute(),
+        z.second(),
+    )
 }
 
 /// One line describing a run, for the history list.
-pub fn run_line(run: &CronRunInfo, now: u64) -> String {
+pub fn run_line(run: &CronRunInfo, zone_name: &str) -> String {
     let outcome = match (run.status, run.exit_code) {
         (CronRunStatus::Running, _) => "running".to_owned(),
         (CronRunStatus::Succeeded, Some(code)) => format!("ok (exit {code})"),
@@ -382,7 +371,13 @@ pub fn run_line(run: &CronRunInfo, now: u64) -> String {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
-    let mut line = format!("{outcome} · {}", relative(now, run.started));
+    // Hide legacy daemon summaries for persistent-pane runs already stored in SQLite.
+    let first = if run.pane.is_some() && first.starts_with("started in pane ") {
+        ""
+    } else {
+        first
+    };
+    let mut line = format!("{outcome} · {}", format_datetime(run.started, zone_name));
     if !first.is_empty() {
         line.push_str(" · ");
         line.extend(first.chars().take(60));
@@ -422,21 +417,25 @@ mod tests {
     }
 
     #[test]
-    fn times_are_shown_relative_to_now() {
-        assert_eq!(relative(1000, 1002), "just now");
-        assert_eq!(relative(1000, 1030), "in 30s");
-        assert_eq!(relative(1000, 1000 + 5 * 60), "in 5m");
-        assert_eq!(relative(100_000, 100_000 - 3 * 3600), "3h ago");
-        assert_eq!(relative(1_000_000, 1_000_000 - 2 * 86_400), "2d ago");
+    fn timestamps_are_formatted_as_date_and_time() {
+        assert_eq!(format_datetime(0, "UTC"), "1970-01-01 00:00:00");
+        assert_eq!(
+            format_datetime(1_766_408_405, "UTC"),
+            "2025-12-22 13:00:05"
+        );
+        assert_eq!(
+            format_datetime(1_766_408_405, "Europe/Madrid"),
+            "2025-12-22 14:00:05"
+        );
     }
 
     #[test]
-    fn a_run_line_has_the_outcome_and_the_last_output_line() {
+    fn a_run_line_has_the_outcome_datetime_and_the_last_output_line() {
         let run = CronRunInfo {
             id: CronRunId(1),
             job: CronJobId(1),
-            started: 940,
-            finished: Some(941),
+            started: 1_766_408_405,
+            finished: Some(1_766_408_406),
             status: CronRunStatus::Failed,
             exit_code: Some(3),
             summary: "building\nerror: boom\n\n".to_owned(),
@@ -445,25 +444,37 @@ mod tests {
             artifact_count: 0,
         };
         assert_eq!(
-            run_line(&run, 1000),
-            "failed (exit 3) · 1m ago · error: boom"
+            run_line(&run, "UTC"),
+            "failed (exit 3) · 2025-12-22 13:00:05 · error: boom"
         );
+
+        let pane_run = CronRunInfo {
+            status: CronRunStatus::Succeeded,
+            exit_code: None,
+            summary: "started in pane 12".to_owned(),
+            pane: Some(trm_proto::SessionId(12)),
+            ..run
+        };
+        assert_eq!(run_line(&pane_run, "UTC"), "ok · 2025-12-22 13:00:05");
     }
 
     #[test]
     fn compose_and_parse_agent_commands_round_trip() {
         let cmd = compose_command(
-            CronRunner::Agent(AgentKind::Agy),
-            Some("gemini-4-neon-high"),
-            Some("high"),
-            CronPermission::FullAccess,
-            true,
+            &ParsedCommand {
+                runner: CronRunner::Agent(AgentKind::Agy),
+                model: Some("gemini-4-neon-high".to_owned()),
+                effort: Some("high".to_owned()),
+                permission: CronPermission::Auto,
+                full_access: true,
+                sudo: true, // sudo is ignored for agent runners
+                text: "Review PRs & summarize 'todos'".to_owned(),
+            },
             CronMode::Background,
-            "Review PRs & summarize 'todos'",
         );
         assert_eq!(
             cmd,
-            "sudo -n agy --model gemini-4-neon-high --effort high --dangerously-skip-permissions -p 'Review PRs & summarize '\\''todos'\\'''"
+            "agy --model gemini-4-neon-high --effort high --mode auto --dangerously-skip-permissions -p 'Review PRs & summarize '\\''todos'\\'''"
         );
         assert_eq!(
             parse_command(&cmd),
@@ -471,78 +482,85 @@ mod tests {
                 runner: CronRunner::Agent(AgentKind::Agy),
                 model: Some("gemini-4-neon-high".to_owned()),
                 effort: Some("high".to_owned()),
-                permission: CronPermission::FullAccess,
-                sudo: true,
+                permission: CronPermission::Auto,
+                full_access: true,
+                sudo: false,
                 text: "Review PRs & summarize 'todos'".to_owned(),
             }
         );
 
         let claude_cmd = compose_command(
-            CronRunner::Agent(AgentKind::Claude),
-            Some("sonnet"),
-            None,
-            CronPermission::Auto,
-            false,
+            &ParsedCommand {
+                runner: CronRunner::Agent(AgentKind::Claude),
+                model: Some("sonnet".to_owned()),
+                effort: None,
+                permission: CronPermission::Auto,
+                full_access: true,
+                sudo: false,
+                text: "run tests".to_owned(),
+            },
             CronMode::PersistentPane,
-            "run tests",
         );
         assert_eq!(
             claude_cmd,
-            "claude --model sonnet --permission-mode acceptEdits 'run tests'"
+            "claude --model sonnet --permission-mode acceptEdits --dangerously-skip-permissions 'run tests'"
         );
-        assert_eq!(parse_command(&claude_cmd).runner, CronRunner::Agent(AgentKind::Claude));
-        assert_eq!(parse_command(&claude_cmd).permission, CronPermission::Auto);
-        assert_eq!(parse_command(&claude_cmd).text, "run tests");
+        let parsed_claude = parse_command(&claude_cmd);
+        assert_eq!(parsed_claude.runner, CronRunner::Agent(AgentKind::Claude));
+        assert_eq!(parsed_claude.permission, CronPermission::Auto);
+        assert!(parsed_claude.full_access);
+        assert_eq!(parsed_claude.text, "run tests");
 
         let agy_pane_cmd = compose_command(
-            CronRunner::Agent(AgentKind::Agy),
-            Some("gemini-4-neon-high"),
-            None,
-            CronPermission::Auto,
-            false,
+            &ParsedCommand {
+                runner: CronRunner::Agent(AgentKind::Agy),
+                model: Some("gemini-4-neon-high".to_owned()),
+                effort: None,
+                permission: CronPermission::Auto,
+                full_access: false,
+                sudo: false,
+                text: "check status".to_owned(),
+            },
             CronMode::PersistentPane,
-            "check status",
         );
         assert_eq!(
             agy_pane_cmd,
             "agy --model gemini-4-neon-high --mode auto --prompt-interactive 'check status'"
         );
         assert_eq!(parse_command(&agy_pane_cmd).runner, CronRunner::Agent(AgentKind::Agy));
+        assert!(!parse_command(&agy_pane_cmd).full_access);
         assert_eq!(parse_command(&agy_pane_cmd).text, "check status");
         // Legacy `-p` commands still parse back to the agent runner.
         assert_eq!(
             parse_command("claude --model sonnet -p 'legacy'").text,
             "legacy"
         );
+        // Legacy `bypassPermissions` maps to `full_access`.
+        let legacy_bypass = parse_command("claude --permission-mode bypassPermissions -p 'go'");
+        assert!(legacy_bypass.full_access);
+        assert_eq!(legacy_bypass.permission, CronPermission::Standard);
+        // Legacy `sudo agy` parses back to the agent with sudo flagged so re-saving removes it.
+        let legacy_sudo = parse_command("sudo -n agy --mode auto -p 'fix'");
+        assert_eq!(legacy_sudo.runner, CronRunner::Agent(AgentKind::Agy));
+        assert!(legacy_sudo.sudo);
+        assert_eq!(legacy_sudo.permission, CronPermission::Auto);
     }
 
     #[test]
     fn shell_commands_with_and_without_sudo_round_trip() {
-        let cmd = compose_command(
-            CronRunner::Shell,
-            None,
-            None,
-            CronPermission::Standard,
-            true,
-            CronMode::Background,
-            "apt update && apt list --upgradable",
-        );
+        let spec = ParsedCommand {
+            runner: CronRunner::Shell,
+            model: None,
+            effort: None,
+            permission: CronPermission::Standard,
+            full_access: false,
+            sudo: true,
+            text: "apt update && apt list --upgradable".to_owned(),
+        };
+        let cmd = compose_command(&spec, CronMode::Background);
         assert_eq!(cmd, "sudo -n apt update && apt list --upgradable");
-        assert_eq!(
-            parse_command(&cmd),
-            ParsedCommand {
-                runner: CronRunner::Shell,
-                model: None,
-                effort: None,
-                permission: CronPermission::Standard,
-                sudo: true,
-                text: "apt update && apt list --upgradable".to_owned(),
-            }
-        );
-        assert_eq!(
-            parse_command("echo hi").runner,
-            CronRunner::Shell
-        );
+        assert_eq!(parse_command(&cmd), spec);
+        assert_eq!(parse_command("echo hi").runner, CronRunner::Shell);
         assert!(!parse_command("echo hi").sudo);
     }
 }

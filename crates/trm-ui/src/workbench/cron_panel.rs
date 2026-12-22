@@ -26,15 +26,15 @@ use trm_proto::{
 
 use super::{
     catalogue::{CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME},
-    small_button, unix_now,
+    small_button,
 };
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR,
     TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
     cron::{
-        CronPermission, CronRunner, EFFORT_LEVELS, compose_command, parse_command, relative,
-        run_line,
+        CronPermission, CronRunner, EFFORT_LEVELS, ParsedCommand, compose_command, format_datetime,
+        parse_command, run_line,
     },
 };
 
@@ -68,6 +68,7 @@ struct JobForm {
     model: Option<String>,
     effort: Option<String>,
     permission: CronPermission,
+    full_access: bool,
     sudo: bool,
     command: String,
     mode: CronMode,
@@ -86,6 +87,7 @@ impl JobForm {
             model: None,
             effort: None,
             permission: CronPermission::Standard,
+            full_access: false,
             sudo: false,
             command: String::new(),
             mode: CronMode::Background,
@@ -96,6 +98,10 @@ impl JobForm {
 
     fn edit_job(job: &CronJobInfo) -> Self {
         let parsed = parse_command(&job.command);
+        let effort = match parsed.runner {
+            CronRunner::Agent(AgentKind::Agy) => None,
+            _ => parsed.effort,
+        };
         Self {
             editing: Some(job.id),
             project: job.project,
@@ -103,8 +109,9 @@ impl JobForm {
             schedule: job.schedule.clone(),
             runner: parsed.runner,
             model: parsed.model,
-            effort: parsed.effort,
+            effort,
             permission: parsed.permission,
+            full_access: parsed.full_access,
             sudo: parsed.sudo,
             command: parsed.text,
             mode: job.mode,
@@ -122,14 +129,21 @@ impl JobForm {
     }
 
     fn composed_command(&self, scope: CronScope) -> String {
+        let effort = match self.runner {
+            CronRunner::Agent(AgentKind::Claude) => self.effort.clone(),
+            _ => None,
+        };
         compose_command(
-            self.runner,
-            self.model.as_deref(),
-            self.effort.as_deref(),
-            self.permission,
-            self.sudo,
+            &ParsedCommand {
+                runner: self.runner,
+                model: self.model.clone(),
+                effort,
+                permission: self.permission,
+                full_access: self.full_access,
+                sudo: self.sudo,
+                text: self.command.clone(),
+            },
             self.effective_mode(scope),
-            &self.command,
         )
     }
 
@@ -446,7 +460,6 @@ impl Render for CronPanel {
             detected_models,
             models_loading,
         } = snap;
-        let now = unix_now();
 
         let can_create = self.scope == CronScope::Global || active_project.is_some();
         let target_project = match self.scope {
@@ -581,6 +594,7 @@ impl Render for CronPanel {
                                         f.model = None;
                                         f.effort = None;
                                         f.permission = CronPermission::Standard;
+                                        f.full_access = false;
                                         f.error = None;
                                     }
                                     cx.notify();
@@ -613,6 +627,7 @@ impl Render for CronPanel {
                                         if let Some(f) = &mut this.form {
                                             f.runner = CronRunner::Agent(AgentKind::Agy);
                                             f.model = None;
+                                            f.effort = None;
                                             f.error = None;
                                         }
                                         this.ensure_models_loaded(AgentKind::Agy);
@@ -705,28 +720,8 @@ impl Render for CronPanel {
                             ),
                     );
 
-                let mut effort_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for level in EFFORT_LEVELS {
-                    let label = level.unwrap_or("Default");
-                    let selected = form.effort.as_deref() == *level;
-                    let level_owned = level.map(str::to_owned);
-                    effort_chips = effort_chips.child(option_chip(label, selected).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                            if let Some(f) = &mut this.form {
-                                f.effort = level_owned.clone();
-                            }
-                            cx.notify();
-                        }),
-                    ));
-                }
-
                 let mut perm_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for perm in [
-                    CronPermission::Standard,
-                    CronPermission::Auto,
-                    CronPermission::FullAccess,
-                ] {
+                for perm in [CronPermission::Standard, CronPermission::Auto] {
                     let selected = form.permission == perm;
                     perm_chips = perm_chips.child(
                         option_chip(perm.label(agent_kind), selected).on_mouse_down(
@@ -740,26 +735,43 @@ impl Render for CronPanel {
                         ),
                     );
                 }
-                perm_chips = perm_chips.child(option_chip("sudo", form.sudo).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                        if let Some(f) = &mut this.form {
-                            f.sudo = !f.sudo;
-                        }
-                        cx.notify();
-                    }),
-                ));
+                perm_chips = perm_chips.child(
+                    option_chip("Full access", form.full_access).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                            if let Some(f) = &mut this.form {
+                                f.full_access = !f.full_access;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
 
-                box_div = box_div
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(model_header)
-                            .child(model_chips),
-                    )
-                    .child(
+                box_div = box_div.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(model_header)
+                        .child(model_chips),
+                );
+                if agent_kind == AgentKind::Claude {
+                    let mut effort_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                    for level in EFFORT_LEVELS {
+                        let label = level.unwrap_or("Default");
+                        let selected = form.effort.as_deref() == *level;
+                        let level_owned = level.map(str::to_owned);
+                        effort_chips = effort_chips.child(option_chip(label, selected).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.effort = level_owned.clone();
+                                }
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    box_div = box_div.child(
                         div()
                             .flex()
                             .flex_col()
@@ -771,35 +783,36 @@ impl Render for CronPanel {
                                     .child("Effort"),
                             )
                             .child(effort_chips),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child("Permissions"),
-                            )
-                            .child(perm_chips),
-                    );
-
-                if form.permission == CronPermission::FullAccess {
-                    box_div = box_div.child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xf87171))
-                            .child("Bypasses approval prompts. Use only for trusted tasks."),
                     );
                 }
-                if form.sudo && form.effective_mode(self.scope) == CronMode::Background {
+                box_div = box_div.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .child("Permissions"),
+                        )
+                        .child(perm_chips),
+                );
+
+                if form.full_access {
                     box_div = box_div.child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(0xf87171))
-                            .child("Background sudo uses `sudo -n` (requires NOPASSWD in sudoers)."),
+                            .child("Bypasses approval prompts (--dangerously-skip-permissions). Use only for trusted tasks."),
+                    );
+                }
+                if form.sudo {
+                    box_div = box_div.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xf87171))
+                            .child("`sudo` was removed from agent jobs (`agy`/`claude` live in ~/.local/bin and need your $HOME). Save to update."),
                     );
                 }
 
@@ -1139,7 +1152,9 @@ impl Render for CronPanel {
                         let schedule_words = describe_schedule(&job.schedule, &zone)
                             .unwrap_or_else(|_| job.schedule.clone());
                         let next_text = match (job.enabled, job.next_run) {
-                            (true, Some(next)) => format!("Next run: {}", relative(now, next)),
+                            (true, Some(next)) => {
+                                format!("Next run: {}", format_datetime(next, &zone))
+                            }
                             _ => "Next run: paused".to_owned(),
                         };
                         let job_runs: Vec<&CronRunInfo> = runs
@@ -1149,7 +1164,7 @@ impl Render for CronPanel {
                             .collect();
                         let last_text = job_runs
                             .first()
-                            .map(|r| format!("Last run: {}", run_line(r, now)))
+                            .map(|r| format!("Last run: {}", run_line(r, &zone)))
                             .unwrap_or_else(|| "Last run: never".to_owned());
                         let mode_text = match job.mode {
                             CronMode::Background => "background",
@@ -1171,7 +1186,7 @@ impl Render for CronPanel {
                                     has_details && self.expanded_runs.contains(&run_id);
                                 let show_full_log =
                                     is_run_expanded && self.full_log_runs.contains(&run_id);
-                                let mut label = run_line(run, now);
+                                let mut label = run_line(run, &zone);
                                 if run.artifact_count > 0 {
                                     let noun = if run.artifact_count == 1 {
                                         "file"

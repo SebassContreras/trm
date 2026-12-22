@@ -7623,6 +7623,7 @@ version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
  "gpui-kit",
+ "jiff 0.2.46",
  "serde_json",
  "thiserror 2.0.21",
  "trm-proto",
