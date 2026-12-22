@@ -1557,8 +1557,8 @@ fn spawn_shell(
                 });
                 agents::agy_statusline_settings(&trm, orig.as_deref())
             };
-            args.push("--settings".to_owned());
-            args.push(settings);
+            // Insert right after the binary so any trailing positional prompt (e.g. `claude "..."`) stays intact.
+            args.splice(1..1, ["--settings".to_owned(), settings]);
         }
         command.args(["-lc", "exec \"$@\"", "trm"]).args(&args);
     } else {

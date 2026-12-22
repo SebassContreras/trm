@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_1: &str = "
     CREATE TABLE projects (
@@ -86,6 +86,11 @@ const MIGRATION_7: &str = "
 
 const MIGRATION_8: &str = "
     ALTER TABLE panes ADD COLUMN cwd TEXT;
+";
+
+const MIGRATION_9: &str = "
+    ALTER TABLE cron_runs ADD COLUMN run_dir TEXT;
+    ALTER TABLE cron_runs ADD COLUMN artifact_count INTEGER NOT NULL DEFAULT 0;
 ";
 
 const DEFAULT_PROJECT: &str = "default";
@@ -182,6 +187,11 @@ impl Store {
         if version < 8 {
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_8} PRAGMA user_version = 8; COMMIT;"
+            ))?;
+        }
+        if version < 9 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_9} PRAGMA user_version = 9; COMMIT;"
             ))?;
         }
         forget_closed_panes(&conn)?;

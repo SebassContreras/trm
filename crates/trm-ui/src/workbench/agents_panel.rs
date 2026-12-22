@@ -248,17 +248,18 @@ struct CardSurface {
 }
 
 /// Returns the card background and border colors for an agent's active `cycle_mode`.
-/// Colors stay low-saturation and dark-zinc based so they harmonize with `trm` and keep
-/// WCAG AA contrast (>= 4.5:1) against `TEXT_PRIMARY`, `TEXT_COLOR`, and `TEXT_MUTED`.
+/// Colors are shared across `claude` and `agy`, staying low-saturation and dark-zinc based
+/// so they harmonize with `trm` and keep WCAG AA contrast (>= 4.5:1) against `TEXT_PRIMARY`,
+/// `TEXT_COLOR`, and `TEXT_MUTED`.
 fn card_surface(cycle_mode: Option<&str>, is_focused: bool) -> CardSurface {
     match cycle_mode {
         Some("plan") => CardSurface {
-            bg: if is_focused { 0x1d2e25 } else { 0x18251e },
-            border: if is_focused { 0x3d7a58 } else { 0x2c4b39 },
-        },
-        Some("accept-edits") => CardSurface {
             bg: if is_focused { 0x1b283b } else { 0x172130 },
             border: if is_focused { FOCUS_COLOR } else { 0x294163 },
+        },
+        Some("accept-edits") => CardSurface {
+            bg: if is_focused { 0x1d2e25 } else { 0x18251e },
+            border: if is_focused { 0x3d7a58 } else { 0x2c4b39 },
         },
         Some("auto") => CardSurface {
             bg: if is_focused { 0x292034 } else { 0x221b2b },
@@ -337,6 +338,9 @@ mod tests {
         let other = card_surface(Some("custom"), false);
 
         assert_eq!(default, CardSurface { bg: BAR_COLOR, border: BORDER_COLOR });
+        assert_eq!(plan, CardSurface { bg: 0x172130, border: 0x294163 });
+        assert_eq!(accept, CardSurface { bg: 0x18251e, border: 0x2c4b39 });
+        assert_eq!(auto, CardSurface { bg: 0x221b2b, border: 0x3f2e54 });
         assert_ne!(plan.bg, default.bg);
         assert_ne!(accept.bg, default.bg);
         assert_ne!(auto.bg, default.bg);

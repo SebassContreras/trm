@@ -15,11 +15,13 @@ use std::{
 };
 
 use trm_proto::{
-    ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo, Placement,
-    ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo, read_frame, write_frame,
+    AgentKind, ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo,
+    Placement, ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo, read_frame,
+    write_frame,
 };
 
 use crate::{
+    agents,
     cron::{self, CronRegistry, NewJob, schedule},
     error::{ConnectionError, ServeError},
     files, git,
@@ -65,6 +67,9 @@ enum SlowRpc {
         project: ProjectId,
         name: String,
     },
+    ListAgentModels {
+        agent: AgentKind,
+    },
 }
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
@@ -78,7 +83,11 @@ pub fn serve(socket: &Path, detach: bool) -> Result<(), ServeError> {
     let listener = bind(socket)?;
     let store = Store::open(&workspace_path(socket))?;
     let sessions = Sessions::new(Arc::new(store), socket.to_path_buf());
-    let cron = cron::start(&sessions)?;
+    let runs_root = socket
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cron-runs");
+    let cron = cron::start(&sessions, runs_root)?;
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -220,6 +229,10 @@ fn slow_rpc_loop(
                     sessions.nudge_git_monitor();
                     ServerMessage::WorktreeCreated { project, worktree }
                 }),
+            SlowRpc::ListAgentModels { agent } => Ok(ServerMessage::AgentModels {
+                agent,
+                models: agents::list_agent_models(agent),
+            }),
         };
         if reply(queue, result).is_err() {
             return;
@@ -662,14 +675,18 @@ fn serve_requests(
                     .map(|job| ServerMessage::CronJobUpdated { job });
                 reply(queue, updated)?;
             }
-            ClientMessage::DeleteCronJob { job } => reply(
-                queue,
-                sessions
-                    .store()
-                    .delete_cron_job(job)
-                    .map(|()| ServerMessage::CronJobDeleted { job })
-                    .map_err(Into::into),
-            )?,
+            ClientMessage::DeleteCronJob { job } => {
+                let deleted = sessions.store().delete_cron_job(job);
+                if deleted.is_ok() {
+                    cron.remove_job_dir(job);
+                }
+                reply(
+                    queue,
+                    deleted
+                        .map(|()| ServerMessage::CronJobDeleted { job })
+                        .map_err(Into::into),
+                )?;
+            }
             ClientMessage::ListCronRuns { job, limit } => reply(
                 queue,
                 sessions
@@ -677,6 +694,40 @@ fn serve_requests(
                     .cron_runs(job, limit.min(MAX_CRON_RUNS))
                     .map(|runs| ServerMessage::CronRuns { runs })
                     .map_err(Into::into),
+            )?,
+            ClientMessage::RunCronJob { job } => reply(
+                queue,
+                cron.run_now(job)
+                    .map(|(run, pane)| ServerMessage::CronJobTriggered { job, run, pane }),
+            )?,
+            ClientMessage::ListCronRunArtifacts { run } => reply(
+                queue,
+                cron.list_run_artifacts(run)
+                    .map(|artifacts| ServerMessage::CronRunArtifacts { run, artifacts }),
+            )?,
+            ClientMessage::ReadCronRunLog {
+                run,
+                offset,
+                max_bytes,
+            } => reply(
+                queue,
+                cron.read_run_log(run, offset, max_bytes)
+                    .map(|(content, total_size)| ServerMessage::CronRunLog {
+                        run,
+                        offset,
+                        content,
+                        total_size,
+                    }),
+            )?,
+            ClientMessage::ResolveCronArtifactPath { run, path } => reply(
+                queue,
+                cron.resolve_artifact_path(run, &path)
+                    .and_then(|linux_path| resolve_linux_to_windows_path(&linux_path))
+                    .map(|windows_path| ServerMessage::CronArtifactPathResolved {
+                        run,
+                        path,
+                        windows_path,
+                    }),
             )?,
             ClientMessage::FsList { project, path } => {
                 let listing = project_root(sessions, project)
@@ -753,6 +804,14 @@ fn serve_requests(
                 queue,
                 SlowRpc::CreateWorktree { project, name },
                 ProtocolError::InvalidWorktree {
+                    reason: "background request queue is full".to_owned(),
+                },
+            )?,
+            ClientMessage::ListAgentModels { agent } => enqueue_slow(
+                slow_tx,
+                queue,
+                SlowRpc::ListAgentModels { agent },
+                ProtocolError::ProcessLookupFailed {
                     reason: "background request queue is full".to_owned(),
                 },
             )?,
@@ -952,6 +1011,36 @@ fn resolve_windows_path(win_path: &str) -> Result<String, ProtocolError> {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(translated);
     Ok(canonical)
+}
+
+fn resolve_linux_to_windows_path(linux_path: &Path) -> Result<String, ProtocolError> {
+    let raw = linux_path.to_string_lossy().into_owned();
+    let output = std::process::Command::new("wslpath")
+        .args(["-w", &raw])
+        .output()
+        .map_err(|e| ProtocolError::InvalidWindowsPath {
+            path: raw.clone(),
+            reason: e.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(ProtocolError::InvalidWindowsPath {
+            path: raw,
+            reason: if stderr.is_empty() {
+                "wslpath failed".to_owned()
+            } else {
+                stderr
+            },
+        });
+    }
+    let translated = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if translated.is_empty() {
+        return Err(ProtocolError::InvalidWindowsPath {
+            path: raw,
+            reason: "empty translation".to_owned(),
+        });
+    }
+    Ok(translated)
 }
 
 fn workbench_setting_key(

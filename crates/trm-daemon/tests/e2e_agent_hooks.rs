@@ -255,3 +255,122 @@ fn trm_hook_exits_zero_silently_when_daemon_is_gone() -> TestResult {
     assert!(start.elapsed() < Duration::from_secs(2));
     Ok(())
 }
+
+#[test]
+fn agy_statusline_drives_agent_status_including_background_tasks_and_ask_question() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    let fake_agy = bin_dir.join("agy");
+    fs::write(
+        &fake_agy,
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+settings = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+
+assert settings is not None, "expected --settings injected for agy"
+assert settings["statusLine"].get("stack_with_default") is True
+sl_cmd = settings["statusLine"]["command"]
+
+def emit(payload):
+    subprocess.run(
+        sl_cmd,
+        shell=True,
+        input=json.dumps(payload).encode(),
+        check=True,
+    )
+
+# 1. Active turn.
+emit({"agent_state": "working", "model": {"display_name": "Gemini Neon (High)"}})
+time.sleep(0.2)
+
+# 2. Background command running after turn ended (`agent_state` is idle, `task_count` is 1,
+#    and screen has NO spinner) -> must stay Working.
+emit({"agent_state": "idle", "task_count": 1, "model": {"display_name": "Gemini Neon (High)"}})
+time.sleep(0.5)
+
+# 3. Tool confirmation dialog (`tool_confirmation_pending: true`) -> WaitingApproval.
+emit({
+    "agent_state": "tool_use",
+    "tool_confirmation_pending": True,
+    "model": {"display_name": "Gemini Neon (High)"},
+})
+time.sleep(0.2)
+
+# 4. Approved tool running -> Working.
+emit({"agent_state": "tool_use", "model": {"display_name": "Gemini Neon (High)"}})
+time.sleep(0.2)
+
+# 5. Interactive `ask_question` UI while `agent_state` stays `tool_use` -> WaitingApproval.
+sys.stdout.write(
+    "\nQuestion 1/1: Pick one\n> 1. Option A\n  2. Option B\n  ↑/↓ Navigate · enter Select · esc Skip\n"
+)
+sys.stdout.flush()
+time.sleep(0.45)
+# Repeated `tool_use` callback must not clobber WaitingApproval.
+emit({"agent_state": "tool_use", "model": {"display_name": "Gemini Neon (High)"}})
+time.sleep(0.2)
+
+# 6. Turn finishes -> Idle.
+sys.stdout.write("\x1b[2J\x1b[H● Done.\n>\n")
+sys.stdout.flush()
+emit({"agent_state": "idle", "model": {"display_name": "Gemini Neon (High)"}})
+time.sleep(0.3)
+"#,
+    )?;
+    let mut perms = fs::metadata(&fake_agy)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_agy, perms)?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 100,
+        rows: 30,
+        placement: Placement::Bottom,
+        command: Some(vec!["agy".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    // Initial startup may emit Idle before the first statusLine callback; skip leading Idle.
+    let first = loop {
+        let ev = client.next_agent_status(pane.id)?;
+        if ev != (AgentKind::Agy, AgentStatus::Idle) {
+            break ev;
+        }
+    };
+    assert_eq!(first, (AgentKind::Agy, AgentStatus::Working));
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Agy, AgentStatus::WaitingApproval)
+    );
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Agy, AgentStatus::Working)
+    );
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Agy, AgentStatus::WaitingApproval)
+    );
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Agy, AgentStatus::Idle)
+    );
+    Ok(())
+}

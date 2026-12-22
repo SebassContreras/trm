@@ -10,10 +10,11 @@ use std::{
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 
-use trm_proto::{AgentKind, AgentStatus, AgentStatusLine};
+use trm_proto::{AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine};
 
 /// How long the screen heuristic must contradict a hook state before correcting it.
 const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
@@ -75,6 +76,8 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         t.contains("do you want to")
             || t.contains("allow this")
             || t.contains("would you like to")
+            || t.contains("requesting permission")
+            || t.contains("run this command?")
             || t.ends_with("(y/n)")
             || t.ends_with("[y/n]")
             || t.ends_with("(y/n)?")
@@ -93,7 +96,8 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     if asks_permission && offers_yes {
         return AgentStatus::WaitingApproval;
     }
-    if has_interactive_choice_prompt(&bottom, has_active_spinner(screen)) {
+    let spinner_active = has_active_spinner(screen);
+    if has_interactive_choice_prompt(&bottom, spinner_active) {
         return AgentStatus::WaitingApproval;
     }
     let working_text = bottom
@@ -104,7 +108,8 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         .join("\n");
     if working_text.contains("esc to interrupt")
         || working_text.contains("esc to cancel")
-        || has_active_spinner(screen)
+        || spinner_active
+        || has_active_tasks_footer(&bottom)
     {
         return AgentStatus::Working;
     }
@@ -134,6 +139,7 @@ fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> boo
             || l.contains("tab/arrow keys")
             || l.contains("submit answers")
             || (l.contains("esc skip") && l.contains("navigate"))
+            || (l.contains('⚑') && l.contains("needs you"))
     });
     if footer_hint {
         return true;
@@ -159,6 +165,21 @@ fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> boo
     has_numbered_cursor && has_nav_or_cancel
 }
 
+/// Detects `agy`'s live built-in footer indicator for running background tasks
+/// (e.g. `accept-edits · Gemini Neon · high · 1 task(s) · /tasks`).
+fn has_active_tasks_footer(bottom: &[String]) -> bool {
+    bottom.iter().take(3).any(|line| {
+        if !line.contains("task(s)") || !line.contains("/tasks") {
+            return false;
+        }
+        line.split_whitespace()
+            .zip(line.split_whitespace().skip(1))
+            .any(|(count, word)| {
+                word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
+            })
+    })
+}
+
 /// Detects an active Braille spinner line (used by `agy` while thinking/running tools)
 /// near the bottom of the screen, above the input box.
 fn has_active_spinner(screen: &[String]) -> bool {
@@ -166,7 +187,7 @@ fn has_active_spinner(screen: &[String]) -> bool {
         .iter()
         .rev()
         .filter(|l| !l.trim().is_empty())
-        .take(8)
+        .take(16)
         .any(|line| {
             let mut chars = line.trim_start().chars();
             matches!(chars.next(), Some(c) if ('\u{2801}'..='\u{28FF}').contains(&c))
@@ -190,10 +211,10 @@ pub fn parse_status_line_from_screen(screen: &[String]) -> Option<AgentStatusLin
             let mut rest = rest.trim().to_owned();
             if let Some(brain_pos) = rest.find("🧠") {
                 let ctx_str = rest[brain_pos + "🧠".len()..].trim();
-                if let Some(pct_str) = ctx_str.split('%').next() {
-                    if let Ok(pct) = pct_str.trim().parse::<u8>() {
-                        info.context_pct = Some(pct.min(100));
-                    }
+                if let Some(pct_str) = ctx_str.split('%').next()
+                    && let Ok(pct) = pct_str.trim().parse::<u8>()
+                {
+                    info.context_pct = Some(pct.min(100));
                 }
                 rest = rest[..brain_pos].trim().to_owned();
             }
@@ -501,13 +522,15 @@ fn parse_agy_native_screen(screen: &[String]) -> Option<AgentStatusLine> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if parts.len() < 2 || parts.len() > 3 {
-            continue;
-        }
-        let Some(effort) = normalize_effort(parts[parts.len() - 1]) else {
+        let Some((effort_idx, effort)) = parts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, part)| normalize_effort(part).map(|e| (idx, e)))
+        else {
             continue;
         };
-        let raw_model = parts[parts.len() - 2];
+        let raw_model = parts[effort_idx - 1];
         let model = strip_effort_suffix(raw_model)
             .map(|(m, _)| m)
             .unwrap_or(raw_model);
@@ -516,8 +539,8 @@ fn parse_agy_native_screen(screen: &[String]) -> Option<AgentStatusLine> {
         }
         info.model = Some(model.to_owned());
         info.effort = Some(effort.to_owned());
-        if parts.len() == 3 && !parts[0].contains("shortcuts") {
-            info.cycle_mode = Some(parts[0].to_owned());
+        if effort_idx >= 2 && !parts[effort_idx - 2].contains("shortcuts") {
+            info.cycle_mode = Some(parts[effort_idx - 2].to_owned());
         }
         return Some(info);
     }
@@ -918,15 +941,18 @@ pub fn merge_native_status_line(
     has_any_telemetry(&merged).then_some(merged)
 }
 
-/// Maps a Claude Code hook event name to an agent status.
+/// Maps an agent lifecycle hook event name (Claude Code hooks or `agy` status-line state)
+/// to an agent kind and status.
 pub fn hook_status(event: &str) -> Option<(AgentKind, AgentStatus)> {
-    let status = match event {
-        "UserPromptSubmit" | "PostToolUse" => AgentStatus::Working,
-        "PermissionRequest" => AgentStatus::WaitingApproval,
-        "Stop" => AgentStatus::Idle,
-        _ => return None,
-    };
-    Some((AgentKind::Claude, status))
+    match event {
+        "UserPromptSubmit" | "PostToolUse" => Some((AgentKind::Claude, AgentStatus::Working)),
+        "PermissionRequest" => Some((AgentKind::Claude, AgentStatus::WaitingApproval)),
+        "Stop" => Some((AgentKind::Claude, AgentStatus::Idle)),
+        "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
+        "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
+        "agy:idle" => Some((AgentKind::Agy, AgentStatus::Idle)),
+        _ => None,
+    }
 }
 
 /// Reads `statusLine.command` from an agent's JSON settings file, if configured.
@@ -989,10 +1015,20 @@ pub fn claude_hooks_settings(trm_exe: &Path, existing_statusline: Option<&str>) 
 }
 
 /// Inline `--settings` JSON instructing `agy` to report status line telemetry to `trm`,
-/// while preserving any existing `statusLine.command` via `--wrap`.
+/// while preserving any existing `statusLine.command` via `--wrap` (or keeping `agy`'s
+/// built-in footer visible via `stack_with_default` when no custom status line is set).
 pub fn agy_statusline_settings(trm_exe: &Path, existing_statusline: Option<&str>) -> String {
     let sl = json_escape(&statusline_command(trm_exe, "agy", existing_statusline));
-    format!(r#"{{"statusLine":{{"type":"command","command":"{sl}"}}}}"#)
+    if existing_statusline
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        format!(r#"{{"statusLine":{{"type":"command","command":"{sl}"}}}}"#)
+    } else {
+        format!(
+            r#"{{"statusLine":{{"type":"command","command":"{sl}","stack_with_default":true}}}}"#
+        )
+    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -1011,11 +1047,18 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// Authoritative lifecycle state last reported by an agent hook or status-line callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HookState {
+    kind: AgentKind,
+    status: AgentStatus,
+}
+
 /// Turns what is observed on each poll into the events to announce.
 #[derive(Debug, Default)]
 pub struct Tracker {
     current: Option<(AgentKind, AgentStatus)>,
-    hook_at: Option<Instant>,
+    hook: Option<HookState>,
     contradicted_since: Option<Instant>,
 }
 
@@ -1026,9 +1069,23 @@ impl Tracker {
 
     /// Applies an authoritative lifecycle hook event.
     pub fn apply_hook(&mut self, event: &str) -> Option<(AgentKind, AgentStatus)> {
-        let state = hook_status(event)?;
-        self.hook_at = Some(Instant::now());
+        let (kind, status) = hook_status(event)?;
+        let prev_hook = self.hook;
+        self.hook = Some(HookState { kind, status });
         self.contradicted_since = None;
+
+        // `agy` reports `tool_use` without `tool_confirmation_pending` while `ask_question`
+        // is open on screen. When repeated `agy:tool_use`/`agy:working` updates arrive while
+        // the screen has promoted the pane to `WaitingApproval`, keep `WaitingApproval` until
+        // the hook itself transitions or the screen clears the prompt.
+        if kind == AgentKind::Agy
+            && prev_hook == Some(HookState { kind, status })
+            && self.current == Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        {
+            return None;
+        }
+
+        let state = (kind, status);
         if self.current == Some(state) {
             None
         } else {
@@ -1044,7 +1101,7 @@ impl Tracker {
         seen: Option<(AgentKind, AgentStatus)>,
     ) -> Option<(AgentKind, AgentStatus)> {
         let Some(next) = seen else {
-            self.hook_at = None;
+            self.hook = None;
             self.contradicted_since = None;
             if let Some((kind, _)) = self.current.take() {
                 return Some((kind, AgentStatus::Done));
@@ -1052,17 +1109,13 @@ impl Tracker {
             return None;
         };
 
-        if self.hook_at.is_some() && next.0 == AgentKind::Claude {
-            if self.current == Some(next) {
-                self.contradicted_since = None;
-                return None;
-            }
-            let since = *self.contradicted_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < HOOK_STALE_CORRECTION {
-                return None;
-            }
-            self.hook_at = None;
-            self.contradicted_since = None;
+        if let Some(hook) = self.hook
+            && hook.kind == next.0
+        {
+            return match hook.kind {
+                AgentKind::Claude => self.observe_claude_with_hook(next),
+                AgentKind::Agy => self.observe_agy_with_hook(hook.status, next.1),
+            };
         }
 
         if self.current == Some(next) {
@@ -1072,11 +1125,201 @@ impl Tracker {
             Some(next)
         }
     }
+
+    fn observe_claude_with_hook(
+        &mut self,
+        next: (AgentKind, AgentStatus),
+    ) -> Option<(AgentKind, AgentStatus)> {
+        if self.current == Some(next) {
+            self.contradicted_since = None;
+            return None;
+        }
+        let since = *self.contradicted_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < HOOK_STALE_CORRECTION {
+            return None;
+        }
+        self.hook = None;
+        self.contradicted_since = None;
+        self.current = Some(next);
+        Some(next)
+    }
+
+    fn observe_agy_with_hook(
+        &mut self,
+        hook_status: AgentStatus,
+        screen_status: AgentStatus,
+    ) -> Option<(AgentKind, AgentStatus)> {
+        // Explicit `tool_confirmation_pending` / `reviewing` is authoritative.
+        if hook_status == AgentStatus::WaitingApproval {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::WaitingApproval));
+        }
+
+        // Interactive screen prompts (e.g. `ask_question`, where `agy` emits `tool_use`
+        // without `tool_confirmation_pending`) promote immediately to `WaitingApproval`.
+        if screen_status == AgentStatus::WaitingApproval {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::WaitingApproval));
+        }
+
+        // Authoritative `Working` (including background commands with `task_count > 0` or
+        // running subagents, where no spinner is shown on screen) must never be downgraded
+        // to `Idle` by screen polling.
+        if hook_status == AgentStatus::Working {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::Working));
+        }
+
+        // Hook says `Idle`. If screen agrees, reconcile cleanly. If screen shows `Working`
+        // continuously for `HOOK_STALE_CORRECTION` (e.g. user ran `/statusline off`), drop
+        // the stale hook and fall back to screen classification.
+        if screen_status == AgentStatus::Working {
+            let since = *self.contradicted_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < HOOK_STALE_CORRECTION {
+                return self.transition((AgentKind::Agy, AgentStatus::Idle));
+            }
+            self.hook = None;
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::Working));
+        }
+
+        self.contradicted_since = None;
+        self.transition((AgentKind::Agy, AgentStatus::Idle))
+    }
+
+    fn transition(&mut self, next: (AgentKind, AgentStatus)) -> Option<(AgentKind, AgentStatus)> {
+        if self.current == Some(next) {
+            None
+        } else {
+            self.current = Some(next);
+            Some(next)
+        }
+    }
+}
+
+/// Discovers the models available to `kind` on the daemon host.
+///
+/// For `agy`, runs `agy models` and parses `<id>\t<label>` lines. For `claude`, returns the
+/// canonical CLI aliases plus any models configured in `~/.claude/settings.json`.
+pub fn list_agent_models(kind: AgentKind) -> Vec<AgentModelInfo> {
+    match kind {
+        AgentKind::Agy => detect_agy_models(),
+        AgentKind::Claude => detect_claude_models(),
+    }
+}
+
+fn detect_agy_models() -> Vec<AgentModelInfo> {
+    let output = Command::new("agy")
+        .arg("models")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => parse_agy_models(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Parses `agy models` stdout (`<id>\t<label>` per line, ignoring status lines).
+pub fn parse_agy_models(stdout: &str) -> Vec<AgentModelInfo> {
+    let mut models = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((id, label)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let label = label.trim();
+        if id.is_empty() || id.contains(' ') {
+            continue;
+        }
+        models.push(AgentModelInfo {
+            id: id.to_owned(),
+            label: if label.is_empty() {
+                id.to_owned()
+            } else {
+                label.to_owned()
+            },
+        });
+    }
+    models
+}
+
+fn detect_claude_models() -> Vec<AgentModelInfo> {
+    let mut models = vec![
+        AgentModelInfo {
+            id: "sonnet".to_owned(),
+            label: "Sonnet".to_owned(),
+        },
+        AgentModelInfo {
+            id: "opus".to_owned(),
+            label: "Opus".to_owned(),
+        },
+        AgentModelInfo {
+            id: "haiku".to_owned(),
+            label: "Haiku".to_owned(),
+        },
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let path = PathBuf::from(home).join(".claude").join("settings.json");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            merge_claude_settings_models(&text, &mut models);
+        }
+    }
+    models
+}
+
+fn merge_claude_settings_models(json: &str, out: &mut Vec<AgentModelInfo>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let mut push_unique = |id: &str| {
+        let id = id.trim();
+        if id.is_empty() || out.iter().any(|m| m.id == id) {
+            return;
+        }
+        out.push(AgentModelInfo {
+            id: id.to_owned(),
+            label: id.to_owned(),
+        });
+    };
+    if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
+        push_unique(model);
+    }
+    if let Some(list) = value.get("availableModels").and_then(|v| v.as_array()) {
+        for item in list.iter().filter_map(|v| v.as_str()) {
+            push_unique(item);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_agy_models_skips_status_lines_and_keeps_id_and_label() {
+        let out = "Fetching available models...\n\ngemini-4-neon-high\tGemini Neon (High)\nclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n";
+        let models = parse_agy_models(out);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].label, "Gemini Neon (High)");
+        assert_eq!(models[1].id, "claude-sonnet-5-5-medium");
+    }
+
+    #[test]
+    fn merge_claude_settings_models_adds_unique_configured_models() {
+        let mut models = vec![AgentModelInfo {
+            id: "sonnet".to_owned(),
+            label: "Sonnet".to_owned(),
+        }];
+        merge_claude_settings_models(
+            r#"{"model": "claude-opus-4-6", "availableModels": ["sonnet", "claude-sonnet-4-6"]}"#,
+            &mut models,
+        );
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["sonnet", "claude-opus-4-6", "claude-sonnet-4-6"]);
+    }
 
     fn screen(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
@@ -1210,6 +1453,95 @@ mod tests {
             )),
             AgentStatus::Idle
         );
+        // Real agy background task footer (`1 task(s) · /tasks`) without a spinner must be Working.
+        assert_eq!(
+            classify(&screen(
+                "● [13:10:03] cargo test running\n────────\n>\n────────\n? for shortcuts   accept-edits · Gemini Neon · high · 1 task(s) · /tasks"
+            )),
+            AgentStatus::Working
+        );
+        // Real agy command permission dialog (`Requesting permission for:` / `Run this command?`).
+        assert_eq!(
+            classify(&screen(
+                "Command\n────────\nRequesting permission for:\necho hi\nRun this command?\n> 1. Yes, run command\n  2. No, cancel"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        // Real agy footer needs-you badge (`⚑ 1 needs you`).
+        assert_eq!(
+            classify(&screen(
+                "────────\n>\n────────\naccept-edits · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        // Active spinner pushed above the bottom 8 lines by a multi-line prompt/tip must stay Working.
+        assert_eq!(
+            classify(&screen(
+                "⣷ Running command... 4s\n└ Tip: Press ctrl+o to expand.\n────────\n> line 1\n  line 2\n  line 3\n  line 4\n  line 5\n  line 6\n────────\n? for shortcuts   accept-edits · Gemini Neon · high"
+            )),
+            AgentStatus::Working
+        );
+    }
+
+    #[test]
+    fn tracker_agy_hooks_preserve_working_across_idle_screen_and_promote_ask_question() {
+        let mut tracker = Tracker::default();
+
+        // Startup idle hook.
+        assert_eq!(
+            tracker.apply_hook("agy:idle"),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
+        // Agent starts working (e.g. running a background command with no spinner on screen).
+        assert_eq!(
+            tracker.apply_hook("agy:working"),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+        // Polling an idle-looking screen must NOT downgrade authoritative Agy Working to Idle.
+        assert_eq!(tracker.observe(Some((AgentKind::Agy, AgentStatus::Idle))), None);
+        assert_eq!(tracker.current(), Some((AgentKind::Agy, AgentStatus::Working)));
+
+        // `ask_question` reports `agy:tool_use` while screen shows interactive picker.
+        assert_eq!(tracker.apply_hook("agy:tool_use"), None);
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::WaitingApproval))),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        // Repeated `agy:tool_use` updates while navigating the picker must NOT flicker back.
+        assert_eq!(tracker.apply_hook("agy:tool_use"), None);
+        assert_eq!(
+            tracker.current(),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        // Once the picker closes, screen observation reconciles back to Working.
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::Working))),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+
+        // Explicit `tool_confirmation_pending` stays WaitingApproval even on an idle screen.
+        assert_eq!(
+            tracker.apply_hook("agy:waiting_approval"),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(tracker.observe(Some((AgentKind::Agy, AgentStatus::Idle))), None);
+
+        // Turn completes cleanly to Idle, then Done on exit.
+        assert_eq!(
+            tracker.apply_hook("agy:idle"),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
+        assert_eq!(tracker.observe(None), Some((AgentKind::Agy, AgentStatus::Done)));
+    }
+
+    #[test]
+    fn agy_statusline_settings_stacks_default_only_when_unwrapped() {
+        let trm = Path::new("/usr/local/bin/trm");
+        let unwrapped = agy_statusline_settings(trm, None);
+        assert!(unwrapped.contains(r#""stack_with_default":true"#));
+        let wrapped = agy_statusline_settings(trm, Some("~/.gemini/antigravity-cli/sl.sh"));
+        assert!(!wrapped.contains("stack_with_default"));
+        assert!(wrapped.contains("--wrap"));
     }
 
     #[test]
@@ -1230,12 +1562,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_passive_status_line_from_claude_screen() {
+    fn parses_passive_status_line_from_claude_screen() -> Result<(), String> {
         let lines = screen(
             "  🤖  Opus 5.5 🟡 🧠 42% │ 📦  trm │ 🌳  principal │ 🌿  main* ↑2 ↓1 📥3\n\
              \x20 ⏵⏵ auto mode on (shift+tab to cycle)",
         );
-        let parsed = parse_status_line_from_screen(&lines).expect("should parse status line");
+        let parsed = parse_status_line_from_screen(&lines).ok_or("should parse status line")?;
         assert_eq!(parsed.model.as_deref(), Some("Opus 5.5"));
         assert_eq!(parsed.effort.as_deref(), Some("medium"));
         assert_eq!(parsed.context_pct, Some(42));
@@ -1248,15 +1580,16 @@ mod tests {
         assert_eq!(parsed.behind, Some(1));
         assert_eq!(parsed.stash, 3);
         assert_eq!(parsed.cycle_mode.as_deref(), Some("auto"));
+        Ok(())
     }
 
     #[test]
-    fn parses_passive_status_line_with_no_upstream() {
+    fn parses_passive_status_line_with_no_upstream() -> Result<(), String> {
         let lines = screen(
             "🤖  Gemini Helium 🟢 │ 📦  trm │ 🌳  feat-x │ 🌿  feat/x ⊘\n\
              \x20 ⏸ plan mode on (shift+tab to cycle)",
         );
-        let parsed = parse_status_line_from_screen(&lines).expect("should parse status line");
+        let parsed = parse_status_line_from_screen(&lines).ok_or("should parse status line")?;
         assert_eq!(parsed.model.as_deref(), Some("Gemini Helium"));
         assert_eq!(parsed.effort.as_deref(), Some("low"));
         assert_eq!(parsed.context_pct, None);
@@ -1265,6 +1598,7 @@ mod tests {
         assert!(!parsed.dirty);
         assert!(!parsed.has_upstream);
         assert_eq!(parsed.cycle_mode.as_deref(), Some("plan"));
+        Ok(())
     }
 
     #[test]
@@ -1313,6 +1647,15 @@ mod tests {
         );
         let parsed = parse_native_screen(AgentKind::Agy, &footer_lines)
             .ok_or("should parse AGY footer")?;
+        assert_eq!(parsed.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert_eq!(parsed.cycle_mode.as_deref(), Some("accept-edits"));
+
+        let footer_with_tasks = screen(
+            "? for shortcuts   accept-edits · Gemini Neon · high · 1 task(s) · /tasks",
+        );
+        let parsed = parse_native_screen(AgentKind::Agy, &footer_with_tasks)
+            .ok_or("should parse AGY footer with task indicator")?;
         assert_eq!(parsed.model.as_deref(), Some("Gemini Neon"));
         assert_eq!(parsed.effort.as_deref(), Some("high"));
         assert_eq!(parsed.cycle_mode.as_deref(), Some("accept-edits"));

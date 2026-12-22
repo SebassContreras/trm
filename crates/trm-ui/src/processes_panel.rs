@@ -341,6 +341,8 @@ mod tests {
             exit_code: None,
             summary: String::new(),
             pane: None,
+            run_dir: None,
+            artifact_count: 0,
         }];
         let jobs = vec![CronJobInfo {
             id: CronJobId(5),

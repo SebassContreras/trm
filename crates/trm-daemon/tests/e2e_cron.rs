@@ -443,3 +443,119 @@ fn global_cron_persists_updates_survives_project_removal_and_rejects_pane_mode()
 
     Ok(())
 }
+
+#[test]
+fn manual_run_fires_disabled_job_without_changing_schedule() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let project = client.project("p", &daemon.root()?)?;
+    let bg = client.created(
+        project,
+        "manual-bg",
+        "daily 03:00",
+        "echo manual-ok; echo '<h1>report</h1>' > \"$TRM_CRON_ARTIFACTS_DIR/report.html\"",
+        CronMode::Background,
+    )?;
+    // Disable it first: manual run must still work and leave it disabled.
+    match client.call(&ClientMessage::SetCronEnabled {
+        job: bg.id,
+        enabled: false,
+    })? {
+        ServerMessage::CronJobUpdated { job } => assert!(!job.enabled && job.next_run.is_none()),
+        other => return Err(format!("expected CronJobUpdated, got {other:?}").into()),
+    }
+
+    let triggered_run = match client.call(&ClientMessage::RunCronJob { job: bg.id })? {
+        ServerMessage::CronJobTriggered { job, run, pane } => {
+            assert_eq!(job, bg.id);
+            assert!(pane.is_none());
+            run
+        }
+        other => return Err(format!("expected CronJobTriggered, got {other:?}").into()),
+    };
+
+    let completed = eventually("manual background run to finish", || {
+        Ok(client
+            .runs(Some(bg.id))?
+            .into_iter()
+            .find(|r| r.id == triggered_run && r.status == CronRunStatus::Succeeded))
+    })?;
+    assert!(
+        completed.summary.contains("manual-ok"),
+        "summary: {:?}",
+        completed.summary
+    );
+    let run_dir = PathBuf::from(completed.run_dir.ok_or("expected run_dir to be set")?);
+    assert_eq!(completed.artifact_count, 1);
+    assert!(fs::read_to_string(run_dir.join("output.log"))?.contains("manual-ok"));
+    assert!(
+        fs::read_to_string(run_dir.join("artifacts/report.html"))?.contains("<h1>report</h1>")
+    );
+
+    // List artifacts and read full log over the wire.
+    match client.call(&ClientMessage::ListCronRunArtifacts { run: triggered_run })? {
+        ServerMessage::CronRunArtifacts { run, artifacts } => {
+            assert_eq!(run, triggered_run);
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(artifacts[0].path, "report.html");
+            assert!(artifacts[0].size > 0);
+        }
+        other => return Err(format!("expected CronRunArtifacts, got {other:?}").into()),
+    }
+    match client.call(&ClientMessage::ReadCronRunLog {
+        run: triggered_run,
+        offset: 0,
+        max_bytes: 1024,
+    })? {
+        ServerMessage::CronRunLog {
+            run,
+            offset,
+            content,
+            total_size,
+        } => {
+            assert_eq!((run, offset), (triggered_run, 0));
+            assert!(content.contains("manual-ok"));
+            assert!(total_size >= content.len() as u64);
+        }
+        other => return Err(format!("expected CronRunLog, got {other:?}").into()),
+    }
+    // Traversal out of artifacts/ must be rejected.
+    let escape = client.call(&ClientMessage::ResolveCronArtifactPath {
+        run: triggered_run,
+        path: "../output.log".to_owned(),
+    })?;
+    assert!(matches!(
+        escape,
+        ServerMessage::Error(ProtocolError::PathOutsideProject { .. })
+    ));
+
+    match client.call(&ClientMessage::ListCronJobs)? {
+        ServerMessage::CronJobs { jobs } => {
+            let found = jobs.iter().find(|j| j.id == bg.id).ok_or("job missing")?;
+            assert!(!found.enabled && found.next_run.is_none());
+        }
+        other => return Err(format!("expected CronJobs, got {other:?}").into()),
+    }
+
+    // Deleting the job removes its workspace directory on disk.
+    let job_dir = run_dir.parent().ok_or("expected job parent dir")?.to_path_buf();
+    assert!(job_dir.is_dir());
+    assert_eq!(
+        client.call(&ClientMessage::DeleteCronJob { job: bg.id })?,
+        ServerMessage::CronJobDeleted { job: bg.id }
+    );
+    assert!(!job_dir.exists(), "job workspace was not cleaned up");
+
+    // Manual trigger on unknown job returns typed error.
+    let missing = client.call(&ClientMessage::RunCronJob {
+        job: CronJobId(9999),
+    })?;
+    assert_eq!(
+        missing,
+        ServerMessage::Error(ProtocolError::UnknownCronJob {
+            job: CronJobId(9999)
+        })
+    );
+
+    Ok(())
+}

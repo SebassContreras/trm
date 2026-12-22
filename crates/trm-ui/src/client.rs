@@ -27,8 +27,9 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentStatus, AgentStatusLine, ClientMessage, CronJobId, CronJobInfo, CronMode,
-    CronRunId, CronRunInfo, FrameError, Layout, PROTOCOL_VERSION, PaneGitInfo, PaneInfo,
+    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, ClientMessage, CronArtifactInfo,
+    CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, FrameError, Layout,
+    PROTOCOL_VERSION, PaneGitInfo, PaneInfo,
     Placement, ProcessInfo, ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId,
     SplitAxis, SplitRequest, TabId, TabInfo, WorkbenchScope, WorkspaceTemplate, WorktreeInfo,
     read_frame, write_frame,
@@ -212,6 +213,10 @@ pub struct Model {
     pub cron_jobs: Vec<CronJobInfo>,
     /// The latest runs of all jobs, newest first.
     pub cron_runs: Vec<CronRunInfo>,
+    /// Cached artifacts listed for expanded background cron runs.
+    pub cron_artifacts: HashMap<CronRunId, Vec<CronArtifactInfo>>,
+    /// Cached full log slice `(content, total_size)` for expanded background cron runs.
+    pub cron_logs: HashMap<CronRunId, (String, u64)>,
     /// A divider is being dragged: the shown layout is ahead of the daemon's.
     pub previewing: bool,
     /// Directories of the projects as last listed, by (project, path relative to its root).
@@ -223,6 +228,10 @@ pub struct Model {
     pub fs_preview: Option<Preview>,
     /// The IANA zone `daily` schedules are read in, once the daemon has said.
     pub timezone: Option<String>,
+    /// Models discovered on the daemon host for each agent CLI.
+    pub agent_models: HashMap<AgentKind, Vec<AgentModelInfo>>,
+    /// Agent kinds with an in-flight `ListAgentModels` request.
+    pub agent_models_loading: HashSet<AgentKind>,
     /// The project (and focused pane, if any) whose source-control panel is open; polled while it is.
     pub git_wanted: Option<(ProjectId, Option<SessionId>)>,
     pub git: Option<(ProjectId, Option<SessionId>, GitView)>,
@@ -283,12 +292,16 @@ impl Model {
             launch_worktree: HashMap::new(),
             cron_jobs: Vec::new(),
             cron_runs: Vec::new(),
+            cron_artifacts: HashMap::new(),
+            cron_logs: HashMap::new(),
             previewing: false,
             fs_listings: HashMap::new(),
             fs_expanded: HashSet::new(),
             fs_opened: HashSet::new(),
             fs_preview: None,
             timezone: None,
+            agent_models: HashMap::new(),
+            agent_models_loading: HashSet::new(),
             git_wanted: None,
             git: None,
             git_diff: None,
@@ -1208,6 +1221,12 @@ impl Handle {
         });
     }
 
+    /// Requests the list of models available to `agent` on the daemon host.
+    pub fn list_agent_models(&self, agent: AgentKind) {
+        lock(&self.shared.model).agent_models_loading.insert(agent);
+        self.shared.post(ClientMessage::ListAgentModels { agent });
+    }
+
     /// Switches a job on or off.
     pub fn cron_toggle(&self, job: CronJobId) {
         let enabled = lock(&self.shared.model)
@@ -1225,6 +1244,32 @@ impl Handle {
 
     pub fn cron_delete(&self, job: CronJobId) {
         self.shared.post(ClientMessage::DeleteCronJob { job });
+    }
+
+    /// Triggers an immediate manual run of `job` without changing its schedule or enabled state.
+    pub fn cron_run_now(&self, job: CronJobId) {
+        self.shared.post(ClientMessage::RunCronJob { job });
+    }
+
+    /// Requests the list of regular files inside a background cron run's `artifacts/` directory.
+    pub fn cron_list_artifacts(&self, run: CronRunId) {
+        self.shared
+            .post(ClientMessage::ListCronRunArtifacts { run });
+    }
+
+    /// Requests up to `max_bytes` of a background cron run's `output.log` starting at `offset`.
+    pub fn cron_read_log(&self, run: CronRunId, offset: u64, max_bytes: u32) {
+        self.shared.post(ClientMessage::ReadCronRunLog {
+            run,
+            offset,
+            max_bytes,
+        });
+    }
+
+    /// Resolves an artifact path (or empty string for `artifacts/`) and opens it in Windows.
+    pub fn cron_open_artifact(&self, run: CronRunId, path: String) {
+        self.shared
+            .post(ClientMessage::ResolveCronArtifactPath { run, path });
     }
 
     /// Shows the tab that holds `pane`, if this client knows it.
@@ -1500,6 +1545,32 @@ impl Shared {
                     entry.summary = "killed by the user".to_owned();
                 }
             }
+            ServerMessage::CronJobTriggered { pane, .. } => {
+                self.post(ClientMessage::ListCronRuns {
+                    job: None,
+                    limit: CRON_RUNS_SHOWN,
+                });
+                if pane.is_some() {
+                    self.post(ClientMessage::ListTabs);
+                    self.post(ClientMessage::ListPanes);
+                }
+            }
+            ServerMessage::CronRunArtifacts { run, artifacts } => {
+                lock(&self.model).cron_artifacts.insert(run, artifacts);
+            }
+            ServerMessage::CronRunLog {
+                run,
+                content,
+                total_size,
+                ..
+            } => {
+                lock(&self.model)
+                    .cron_logs
+                    .insert(run, (content, total_size));
+            }
+            ServerMessage::CronArtifactPathResolved { windows_path, .. } => {
+                open_windows_path(&windows_path);
+            }
             ServerMessage::LaunchFailed {
                 exit_code, tail, ..
             } => {
@@ -1556,6 +1627,11 @@ impl Shared {
                 if let Some(pane) = lock(&self.model).panes.get_mut(&session) {
                     pane.info.pinned_cells = cells;
                 }
+            }
+            ServerMessage::AgentModels { agent, models } => {
+                let mut model = lock(&self.model);
+                model.agent_models_loading.remove(&agent);
+                model.agent_models.insert(agent, models);
             }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
@@ -1929,7 +2005,17 @@ impl Shared {
             ServerMessage::CronJobDeleted { job } => {
                 let mut model = lock(&self.model);
                 model.cron_jobs.retain(|j| j.id != job);
+                let removed: Vec<CronRunId> = model
+                    .cron_runs
+                    .iter()
+                    .filter(|r| r.job == job)
+                    .map(|r| r.id)
+                    .collect();
                 model.cron_runs.retain(|r| r.job != job);
+                for run_id in removed {
+                    model.cron_artifacts.remove(&run_id);
+                    model.cron_logs.remove(&run_id);
+                }
                 DirtyFlags::CRON
                     .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::PROCESSES)
@@ -2027,6 +2113,36 @@ impl Shared {
                 }
                 DirtyFlags::PROCESSES.union(DirtyFlags::CRON)
             }
+            ServerMessage::CronJobTriggered { pane, .. } => {
+                self.post(ClientMessage::ListCronRuns {
+                    job: None,
+                    limit: CRON_RUNS_SHOWN,
+                });
+                if pane.is_some() {
+                    self.post(ClientMessage::ListTabs);
+                    self.post(ClientMessage::ListPanes);
+                }
+                DirtyFlags::CRON
+            }
+            ServerMessage::CronRunArtifacts { run, artifacts } => {
+                lock(&self.model).cron_artifacts.insert(run, artifacts);
+                DirtyFlags::CRON
+            }
+            ServerMessage::CronRunLog {
+                run,
+                content,
+                total_size,
+                ..
+            } => {
+                lock(&self.model)
+                    .cron_logs
+                    .insert(run, (content, total_size));
+                DirtyFlags::CRON
+            }
+            ServerMessage::CronArtifactPathResolved { windows_path, .. } => {
+                open_windows_path(&windows_path);
+                DirtyFlags::NONE
+            }
             ServerMessage::LaunchFailed {
                 exit_code, tail, ..
             } => {
@@ -2104,6 +2220,12 @@ impl Shared {
                     self.add_pane(sync, pane, self.default_size.0, self.default_size.1);
                 }
                 DirtyFlags::ALL
+            }
+            ServerMessage::AgentModels { agent, models } => {
+                let mut model = lock(&self.model);
+                model.agent_models_loading.remove(&agent);
+                model.agent_models.insert(agent, models);
+                DirtyFlags::CRON
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
@@ -2208,6 +2330,23 @@ fn write_requests(mut stdin: impl std::io::Write, inbox: &Receiver<ClientMessage
         if write_frame(&mut stdin, &message).is_err() {
             return;
         }
+    }
+}
+
+/// Opens a Windows path (file in its default app or directory in Explorer) without a console window.
+fn open_windows_path(windows_path: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(windows_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_path;
     }
 }
 

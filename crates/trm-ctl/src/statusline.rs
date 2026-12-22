@@ -22,6 +22,12 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
     let _ = std::io::stdin().read_to_end(&mut raw);
     let input = String::from_utf8_lossy(&raw);
 
+    if agent.as_deref() == Some("agy")
+        && let Some(event) = parse_agy_hook_event(&input)
+    {
+        send_hook_event(socket_arg.clone(), event);
+    }
+
     let fallback_effort = match agent.as_deref() {
         Some("claude") => read_claude_effort_fallback(),
         Some("agy") => Some("medium".to_owned()),
@@ -34,6 +40,56 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
 
     if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         run_wrapped(cmd, &raw);
+    }
+}
+
+/// Derives a lifecycle hook event for `agy` from the JSON state payload piped to `statusLine`.
+pub fn parse_agy_hook_event(input: &str) -> Option<&'static str> {
+    let value: Value = serde_json::from_str(input).ok()?;
+    if value
+        .get("tool_confirmation_pending")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Some("agy:waiting_approval");
+    }
+
+    let state = value
+        .get("agent_state")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    match state {
+        Some("reviewing") => return Some("agy:waiting_approval"),
+        Some("tool_use") => return Some("agy:tool_use"),
+        Some("working" | "thinking") => return Some("agy:working"),
+        _ => {}
+    }
+
+    let has_running_tasks = value
+        .get("task_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let has_running_subagents = value
+        .get("subagents")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|s| {
+                s.get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|st| st.eq_ignore_ascii_case("running"))
+            })
+        });
+    let has_pending_input = value
+        .get("pending_input_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    if has_running_tasks || has_running_subagents || has_pending_input {
+        return Some("agy:working");
+    }
+
+    match state {
+        Some("idle" | "error" | "authenticating" | "initializing") => Some("agy:idle"),
+        _ => None,
     }
 }
 
@@ -196,27 +252,48 @@ fn fill_git_info(info: &mut AgentStatusLine) {
     };
 }
 
+fn send_hook_event(socket_arg: Option<PathBuf>, event: &'static str) {
+    send_daemon_message(socket_arg, move |session, token| ClientMessage::AgentHook {
+        session,
+        token,
+        event: event.to_owned(),
+    });
+}
+
 fn send_status_line(socket_arg: Option<PathBuf>, status_line: AgentStatusLine) {
+    send_daemon_message(socket_arg, move |session, token| {
+        ClientMessage::AgentStatusLine {
+            session,
+            token,
+            status_line,
+        }
+    });
+}
+
+fn send_daemon_message(
+    socket_arg: Option<PathBuf>,
+    build: impl FnOnce(SessionId, String) -> ClientMessage,
+) {
     let Some(pane_id) = std::env::var("TRM_PANE_ID")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
     else {
         return;
     };
-    let Some(token) = std::env::var("TRM_SESSION_TOKEN").ok().filter(|t| !t.is_empty()) else {
+    let Some(token) = std::env::var("TRM_SESSION_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    else {
         return;
     };
     let Ok(socket) = socket_path(socket_arg) else {
         return;
     };
+    let message = build(SessionId(pane_id), token);
     let (done_tx, done_rx) = sync_channel(1);
     thread::spawn(move || {
         if let Ok(mut conn) = Conn::open(&socket) {
-            let _ = conn.send(&ClientMessage::AgentStatusLine {
-                session: SessionId(pane_id),
-                token,
-                status_line,
-            });
+            let _ = conn.send(&message);
         }
         let _ = done_tx.send(());
     });
@@ -270,5 +347,58 @@ mod tests {
         assert_eq!(info.effort.as_deref(), Some("medium"));
         assert_eq!(info.cycle_mode.as_deref(), Some("accept-edits"));
         assert_eq!(info.cwd.as_deref(), Some("/tmp/trm"));
+    }
+
+    #[test]
+    fn parses_agy_hook_events_across_states_and_background_tasks() {
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"idle"}"#),
+            Some("agy:idle")
+        );
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"working"}"#),
+            Some("agy:working")
+        );
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"thinking"}"#),
+            Some("agy:working")
+        );
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"tool_use"}"#),
+            Some("agy:tool_use")
+        );
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"reviewing"}"#),
+            Some("agy:waiting_approval")
+        );
+        // Tool confirmation takes precedence over agent_state="tool_use".
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"tool_use","tool_confirmation_pending":true}"#),
+            Some("agy:waiting_approval")
+        );
+        // Background command running after turn ended keeps the agent Working.
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"idle","task_count":1}"#),
+            Some("agy:working")
+        );
+        // Running subagent keeps the agent Working; completed subagents stay Idle.
+        assert_eq!(
+            parse_agy_hook_event(
+                r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"running"}]}"#
+            ),
+            Some("agy:working")
+        );
+        assert_eq!(
+            parse_agy_hook_event(
+                r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"completed"}]}"#
+            ),
+            Some("agy:idle")
+        );
+        // Startup / error states without active work report Idle.
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"authenticating"}"#),
+            Some("agy:idle")
+        );
+        assert_eq!(parse_agy_hook_event(r#"{}"#), None);
     }
 }

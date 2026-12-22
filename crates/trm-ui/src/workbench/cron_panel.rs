@@ -3,7 +3,11 @@
 //! Jobs appear as collapsible disclosure cards with edit (pencil), enable/disable,
 //! next-run/last-run details, and delete confirmation.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui_kit::{
     App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
@@ -15,7 +19,10 @@ use gpui_kit::{
     },
     px, rgb,
 };
-use trm_proto::{CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus, ProjectId};
+use trm_proto::{
+    AgentKind, AgentModelInfo, CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId,
+    CronRunInfo, CronRunStatus, MAX_FS_READ, ProjectId,
+};
 
 use super::{
     catalogue::{CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME},
@@ -25,7 +32,10 @@ use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR,
     TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
-    cron::{relative, run_line},
+    cron::{
+        CronPermission, CronRunner, EFFORT_LEVELS, compose_command, parse_command, relative,
+        run_line,
+    },
 };
 
 const RUNS_SHOWN: usize = 6;
@@ -54,6 +64,11 @@ struct JobForm {
     project: Option<ProjectId>,
     name: String,
     schedule: String,
+    runner: CronRunner,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: CronPermission,
+    sudo: bool,
     command: String,
     mode: CronMode,
     active_field: FormField,
@@ -67,6 +82,11 @@ impl JobForm {
             project,
             name: String::new(),
             schedule: "every 5m".to_owned(),
+            runner: CronRunner::Shell,
+            model: None,
+            effort: None,
+            permission: CronPermission::Standard,
+            sudo: false,
             command: String::new(),
             mode: CronMode::Background,
             active_field: FormField::Name,
@@ -75,16 +95,42 @@ impl JobForm {
     }
 
     fn edit_job(job: &CronJobInfo) -> Self {
+        let parsed = parse_command(&job.command);
         Self {
             editing: Some(job.id),
             project: job.project,
             name: job.name.clone(),
             schedule: job.schedule.clone(),
-            command: job.command.clone(),
+            runner: parsed.runner,
+            model: parsed.model,
+            effort: parsed.effort,
+            permission: parsed.permission,
+            sudo: parsed.sudo,
+            command: parsed.text,
             mode: job.mode,
             active_field: FormField::Name,
             error: None,
         }
+    }
+
+    fn effective_mode(&self, scope: CronScope) -> CronMode {
+        if scope == CronScope::Global {
+            CronMode::Background
+        } else {
+            self.mode
+        }
+    }
+
+    fn composed_command(&self, scope: CronScope) -> String {
+        compose_command(
+            self.runner,
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            self.permission,
+            self.sudo,
+            self.effective_mode(scope),
+            &self.command,
+        )
     }
 
     fn active_text_mut(&mut self) -> &mut String {
@@ -100,10 +146,35 @@ impl JobForm {
             return Err("Name is required.".to_owned());
         }
         if self.command.trim().is_empty() {
-            return Err("Command is required.".to_owned());
+            return Err(match self.runner {
+                CronRunner::Shell => "Command is required.".to_owned(),
+                CronRunner::Agent(_) => "Prompt is required.".to_owned(),
+            });
         }
         describe_schedule(&self.schedule, "UTC").map(|_| ())
     }
+}
+
+fn option_chip(label: impl Into<String>, selected: bool) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(if selected { FOCUS_COLOR } else { BORDER_COLOR }))
+        .bg(rgb(if selected { FOCUS_COLOR } else { SIDEBAR_COLOR }))
+        .text_size(px(10.0))
+        .text_color(rgb(if selected { 0xffffff } else { TEXT_COLOR }))
+        .hover(|d| {
+            if selected {
+                d
+            } else {
+                d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY))
+            }
+        })
+        .cursor_pointer()
+        .child(label.into())
 }
 
 /// Pure human-readable schedule summary (also used for live validation preview).
@@ -154,11 +225,34 @@ fn run_color(status: CronRunStatus) -> u32 {
     }
 }
 
+struct CronSnapshot {
+    active_project: Option<ProjectId>,
+    jobs: Vec<CronJobInfo>,
+    runs: Vec<CronRunInfo>,
+    artifacts: HashMap<CronRunId, Vec<CronArtifactInfo>>,
+    logs: HashMap<CronRunId, (String, u64)>,
+    zone: String,
+    detected_models: Option<Vec<AgentModelInfo>>,
+    models_loading: bool,
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub struct CronPanel {
     scope: CronScope,
     handle: Handle,
     focus: FocusHandle,
     expanded: HashSet<CronJobId>,
+    expanded_runs: HashSet<CronRunId>,
+    full_log_runs: HashSet<CronRunId>,
     form: Option<JobForm>,
     confirm_delete: Option<(CronJobId, String)>,
     form_request: Rc<Cell<Option<CronFormRequest>>>,
@@ -176,6 +270,8 @@ impl CronPanel {
             handle,
             focus: cx.focus_handle(),
             expanded: HashSet::new(),
+            expanded_runs: HashSet::new(),
+            full_log_runs: HashSet::new(),
             form: None,
             confirm_delete: None,
             form_request,
@@ -185,6 +281,24 @@ impl CronPanel {
     fn toggle_card(&mut self, id: CronJobId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
+        }
+    }
+
+    fn toggle_run(&mut self, id: CronRunId, has_dir: bool) {
+        if !self.expanded_runs.remove(&id) {
+            self.expanded_runs.insert(id);
+            if has_dir {
+                self.handle.cron_list_artifacts(id);
+            }
+        }
+    }
+
+    fn ensure_models_loaded(&self, agent: AgentKind) {
+        let should_fetch = self
+            .handle
+            .read(|m| !m.agent_models.contains_key(&agent) && !m.agent_models_loading.contains(&agent));
+        if should_fetch {
+            self.handle.list_agent_models(agent);
         }
     }
 
@@ -200,12 +314,8 @@ impl CronPanel {
         }
         let name = form.name.trim().to_owned();
         let schedule = form.schedule.trim().to_owned();
-        let command = form.command.trim().to_owned();
-        let mode = if self.scope == CronScope::Global {
-            CronMode::Background
-        } else {
-            form.mode
-        };
+        let mode = form.effective_mode(self.scope);
+        let command = form.composed_command(self.scope);
         match form.editing {
             Some(job) => self.handle.cron_update(job, name, schedule, command, mode),
             None => self
@@ -296,29 +406,46 @@ impl Focusable for CronPanel {
 
 impl Render for CronPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_project, jobs, runs, zone): (
-            Option<ProjectId>,
-            Vec<CronJobInfo>,
-            Vec<CronRunInfo>,
-            String,
-        ) = self.handle.read(|m| {
-            let project = m.active_project();
-            let jobs = m
-                .cron_jobs
-                .iter()
-                .filter(|j| match self.scope {
-                    CronScope::Project => project.is_some() && j.project == project,
-                    CronScope::Global => j.project.is_none(),
-                })
-                .cloned()
-                .collect();
-            (
-                project,
-                jobs,
-                m.cron_runs.clone(),
-                m.timezone.clone().unwrap_or_else(|| "UTC".to_owned()),
-            )
-        });
+        let snap = {
+            let form_agent = self.form.as_ref().and_then(|f| match f.runner {
+                CronRunner::Agent(kind) => Some(kind),
+                CronRunner::Shell => None,
+            });
+            self.handle.read(|m| {
+                let project = m.active_project();
+                let jobs = m
+                    .cron_jobs
+                    .iter()
+                    .filter(|j| match self.scope {
+                        CronScope::Project => project.is_some() && j.project == project,
+                        CronScope::Global => j.project.is_none(),
+                    })
+                    .cloned()
+                    .collect();
+                let models = form_agent.and_then(|k| m.agent_models.get(&k).cloned());
+                let loading = form_agent.is_some_and(|k| m.agent_models_loading.contains(&k));
+                CronSnapshot {
+                    active_project: project,
+                    jobs,
+                    runs: m.cron_runs.clone(),
+                    artifacts: m.cron_artifacts.clone(),
+                    logs: m.cron_logs.clone(),
+                    zone: m.timezone.clone().unwrap_or_else(|| "UTC".to_owned()),
+                    detected_models: models,
+                    models_loading: loading,
+                }
+            })
+        };
+        let CronSnapshot {
+            active_project,
+            jobs,
+            runs,
+            artifacts: artifacts_map,
+            logs: logs_map,
+            zone,
+            detected_models,
+            models_loading,
+        } = snap;
         let now = unix_now();
 
         let can_create = self.scope == CronScope::Global || active_project.is_some();
@@ -350,11 +477,11 @@ impl Render for CronPanel {
                             cx.notify();
                         }),
                     )
-                    .child(format!("Zone: {zone} · change")),
+                    .child(zone.clone()),
             );
 
         if can_create {
-            toolbar = toolbar.child(small_button("+ New job").on_mouse_down(
+            toolbar = toolbar.child(small_button("+").on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
@@ -418,17 +545,84 @@ impl Render for CronPanel {
                 .border_color(rgb(FOCUS_COLOR))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(
+                .gap(px(6.0));
+
+            if form.editing.is_some() {
+                box_div = box_div.child(
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(TEXT_PRIMARY))
-                        .child(if form.editing.is_some() {
-                            "Edit scheduled job"
-                        } else {
-                            "New scheduled job"
-                        }),
+                        .child("Edit scheduled job"),
+                );
+            }
+
+            let runner_row = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_COLOR))
+                        .child("Agent / Runner"),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(
+                            option_chip("Shell", form.runner == CronRunner::Shell).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.runner = CronRunner::Shell;
+                                        f.model = None;
+                                        f.effort = None;
+                                        f.permission = CronPermission::Standard;
+                                        f.error = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            option_chip(
+                                "Claude",
+                                form.runner == CronRunner::Agent(AgentKind::Claude),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.runner = CronRunner::Agent(AgentKind::Claude);
+                                        f.model = None;
+                                        f.error = None;
+                                    }
+                                    this.ensure_models_loaded(AgentKind::Claude);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            option_chip("Agy", form.runner == CronRunner::Agent(AgentKind::Agy))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                        if let Some(f) = &mut this.form {
+                                            f.runner = CronRunner::Agent(AgentKind::Agy);
+                                            f.model = None;
+                                            f.error = None;
+                                        }
+                                        this.ensure_models_loaded(AgentKind::Agy);
+                                        cx.notify();
+                                    }),
+                                ),
+                        ),
+                );
+
+            box_div = box_div
                 .child(field_row("Name", &form.name, FormField::Name))
                 .child(field_row(
                     "Schedule (every <n>s|m|h or daily HH:MM)",
@@ -447,7 +641,210 @@ impl Render for CronPanel {
                             Err(err) => err.clone(),
                         }),
                 )
-                .child(field_row("Command", &form.command, FormField::Command));
+                .child(runner_row);
+
+            if let CronRunner::Agent(agent_kind) = form.runner {
+                let mut model_chips = div().flex().flex_row().flex_wrap().gap(px(4.0)).child(
+                    option_chip("Default", form.model.is_none()).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                            if let Some(f) = &mut this.form {
+                                f.model = None;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+                if let Some(models) = &detected_models {
+                    for m in models {
+                        let id = m.id.clone();
+                        let selected = form.model.as_deref() == Some(m.id.as_str());
+                        model_chips = model_chips.child(
+                            option_chip(m.label.clone(), selected).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.model = Some(id.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                }
+
+                let model_header = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child(if models_loading {
+                                "Model (detecting…)"
+                            } else {
+                                "Model"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .hover(|d| d.text_color(rgb(TEXT_PRIMARY)))
+                            .cursor_pointer()
+                            .child("↻")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                    this.handle.list_agent_models(agent_kind);
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+
+                let mut effort_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                for level in EFFORT_LEVELS {
+                    let label = level.unwrap_or("Default");
+                    let selected = form.effort.as_deref() == *level;
+                    let level_owned = level.map(str::to_owned);
+                    effort_chips = effort_chips.child(option_chip(label, selected).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            if let Some(f) = &mut this.form {
+                                f.effort = level_owned.clone();
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+
+                let mut perm_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                for perm in [
+                    CronPermission::Standard,
+                    CronPermission::Auto,
+                    CronPermission::FullAccess,
+                ] {
+                    let selected = form.permission == perm;
+                    perm_chips = perm_chips.child(
+                        option_chip(perm.label(agent_kind), selected).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.permission = perm;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                perm_chips = perm_chips.child(option_chip("sudo", form.sudo).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                        if let Some(f) = &mut this.form {
+                            f.sudo = !f.sudo;
+                        }
+                        cx.notify();
+                    }),
+                ));
+
+                box_div = box_div
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(model_header)
+                            .child(model_chips),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .child("Effort"),
+                            )
+                            .child(effort_chips),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .child("Permissions"),
+                            )
+                            .child(perm_chips),
+                    );
+
+                if form.permission == CronPermission::FullAccess {
+                    box_div = box_div.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xf87171))
+                            .child("Bypasses approval prompts. Use only for trusted tasks."),
+                    );
+                }
+                if form.sudo && form.effective_mode(self.scope) == CronMode::Background {
+                    box_div = box_div.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xf87171))
+                            .child("Background sudo uses `sudo -n` (requires NOPASSWD in sudoers)."),
+                    );
+                }
+
+                box_div = box_div
+                    .child(field_row("Prompt", &form.command, FormField::Command))
+                    .child(
+                        div()
+                            .p(px(5.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(SIDEBAR_COLOR))
+                            .font_family(FONT_FAMILY)
+                            .text_size(px(10.0))
+                            .text_color(rgb(TEXT_COLOR))
+                            .child(form.composed_command(self.scope)),
+                    );
+            } else {
+                box_div = box_div
+                    .child(field_row("Command", &form.command, FormField::Command))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                option_chip("Run with sudo", form.sudo).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                        if let Some(f) = &mut this.form {
+                                            f.sudo = !f.sudo;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+                if form.sudo && form.effective_mode(self.scope) == CronMode::Background {
+                    box_div = box_div.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xf87171))
+                            .child("Background sudo uses `sudo -n` (requires NOPASSWD in sudoers)."),
+                    );
+                }
+            }
 
             if self.scope == CronScope::Project {
                 let mode_label = match form.mode {
@@ -466,6 +863,15 @@ impl Render for CronPanel {
                         cx.notify();
                     }),
                 ));
+            }
+
+            if form.effective_mode(self.scope) == CronMode::Background {
+                box_div = box_div.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_COLOR))
+                        .child("Save HTML reports or files to $TRM_CRON_ARTIFACTS_DIR."),
+                );
             }
 
             if let Some(err) = &form.error {
@@ -586,7 +992,7 @@ impl Render for CronPanel {
                     .text_size(px(12.0))
                     .text_color(rgb(TEXT_COLOR))
                     .child(if self.scope == CronScope::Global {
-                        "No global jobs yet. Use + New job to add one (runs in $HOME)."
+                        "No global jobs yet. Use + to add one (runs in $HOME)."
                     } else {
                         "No jobs in this project yet."
                     }),
@@ -664,6 +1070,30 @@ impl Render for CronPanel {
                         )
                         .child(
                             div()
+                                .id(("cron-run-now", id.0))
+                                .flex_none()
+                                .px(px(5.0))
+                                .h(px(20.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
+                                .cursor_pointer()
+                                .child("▶")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.handle.cron_run_now(id);
+                                        this.expanded.insert(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .flex_none()
                                 .px(px(5.0))
                                 .h(px(20.0))
@@ -680,7 +1110,11 @@ impl Render for CronPanel {
                                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         this.focus.focus(window, cx);
-                                        this.form = Some(JobForm::edit_job(&job_for_edit));
+                                        let form = JobForm::edit_job(&job_for_edit);
+                                        if let CronRunner::Agent(kind) = form.runner {
+                                            this.ensure_models_loaded(kind);
+                                        }
+                                        this.form = Some(form);
                                         this.confirm_delete = None;
                                         cx.notify();
                                     }),
@@ -725,8 +1159,28 @@ impl Render for CronPanel {
                         let run_rows: Vec<Div> = job_runs
                             .into_iter()
                             .map(|run| {
+                                let run_id = run.id;
                                 let pane = run.pane;
-                                let row = div()
+                                let has_dir = run.run_dir.is_some();
+                                let is_running = run.status == CronRunStatus::Running;
+                                let has_details = pane.is_none()
+                                    && (has_dir
+                                        || is_running
+                                        || !run.summary.trim().is_empty());
+                                let is_run_expanded =
+                                    has_details && self.expanded_runs.contains(&run_id);
+                                let show_full_log =
+                                    is_run_expanded && self.full_log_runs.contains(&run_id);
+                                let mut label = run_line(run, now);
+                                if run.artifact_count > 0 {
+                                    let noun = if run.artifact_count == 1 {
+                                        "file"
+                                    } else {
+                                        "files"
+                                    };
+                                    label.push_str(&format!(" · {} {noun}", run.artifact_count));
+                                }
+                                let mut row = div()
                                     .flex_none()
                                     .py(px(2.0))
                                     .flex()
@@ -742,8 +1196,35 @@ impl Render for CronPanel {
                                             .rounded_full()
                                             .bg(rgb(run_color(run.status))),
                                     )
-                                    .child(div().overflow_hidden().child(run_line(run, now)));
-                                match pane {
+                                    .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(label));
+                                if is_running && pane.is_none() {
+                                    row = row.child(
+                                        div()
+                                            .id(("cron-stop-run", run_id.0))
+                                            .flex_none()
+                                            .px(px(6.0))
+                                            .h(px(18.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(DANGER_COLOR))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(0xffffff))
+                                            .cursor_pointer()
+                                            .child("Stop")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseDownEvent, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.handle.kill_cron_run(run_id);
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            ),
+                                    );
+                                }
+                                let header_row = match pane {
                                     Some(pane) => row.cursor_pointer().on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -751,8 +1232,196 @@ impl Render for CronPanel {
                                             cx.notify();
                                         }),
                                     ),
+                                    None if has_details => row
+                                        .hover(|d| d.text_color(rgb(TEXT_PRIMARY)))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, _: &MouseDownEvent, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_run(run_id, has_dir);
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        ),
                                     None => row,
+                                };
+                                let mut wrapper = div().flex_none().flex().flex_col().child(header_row);
+                                if is_run_expanded {
+                                    let mut details = div()
+                                        .mt(px(2.0))
+                                        .mb(px(4.0))
+                                        .p(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(SIDEBAR_COLOR))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_COLOR))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0));
+
+                                    if has_dir {
+                                        let mut actions = div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .child(
+                                                option_chip(
+                                                    if show_full_log {
+                                                        "Hide full log"
+                                                    } else {
+                                                        "Full log"
+                                                    },
+                                                    show_full_log,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, _: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            if !this.full_log_runs.remove(&run_id) {
+                                                                this.full_log_runs.insert(run_id);
+                                                                this.handle.cron_read_log(
+                                                                    run_id,
+                                                                    0,
+                                                                    MAX_FS_READ,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                ),
+                                            );
+                                        if show_full_log {
+                                            actions = actions.child(
+                                                option_chip("Refresh log", false).on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, _: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.handle.cron_read_log(
+                                                                run_id,
+                                                                0,
+                                                                MAX_FS_READ,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                        actions = actions.child(
+                                            option_chip("Open folder", false).on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseDownEvent, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.handle
+                                                            .cron_open_artifact(run_id, String::new());
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            ),
+                                        );
+                                        details = details.child(actions);
+                                    }
+
+                                    if show_full_log {
+                                        let log_text = match logs_map.get(&run_id) {
+                                            Some((content, total_size)) => {
+                                                if content.is_empty() {
+                                                    format!("(empty log, {})", format_bytes(*total_size))
+                                                } else if *total_size > content.len() as u64 {
+                                                    format!(
+                                                        "{content}\n… (showing {} of {})",
+                                                        format_bytes(content.len() as u64),
+                                                        format_bytes(*total_size)
+                                                    )
+                                                } else {
+                                                    content.clone()
+                                                }
+                                            }
+                                            None => "Loading output.log…".to_owned(),
+                                        };
+                                        details = details.child(
+                                            div()
+                                                .font_family(FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(0xcccccc))
+                                                .child(log_text),
+                                        );
+                                    } else if !run.summary.trim().is_empty() {
+                                        details = details.child(
+                                            div()
+                                                .font_family(FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(0xcccccc))
+                                                .child(run.summary.clone()),
+                                        );
+                                    }
+
+                                    if let Some(artifacts) =
+                                        artifacts_map.get(&run_id).filter(|list| !list.is_empty())
+                                    {
+                                        let mut list_div = div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .pt(px(4.0))
+                                            .border_t_1()
+                                            .border_color(rgb(BORDER_COLOR))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(TEXT_COLOR))
+                                                    .child("Artifacts"),
+                                            );
+                                        for art in artifacts {
+                                            let path = art.path.clone();
+                                            let open_path = art.path.clone();
+                                            let size_text = format_bytes(art.size);
+                                            list_div = list_div.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .text_size(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .font_family(FONT_FAMILY)
+                                                            .text_color(rgb(TEXT_PRIMARY))
+                                                            .child(format!("{path} · {size_text}")),
+                                                    )
+                                                    .child(
+                                                        option_chip("Open", false).on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _: &MouseDownEvent, _window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.handle.cron_open_artifact(
+                                                                        run_id,
+                                                                        open_path.clone(),
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                            );
+                                        }
+                                        details = details.child(list_div);
+                                    }
+
+                                    wrapper = wrapper.child(details);
                                 }
+                                wrapper
                             })
                             .collect();
 

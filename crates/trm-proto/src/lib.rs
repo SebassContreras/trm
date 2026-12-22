@@ -126,6 +126,18 @@ pub struct CronRunInfo {
     pub summary: String,
     /// The pane a `PersistentPane` run opened.
     pub pane: Option<SessionId>,
+    /// Directory holding `output.log` and `artifacts/` for a background run, if created.
+    pub run_dir: Option<String>,
+    /// Number of regular files found inside `<run_dir>/artifacts/` when the run finished.
+    pub artifact_count: u32,
+}
+
+/// Metadata for a regular file generated inside a background cron run's `artifacts/` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronArtifactInfo {
+    /// Forward-slash path relative to `<run_dir>/artifacts/`.
+    pub path: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -889,6 +901,31 @@ pub enum ClientMessage {
         project: ProjectId,
         name: String,
     },
+    /// Discovers the models available to `agent` on the daemon host.
+    ListAgentModels {
+        agent: AgentKind,
+    },
+    /// Triggers an immediate manual run of a cron job without changing its schedule or enabled state.
+    RunCronJob {
+        job: CronJobId,
+    },
+    /// Lists regular files inside a background cron run's `artifacts/` directory.
+    ListCronRunArtifacts {
+        run: CronRunId,
+    },
+    /// Reads up to `max_bytes` (capped at `MAX_FS_READ`) of a background cron run's `output.log`
+    /// starting at `offset`.
+    ReadCronRunLog {
+        run: CronRunId,
+        offset: u64,
+        max_bytes: u32,
+    },
+    /// Resolves a path inside `<run_dir>/artifacts/` (or the directory itself when `path` is
+    /// empty) to a Windows path via `wslpath -w` so the UI can open it natively.
+    ResolveCronArtifactPath {
+        run: CronRunId,
+        path: String,
+    },
 }
 
 /// Live git and worktree state of a pane's working directory, computed directly by `trm-daemon`
@@ -969,6 +1006,15 @@ pub struct AgentStatusLine {
 pub enum WorkbenchScope {
     Global,
     Project(ProjectId),
+}
+
+/// A model option discovered for an agent CLI (`claude` or `agy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelInfo {
+    /// CLI value passed to `--model <id>`.
+    pub id: String,
+    /// Human-readable label shown in the selector.
+    pub label: String,
 }
 
 /// The coding agents trm knows how to follow.
@@ -1264,6 +1310,35 @@ pub enum ServerMessage {
     GitFetched {
         project: ProjectId,
         session: Option<SessionId>,
+    },
+    /// Answer to `ListAgentModels`.
+    AgentModels {
+        agent: AgentKind,
+        models: Vec<AgentModelInfo>,
+    },
+    /// Answer to `RunCronJob`.
+    CronJobTriggered {
+        job: CronJobId,
+        run: CronRunId,
+        pane: Option<SessionId>,
+    },
+    /// Answer to `ListCronRunArtifacts`.
+    CronRunArtifacts {
+        run: CronRunId,
+        artifacts: Vec<CronArtifactInfo>,
+    },
+    /// Answer to `ReadCronRunLog`.
+    CronRunLog {
+        run: CronRunId,
+        offset: u64,
+        content: String,
+        total_size: u64,
+    },
+    /// Answer to `ResolveCronArtifactPath`.
+    CronArtifactPathResolved {
+        run: CronRunId,
+        path: String,
+        windows_path: String,
     },
 }
 

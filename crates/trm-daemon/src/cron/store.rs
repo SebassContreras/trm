@@ -10,7 +10,8 @@ use crate::{
 };
 
 const JOB_COLUMNS: &str = "id, project_id, name, schedule, command, mode, enabled, next_run";
-const RUN_COLUMNS: &str = "id, job_id, started, finished, status, exit_code, summary, pane_id";
+const RUN_COLUMNS: &str =
+    "id, job_id, started, finished, status, exit_code, summary, pane_id, run_dir, artifact_count";
 
 fn mode_code(mode: CronMode) -> i64 {
     match mode {
@@ -70,6 +71,8 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronRunInfo> {
         pane: row
             .get::<_, Option<i64>>(7)?
             .map(|id| SessionId(row_id(id))),
+        run_dir: row.get(8)?,
+        artifact_count: u32::try_from(row.get::<_, i64>(9)?.max(0)).unwrap_or(u32::MAX),
     })
 }
 
@@ -167,6 +170,17 @@ impl Store {
             .optional()?)
     }
 
+    pub fn cron_run(&self, id: CronRunId) -> Result<Option<CronRunInfo>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {RUN_COLUMNS} FROM cron_runs WHERE id = ?1"),
+                [sql(id.0)],
+                run_row,
+            )
+            .optional()?)
+    }
+
     /// Enables a job with its next run, or disables it (`next_run` of `None`).
     pub fn set_cron_enabled(
         &self,
@@ -247,21 +261,57 @@ impl Store {
         exit_code: Option<i32>,
         summary: &str,
         pane: Option<SessionId>,
+        artifact_count: u32,
     ) -> Result<(), StoreError> {
         self.conn().execute(
             "UPDATE cron_runs
-             SET finished = ?1, status = ?2, exit_code = ?3, summary = ?4, pane_id = ?5
-             WHERE id = ?6",
+             SET finished = ?1, status = ?2, exit_code = ?3, summary = ?4, pane_id = ?5, artifact_count = ?6
+             WHERE id = ?7",
             params![
                 sql(finished),
                 status_code(status),
                 exit_code,
                 summary,
                 pane.map(|p| sql(p.0)),
+                i64::from(artifact_count),
                 sql(run.0)
             ],
         )?;
         Ok(())
+    }
+
+    /// Stores the run workspace directory created for a background execution.
+    pub fn set_cron_run_dir(&self, run: CronRunId, run_dir: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE cron_runs SET run_dir = ?1 WHERE id = ?2",
+            params![run_dir, sql(run.0)],
+        )?;
+        Ok(())
+    }
+
+    /// Clears `run_dir` on runs older than the newest `keep` runs that still have a workspace
+    /// directory for `job`, returning those directory paths so the caller can remove them.
+    pub fn take_expired_cron_run_dirs(
+        &self,
+        job: CronJobId,
+        keep: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, run_dir FROM cron_runs
+             WHERE job_id = ?1 AND run_dir IS NOT NULL
+             ORDER BY id DESC",
+        )?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([sql(job.0)], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let mut expired = Vec::new();
+        for (id, dir) in rows.into_iter().skip(keep) {
+            conn.execute("UPDATE cron_runs SET run_dir = NULL WHERE id = ?1", [id])?;
+            expired.push(dir);
+        }
+        Ok(expired)
     }
 
     /// The tabs a `persistent_pane` job opened that still hold only its own pane, oldest
@@ -352,7 +402,7 @@ mod tests {
         let store = Store::in_memory()?;
         let job = job(&store, 0)?;
         let first = store.start_cron_run(job.id, 10, CronRunStatus::Running, "")?;
-        store.finish_cron_run(first, 12, CronRunStatus::Succeeded, Some(0), "ok", None)?;
+        store.finish_cron_run(first, 12, CronRunStatus::Succeeded, Some(0), "ok", None, 0)?;
         store.start_cron_run(job.id, 20, CronRunStatus::Skipped, "missed")?;
         let runs = store.cron_runs(Some(job.id), 10)?;
         assert_eq!(runs.len(), 2);
