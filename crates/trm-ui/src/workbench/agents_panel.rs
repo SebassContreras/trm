@@ -154,6 +154,12 @@ impl Render for AgentsPanel {
                         .child(render_git_strip_wrapped(info))
                 });
 
+                let cycle_mode = card
+                    .status_line
+                    .as_ref()
+                    .and_then(|sl| sl.cycle_mode.as_deref());
+                let surface = card_surface(cycle_mode, is_focused);
+
                 div()
                     .flex_none()
                     .min_w(px(0.0))
@@ -162,16 +168,8 @@ impl Render for AgentsPanel {
                     .p(px(8.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb(if is_focused {
-                        FOCUS_COLOR
-                    } else {
-                        BORDER_COLOR
-                    }))
-                    .bg(rgb(if is_focused {
-                        TAB_ACTIVE_COLOR
-                    } else {
-                        BAR_COLOR
-                    }))
+                    .border_color(rgb(surface.border))
+                    .bg(rgb(surface.bg))
                     .flex()
                     .flex_col()
                     .cursor_pointer()
@@ -243,12 +241,50 @@ fn status_badge(color: u32) -> Div {
         .text_color(rgb(color))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardSurface {
+    bg: u32,
+    border: u32,
+}
+
+/// Returns the card background and border colors for an agent's active `cycle_mode`.
+/// Colors stay low-saturation and dark-zinc based so they harmonize with `trm` and keep
+/// WCAG AA contrast (>= 4.5:1) against `TEXT_PRIMARY`, `TEXT_COLOR`, and `TEXT_MUTED`.
+fn card_surface(cycle_mode: Option<&str>, is_focused: bool) -> CardSurface {
+    match cycle_mode {
+        Some("plan") => CardSurface {
+            bg: if is_focused { 0x1d2e25 } else { 0x18251e },
+            border: if is_focused { 0x3d7a58 } else { 0x2c4b39 },
+        },
+        Some("accept-edits") => CardSurface {
+            bg: if is_focused { 0x1b283b } else { 0x172130 },
+            border: if is_focused { FOCUS_COLOR } else { 0x294163 },
+        },
+        Some("auto") => CardSurface {
+            bg: if is_focused { 0x292034 } else { 0x221b2b },
+            border: if is_focused { 0x8656a8 } else { 0x3f2e54 },
+        },
+        Some(_) => CardSurface {
+            bg: if is_focused { 0x2e261b } else { 0x262018 },
+            border: if is_focused { 0xb08a3b } else { 0x4a3b26 },
+        },
+        None => CardSurface {
+            bg: if is_focused {
+                TAB_ACTIVE_COLOR
+            } else {
+                BAR_COLOR
+            },
+            border: if is_focused {
+                FOCUS_COLOR
+            } else {
+                BORDER_COLOR
+            },
+        },
+    }
+}
+
 fn status_badges_row(sl: &AgentStatusLine) -> Option<Div> {
-    if sl.model.is_none()
-        && sl.effort.is_none()
-        && sl.context_pct.is_none()
-        && sl.cycle_mode.is_none()
-    {
+    if sl.model.is_none() && sl.effort.is_none() && sl.context_pct.is_none() {
         return None;
     }
 
@@ -285,10 +321,33 @@ fn status_badges_row(sl: &AgentStatusLine) -> Option<Div> {
         row = row.child(status_badge(ctx_color(pct)).child(format!("{pct}%")));
     }
 
-    if let Some(mode) = &sl.cycle_mode {
-        let color = if mode == "plan" { 0x4caf50 } else { 0xb374e0 };
-        row = row.child(status_badge(color).child(mode.clone()));
-    }
-
     Some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_cycle_modes_to_distinct_card_surfaces() {
+        let default = card_surface(None, false);
+        let plan = card_surface(Some("plan"), false);
+        let accept = card_surface(Some("accept-edits"), false);
+        let auto = card_surface(Some("auto"), false);
+        let other = card_surface(Some("custom"), false);
+
+        assert_eq!(default, CardSurface { bg: BAR_COLOR, border: BORDER_COLOR });
+        assert_ne!(plan.bg, default.bg);
+        assert_ne!(accept.bg, default.bg);
+        assert_ne!(auto.bg, default.bg);
+        assert_ne!(other.bg, default.bg);
+        assert_ne!(plan.bg, accept.bg);
+        assert_ne!(accept.bg, auto.bg);
+        assert_ne!(plan.bg, auto.bg);
+
+        assert_ne!(plan.bg, card_surface(Some("plan"), true).bg);
+        assert_ne!(accept.bg, card_surface(Some("accept-edits"), true).bg);
+        assert_ne!(auto.bg, card_surface(Some("auto"), true).bg);
+        assert_ne!(other.bg, card_surface(Some("custom"), true).bg);
+    }
 }
