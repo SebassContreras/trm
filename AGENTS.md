@@ -20,7 +20,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 ## Workspace Map
 
 - `crates/trm-proto/` — OS-free, UI-free `postcard` wire protocol (`u32` BE length prefix + `Hello` handshake), IDs, limits and RPC types.
-- `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite, single schema — recreated cleanly on version bump, no migrations), `agents.rs` (`claude`/`agy` hooks + heuristics), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
+- `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite, single schema — recreated cleanly on version bump, no migrations), `agents.rs` (`claude`/`agy` hooks + heuristics), `opencode.rs` (OpenCode TUI plugin + heuristics), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
 - `crates/trm-ctl/` — CLI binary `trm` (`statusline`, control commands); depends **only** on `trm-proto`.
 - `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `main.rs` (`TerminalView`, `ThemeMode::Dark`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
 
@@ -42,8 +42,8 @@ Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer
 - **No backwards compatibility (testing phase):** `trm` is in active pre-1.0 development. Whenever a feature, format, RPC, config, cron syntax, status shape, or SQLite schema changes, design cleanly for the new model and **delete the old mode completely**. Never add or keep legacy fallbacks, migration shims, deprecated wire variants, serde aliases for old formats, or incremental SQLite migrations (edit the single `SCHEMA` in place and bump `SCHEMA_VERSION` / `PROTOCOL_VERSION`).
 - **Zero ConPTY & no TCP port:** `trm-ui` spawns `wsl.exe -e trm-daemon connect` with redirected stdio pipes (no console window); `connect` stdout is protocol-only and bridges to a Unix socket in a `0700` dir (`0600` socket). Validate the `Hello` handshake before parsing frames.
 - **Daemon owns VT state & backpressure:** each pane runs a headless `alacritty_terminal` (10k scrollback) in `trm-daemon` with 4–8 ms coalescing and bounded channels. On slow clients, discard queued bytes and resync with a tagged `Snapshot`. Only the daemon VT answers terminal queries. Dropping a client must never kill the child shell; propagate `TIOCSWINSZ` + `SIGWINCH` on resize.
-- **Local-first & initial agents:** keep local Windows↔WSL2 rock solid before multi-node SSH (OpenSSH); first-class agent support is **`agy`** and **`claude`**.
-- **Agent-config-agnostic integration:** `trm` must never modify user-global agent configuration files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`). Use read-only inspection, inline per-process `--settings <json>`, and passive screen heuristics only.
+- **Local-first & initial agents:** keep local Windows↔WSL2 rock solid before multi-node SSH (OpenSSH); first-class agent support is **`agy`**, **`claude`** and **`opencode`**.
+- **Agent-config-agnostic integration:** `trm` must never modify user-global agent configuration files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`). Use read-only inspection, inline per-process settings (`--settings <json>`, `OPENCODE_CLI_CONFIG_CONTENT`), and passive screen heuristics only.
 - **Lean VT core + GPUI UI:** keep `alacritty_terminal` grid rendering lean (~8.33 ms / 120 FPS budget); custom UI lives in `gpui-component` panels using `cx.theme()` tokens and `IconName`.
 
 ## Engineering Criteria
@@ -60,7 +60,7 @@ Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer
 1. No AI attribution trailers (`Co-Authored-By`, etc.); use Conventional Commits.
 2. Never bypass git hooks (`--no-verify`), force-push `main`, or stage `.env`, keys, or `.db`/`.sock` artifacts.
 3. Validate filesystem RPC paths strictly against the project root (block `../` traversal and symlink escapes).
-4. Never modify user-global agent config files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`) from `trm` code or tools; keep `trm` agent-config-agnostic (read-only + inline `--settings` / screen heuristics only). Enforced by `.agents/hooks/guard.sh` and `.claude/settings.json`.
+4. Never modify user-global agent config files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`) from `trm` code or tools; keep `trm` agent-config-agnostic (read-only + inline `--settings` / screen heuristics only). Enforced by `.agents/hooks/guard.sh` and `.claude/settings.json`.
 5. Never add backwards-compatibility layers, legacy fallback parsers, migration banners, deprecated wire variants, or incremental SQLite migrations for old formats/configs/crons/statuses; break cleanly and remove the old mode.
 6. Stop and report before writing code if a task requires: Windows ConPTY for local WSL, duplicating protocol types outside `trm-proto`, coupling `trm-daemon` to UI crates, unbounded PTY buffers, or suppressed clippy lints / skipped tests.
 

@@ -555,6 +555,7 @@ impl CentrePanel {
                 "agy",
                 Some(vec!["agy".to_owned(), "--mode".to_owned(), "auto".to_owned()]),
             ))
+            .child(launcher("opencode", Some(vec!["opencode".to_owned()])))
             .child(launcher("shell", None))
     }
 
@@ -1210,9 +1211,9 @@ impl Render for CentrePanel {
         let empty_message = if status != Status::Connected {
             None
         } else if active_tab.is_none() {
-            Some("This project has no open tabs. Click + claude, + agy, or + shell below.")
+            Some("This project has no open tabs. Click + claude, + agy, + opencode, or + shell below.")
         } else if pane_elements.is_empty() {
-            Some("Empty tab. Click + claude, + agy, or + shell below.")
+            Some("Empty tab. Click + claude, + agy, + opencode, or + shell below.")
         } else {
             None
         };

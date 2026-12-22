@@ -34,7 +34,7 @@ use crate::{
     TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
     cron::{
-        CronRunner, EFFORT_LEVELS, OUTPUT_FORMATS, format_datetime, permission_label,
+        CronRunner, EFFORT_LEVELS, format_datetime, output_formats, permission_label,
         permission_options, run_line,
     },
 };
@@ -150,6 +150,37 @@ impl JobForm {
                 active_field: FormField::Name,
                 error: None,
             },
+        }
+    }
+
+    /// Switches to `runner` with none of the options chosen for the previous one.
+    fn select_runner(&mut self, runner: CronRunner) {
+        *self = Self {
+            editing: self.editing,
+            name: std::mem::take(&mut self.name),
+            schedule: std::mem::take(&mut self.schedule),
+            runner,
+            sudo: self.sudo,
+            command: std::mem::take(&mut self.command),
+            mode: self.mode,
+            active_field: self.active_field,
+            ..Self::new_job(self.project)
+        };
+    }
+
+    /// Switches between background and pane, dropping what the agent only takes in background.
+    fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            CronMode::Background => CronMode::PersistentPane,
+            CronMode::PersistentPane => CronMode::Background,
+        };
+        if self.runner == CronRunner::Agent(AgentKind::Opencode)
+            && self.mode == CronMode::PersistentPane
+        {
+            self.model = None;
+            if self.permission == CronPermission::Plan {
+                self.permission = CronPermission::Standard;
+            }
         }
     }
 
@@ -661,19 +692,7 @@ impl Render for CronPanel {
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _window, cx| {
                                     if let Some(f) = &mut this.form {
-                                        f.runner = CronRunner::Shell;
-                                        f.model = None;
-                                        f.effort = None;
-                                        f.permission = CronPermission::Standard;
-                                        f.full_access = false;
-                                        f.sandbox = false;
-                                        f.no_server = false;
-                                        f.restricted = false;
-                                        f.worktree = false;
-                                        f.no_session_persistence = false;
-                                        f.deny_prompts = false;
-                                        f.disable_slash_commands = false;
-                                        f.output_format = None;
+                                        f.select_runner(CronRunner::Shell);
                                         f.active_field = FormField::Command;
                                         f.error = None;
                                     }
@@ -723,6 +742,22 @@ impl Render for CronPanel {
                                         cx.notify();
                                     }),
                                 ),
+                        )
+                        .child(
+                            option_chip(
+                                "OpenCode",
+                                form.runner == CronRunner::Agent(AgentKind::Opencode),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.select_runner(CronRunner::Agent(AgentKind::Opencode));
+                                    }
+                                    this.ensure_models_loaded(AgentKind::Opencode);
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 );
 
@@ -809,9 +844,10 @@ impl Render for CronPanel {
                             ),
                     );
 
-                let is_background = form.effective_mode(self.scope) == CronMode::Background;
+                let mode = form.effective_mode(self.scope);
+                let is_background = mode == CronMode::Background;
                 let mut mode_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for &perm in permission_options(agent_kind) {
+                for &perm in permission_options(agent_kind, mode) {
                     let selected = form.permission == perm;
                     mode_chips = mode_chips.child(
                         option_chip(permission_label(perm), selected).on_mouse_down(
@@ -870,7 +906,7 @@ impl Render for CronPanel {
                             ),
                         );
                     }
-                } else {
+                } else if agent_kind == AgentKind::Claude {
                     flag_chips = flag_chips
                         .child(option_chip("Restricted", form.restricted).on_mouse_down(
                             MouseButton::Left,
@@ -928,14 +964,17 @@ impl Render for CronPanel {
                     }
                 }
 
-                box_div = box_div.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(model_header)
-                        .child(model_chips),
-                );
+                // The OpenCode TUI has no model flag, only `opencode run` does.
+                if is_background || agent_kind != AgentKind::Opencode {
+                    box_div = box_div.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(model_header)
+                            .child(model_chips),
+                    );
+                }
                 if agent_kind == AgentKind::Claude {
                     let mut effort_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
                     for level in EFFORT_LEVELS {
@@ -966,37 +1005,27 @@ impl Render for CronPanel {
                             .child(effort_chips),
                     );
                 }
-                box_div = box_div
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child("Execution mode"),
-                            )
-                            .child(mode_chips),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child("Flags"),
-                            )
-                            .child(flag_chips),
-                    );
+                let option_group = |title: &'static str, chips: Div| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_COLOR))
+                                .child(title),
+                        )
+                        .child(chips)
+                };
+                box_div = box_div.child(option_group("Execution mode", mode_chips));
+                if agent_kind != AgentKind::Opencode {
+                    box_div = box_div.child(option_group("Flags", flag_chips));
+                }
 
                 if is_background {
                     let mut fmt_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                    for fmt in OUTPUT_FORMATS {
+                    for fmt in output_formats(agent_kind) {
                         let label = fmt.unwrap_or("text");
                         let selected = form.output_format.as_deref() == *fmt;
                         let owned = fmt.map(str::to_owned);
@@ -1019,7 +1048,7 @@ impl Render for CronPanel {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(rgb(TEXT_COLOR))
-                                    .child("Print output (--output-format)"),
+                                    .child("Output format"),
                             )
                             .child(fmt_chips),
                     );
@@ -1093,10 +1122,7 @@ impl Render for CronPanel {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _window, cx| {
                         if let Some(f) = &mut this.form {
-                            f.mode = match f.mode {
-                                CronMode::Background => CronMode::PersistentPane,
-                                CronMode::PersistentPane => CronMode::Background,
-                            };
+                            f.toggle_mode();
                         }
                         cx.notify();
                     }),
@@ -1781,5 +1807,22 @@ mod tests {
         assert!(describe_schedule("every 0m", "UTC").is_err());
         assert!(describe_schedule("daily 25:00", "UTC").is_err());
         assert!(describe_schedule("weekly mon", "UTC").is_err());
+    }
+
+    #[test]
+    fn opencode_pane_jobs_never_carry_background_only_options() {
+        let mut form = JobForm::new_job(None);
+        form.command = "check logs".to_owned();
+        form.full_access = true;
+        form.select_runner(CronRunner::Agent(AgentKind::Opencode));
+        assert_eq!(form.command, "check logs");
+        assert!(!form.full_access);
+
+        form.model = Some("opencode/big-pickle".to_owned());
+        form.permission = CronPermission::Plan;
+        assert!(form.to_command().validate(form.mode).is_ok());
+        form.toggle_mode();
+        assert_eq!(form.mode, CronMode::PersistentPane);
+        assert!(form.to_command().validate(form.mode).is_ok());
     }
 }

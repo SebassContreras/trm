@@ -15,7 +15,7 @@ use std::{
 };
 
 use trm_proto::{
-    AgentKind, ClientMessage, CronCommand, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN,
+    AgentKind, ClientMessage, CronCommand, CronMode, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN,
     PROTOCOL_VERSION, PaneInfo, ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo,
     read_frame, write_frame,
 };
@@ -587,7 +587,7 @@ fn serve_requests(
                 mode,
             } => {
                 let created = check_name(Some(&name))
-                    .and_then(|()| check_command(&command))
+                    .and_then(|()| check_command(&command, mode))
                     .and_then(|()| {
                         let next_run = cron::next_run(sessions.store(), &text, cron::unix_now())?;
                         Ok(sessions.store().create_cron_job(&NewJob {
@@ -610,7 +610,7 @@ fn serve_requests(
                 mode,
             } => {
                 let updated = check_name(Some(&name))
-                    .and_then(|()| check_command(&command))
+                    .and_then(|()| check_command(&command, mode))
                     .and_then(|()| {
                         let next_run = cron::next_run(sessions.store(), &text, cron::unix_now())?;
                         Ok(sessions.store().update_cron_job(
@@ -927,9 +927,9 @@ fn git_dir_for(
     Ok(root)
 }
 
-fn check_command(command: &CronCommand) -> Result<(), ProtocolError> {
+fn check_command(command: &CronCommand, mode: CronMode) -> Result<(), ProtocolError> {
     command
-        .validate()
+        .validate(mode)
         .map_err(|reason| ProtocolError::InvalidCommand { reason })
 }
 

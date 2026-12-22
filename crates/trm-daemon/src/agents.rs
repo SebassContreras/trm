@@ -1,4 +1,4 @@
-//! Follows `claude` and `agy` running inside a pane.
+//! Follows `claude`, `agy` and `opencode` running inside a pane.
 //!
 //! The daemon finds the agent through the pane's foreground process (the process group that
 //! owns the PTY) and reads its state from the pane's headless screen. Both are heuristics: the
@@ -15,6 +15,8 @@ use std::{
 };
 
 use trm_proto::{AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine};
+
+use crate::opencode;
 
 /// How long the screen heuristic must contradict a hook state before correcting it.
 const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
@@ -40,6 +42,7 @@ pub fn detect(cmdline: &[u8]) -> Option<AgentKind> {
     let kind_of = |path: &str| match basename(path) {
         "claude" => Some(AgentKind::Claude),
         "agy" => Some(AgentKind::Agy),
+        "opencode" => Some(AgentKind::Opencode),
         _ => None,
     };
     if let Some(kind) = kind_of(&program) {
@@ -59,7 +62,15 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The agent's state from the text on its screen.
+/// The state of the agent `kind` from the text on its screen.
+pub fn screen_status(kind: AgentKind, screen: &[String]) -> AgentStatus {
+    match kind {
+        AgentKind::Claude | AgentKind::Agy => classify(screen),
+        AgentKind::Opencode => opencode::classify(screen),
+    }
+}
+
+/// The state of `claude` or `agy` from the text on its screen.
 pub fn classify(screen: &[String]) -> AgentStatus {
     let bottom: Vec<String> = screen
         .iter()
@@ -321,6 +332,7 @@ pub fn parse_native_screen(kind: AgentKind, screen: &[String]) -> Option<AgentSt
     match kind {
         AgentKind::Claude => parse_claude_native_screen(screen),
         AgentKind::Agy => parse_agy_native_screen(screen),
+        AgentKind::Opencode => opencode::parse_screen(screen),
     }
 }
 
@@ -518,6 +530,7 @@ pub fn read_native_meta(
     let result = match kind {
         AgentKind::Claude => read_claude_native_meta(home, pid, cmdline, cache),
         AgentKind::Agy => read_agy_native_meta(home, cmdline),
+        AgentKind::Opencode => None,
     };
     cache.last_result = result.clone();
     result
@@ -818,8 +831,8 @@ pub fn merge_native_status_line(
     has_any_telemetry(&merged).then_some(merged)
 }
 
-/// Maps an agent lifecycle hook event name (Claude Code hooks or `agy` status-line state)
-/// to an agent kind and status.
+/// Maps an agent lifecycle hook event name (Claude Code hooks, `agy` status-line state or the
+/// OpenCode plugin) to an agent kind and status.
 pub fn hook_status(event: &str) -> Option<(AgentKind, AgentStatus)> {
     match event {
         "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
@@ -832,6 +845,11 @@ pub fn hook_status(event: &str) -> Option<(AgentKind, AgentStatus)> {
         "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
         "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
         "agy:idle" => Some((AgentKind::Agy, AgentStatus::Idle)),
+        "opencode:working" => Some((AgentKind::Opencode, AgentStatus::Working)),
+        "opencode:waiting_approval" => {
+            Some((AgentKind::Opencode, AgentStatus::WaitingApproval))
+        }
+        "opencode:idle" => Some((AgentKind::Opencode, AgentStatus::Idle)),
         _ => None,
     }
 }
@@ -1005,6 +1023,8 @@ impl Tracker {
             return match hook.kind {
                 AgentKind::Claude => self.observe_claude_with_hook(hook.status, next.1),
                 AgentKind::Agy => self.observe_agy_with_hook(hook.status, next.1),
+                // The plugin reads OpenCode's own state, so the screen never overrules it.
+                AgentKind::Opencode => self.transition((AgentKind::Opencode, hook.status)),
             };
         }
 
@@ -1107,11 +1127,13 @@ impl Tracker {
 /// Discovers the models available to `kind` on the daemon host.
 ///
 /// For `agy`, runs `agy models` and parses `<id>\t<label>` lines. For `claude`, returns the
-/// canonical CLI aliases plus any models configured in `~/.claude/settings.json`.
+/// canonical CLI aliases plus any models configured in `~/.claude/settings.json`. For
+/// `opencode`, runs `opencode models`.
 pub fn list_agent_models(kind: AgentKind) -> Vec<AgentModelInfo> {
     match kind {
         AgentKind::Agy => detect_agy_models(),
         AgentKind::Claude => detect_claude_models(),
+        AgentKind::Opencode => opencode::detect_models(),
     }
 }
 
@@ -1244,6 +1266,10 @@ mod tests {
             Some(AgentKind::Claude)
         );
         assert_eq!(detect(b"/bin/sh\0/tmp/bin/agy\0"), Some(AgentKind::Agy));
+        assert_eq!(
+            detect(b"/home/u/.local/bin/opencode\0--standalone\0"),
+            Some(AgentKind::Opencode)
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -103,7 +103,7 @@ pub enum CronPermission {
     DontAsk,
 }
 
-/// Structured configuration for a coding agent (`claude` or `agy`) scheduled job.
+/// Structured configuration for a coding agent (`claude`, `agy` or `opencode`) scheduled job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCronCommand {
     pub agent: AgentKind,
@@ -175,6 +175,35 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// OpenCode runs jobs through its `run` subcommand and shares no flag with the other agents.
+/// `--standalone` keeps the job off the shared background service, which would otherwise be
+/// started by the job and end with it.
+fn opencode_argv(spec: &AgentCronCommand, mode: CronMode) -> Vec<String> {
+    let mut argv = vec!["opencode".to_owned()];
+    if mode == CronMode::Background {
+        argv.push("run".to_owned());
+    }
+    argv.push("--standalone".to_owned());
+    if spec.permission == CronPermission::Auto {
+        argv.push("--auto".to_owned());
+    }
+    let prompt = spec.prompt.trim().to_owned();
+    if mode == CronMode::PersistentPane {
+        argv.push(format!("--prompt={prompt}"));
+        return argv;
+    }
+    if spec.permission == CronPermission::Plan {
+        argv.extend(["--agent".to_owned(), "plan".to_owned()]);
+    }
+    for (flag, value) in [("--model", &spec.model), ("--format", &spec.output_format)] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            argv.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
+    argv.extend(["--".to_owned(), prompt]);
+    argv
+}
+
 impl CronCommand {
     /// Convenience constructor for a non-sudo shell command.
     pub fn shell(command: impl Into<String>) -> Self {
@@ -185,8 +214,8 @@ impl CronCommand {
     }
 
     /// Validates that the command/prompt is non-empty, contains no NUL bytes, and fits within
-    /// [`MAX_CRON_COMMAND_LEN`].
-    pub fn validate(&self) -> Result<(), String> {
+    /// [`MAX_CRON_COMMAND_LEN`], and that `mode` supports every option it carries.
+    pub fn validate(&self, mode: CronMode) -> Result<(), String> {
         let check_field = |s: &str| {
             if s.contains('\0') {
                 Err("cron command fields cannot contain NUL bytes".to_owned())
@@ -218,6 +247,15 @@ impl CronCommand {
                 {
                     check_field(opt)?;
                 }
+                // Dropping `Plan` silently would let a read-only job edit files.
+                if spec.agent == AgentKind::Opencode
+                    && mode == CronMode::PersistentPane
+                    && (spec.model.is_some() || spec.permission == CronPermission::Plan)
+                {
+                    return Err(
+                        "opencode takes a model or plan mode only in background jobs".to_owned(),
+                    );
+                }
                 if self.to_shell_line(CronMode::Background).len() > MAX_CRON_COMMAND_LEN {
                     return Err("rendered agent command exceeds length limit".to_owned());
                 }
@@ -233,6 +271,9 @@ impl CronCommand {
             return None;
         };
         let kind = spec.agent;
+        if kind == AgentKind::Opencode {
+            return Some(opencode_argv(spec, mode));
+        }
         let trimmed = spec.prompt.trim();
         let mut argv = vec![kind.name().to_owned()];
 
@@ -245,7 +286,7 @@ impl CronCommand {
             argv.push(e.to_owned());
         }
         match (kind, spec.permission) {
-            (_, CronPermission::Standard) => {}
+            (_, CronPermission::Standard) | (AgentKind::Opencode, _) => {}
             (AgentKind::Claude, CronPermission::Auto) => {
                 argv.push("--permission-mode".to_owned());
                 argv.push("auto".to_owned());
@@ -334,6 +375,7 @@ impl CronCommand {
                         argv.push("--".to_owned());
                     }
                 }
+                (CronMode::PersistentPane, AgentKind::Opencode) => {}
             }
             argv.push(trimmed.to_owned());
         }
@@ -1250,7 +1292,7 @@ pub struct WorktreeInfo {
 }
 
 /// Structured status-line telemetry reported by `trm statusline` or parsed natively
-/// from `claude` and `agy` screens.
+/// from agent screens.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusLine {
     pub model: Option<String>,
@@ -1265,7 +1307,7 @@ pub enum WorkbenchScope {
     Project(ProjectId),
 }
 
-/// A model option discovered for an agent CLI (`claude` or `agy`).
+/// A model option discovered for an agent CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModelInfo {
     /// CLI value passed to `--model <id>`.
@@ -1279,6 +1321,7 @@ pub struct AgentModelInfo {
 pub enum AgentKind {
     Claude,
     Agy,
+    Opencode,
 }
 
 impl AgentKind {
@@ -1286,6 +1329,7 @@ impl AgentKind {
         match self {
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Opencode => "opencode",
         }
     }
 }
@@ -2237,6 +2281,28 @@ mod tests {
                 "check 'logs'".to_owned(),
             ])
         );
+
+        let mut opencode = AgentCronCommand::new(AgentKind::Opencode, "- check logs");
+        opencode.permission = CronPermission::Auto;
+        assert_eq!(
+            CronCommand::Agent(Box::new(opencode.clone())).agent_argv(CronMode::PersistentPane),
+            Some(vec![
+                "opencode".to_owned(),
+                "--standalone".to_owned(),
+                "--auto".to_owned(),
+                "--prompt=- check logs".to_owned(),
+            ])
+        );
+        opencode.permission = CronPermission::Plan;
+        opencode.model = Some("opencode/big-pickle".to_owned());
+        opencode.output_format = Some("json".to_owned());
+        let opencode_cmd = CronCommand::Agent(Box::new(opencode));
+        assert_eq!(
+            opencode_cmd.to_shell_line(CronMode::Background),
+            "opencode run --standalone --agent plan --model opencode/big-pickle --format json -- '- check logs'"
+        );
+        assert!(opencode_cmd.validate(CronMode::Background).is_ok());
+        assert!(opencode_cmd.validate(CronMode::PersistentPane).is_err());
 
         // Wire round-trip preserves every structured field losslessly.
         let req = ClientMessage::CreateCronJob {

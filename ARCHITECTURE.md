@@ -6,7 +6,7 @@
   trm-ui (Windows native GPU)          trm-daemon (Linux / WSL2 headless)
   GPUI + gpui-component                openpty + headless VT per pane
   + alacritty_terminal                 + SQLite (layout, cron) + FS RPC
-  + stdio client (wsl.exe / ssh.exe)   + claude/agy adapters + Unix socket
+  + stdio client (wsl.exe / ssh.exe)   + claude/agy/opencode adapters + Unix socket
                \                                  /
                 \------>    trm-proto    <-------/
                       (OS-free, UI-free framed
@@ -78,6 +78,10 @@ trm-ui --stdio--> ssh.exe <host> trm-daemon connect  --> Unix socket (0600) --> 
   - *Not done:* logging the origin (pid/pane) of input that did not come from the UI; creating or closing panes from the CLI.
 
 - **Decision (Slice 4 & UX-S13): agent awareness uses Claude hooks with screen heuristics as fallback.** When `claude` is launched via `CreatePane.command`, the daemon injects inline `--settings` hooks calling `trm hook <event>` (`UserPromptSubmit`, `PostToolUse`, `PermissionRequest`, `Stop`), verified by `TRM_SESSION_TOKEN` (`ClientMessage::AgentHook`). Hook state takes precedence while fresh, and the screen heuristic (`trm-daemon/src/agents.rs`) acts as fallback for `agy`, manually typed `claude`, or stale hook states contradicted on screen for 5 seconds. `trm-ui` shows the most urgent state per tab and project and raises no desktop notifications (the Windows balloon was removed on purpose: the badges are the only signal).
+- **Decision (2026-12-22): OpenCode status comes from a TUI plugin injected per process.**
+  - *How:* for `opencode` launched via `CreatePane.command`, the daemon writes its plugin (`trm-daemon/assets/opencode/tui.ts`) next to the socket and loads it through `OPENCODE_CLI_CONFIG_CONTENT`. The user's `cli.json` is only read, because inline arrays replace its `plugins`. The plugin calls `trm hook opencode:<status>` and `trm statusline --agent opencode`, and its state always wins over the screen. OpenCode typed by hand in a shell falls back to the screen heuristic in `opencode.rs`.
+  - *Private server:* these panes and OpenCode cron jobs run with `--standalone`. The shared background service would inherit `TRM_SESSION_TOKEN` from the pane that started it, and closing that pane would end it for every other client.
+  - *Limit:* the OpenCode TUI has no model or agent flag, so cron jobs take a model or plan mode only in the background (`opencode run`).
 
 - **Decision (Slice 5): the cron scheduler lives in the daemon.** A thread ticks every second and fires enabled jobs whose `next_run` has passed. Schedules are `every <n>s|m|h` or `daily HH:MM`; `daily` is a wall-clock time in the daemon-wide time zone (see the time zone decision below; it started as UTC). A job is a shell command line run in the project root through the login shell, so its `PATH` matches the user's terminal:
   - `background`: no terminal; stderr is merged into stdout, the last 4 KiB of output and the exit code are stored in `cron_runs`; killed after 1 hour; at most one run of a job at a time (an overlapping tick is recorded as `skipped`).

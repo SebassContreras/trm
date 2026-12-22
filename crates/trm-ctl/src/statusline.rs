@@ -1,4 +1,4 @@
-//! Implements `trm statusline`: parses status-line JSON from `claude` or `agy`,
+//! Implements `trm statusline`: parses status-line JSON from `claude`, `agy` or `opencode`,
 //! forwards model/effort/cycle-mode telemetry to `trm-daemon`, and optionally wraps the
 //! user's existing command so their terminal status line remains unchanged.
 
@@ -99,6 +99,7 @@ pub fn parse_status_line(
     let value: Value = serde_json::from_str(input).unwrap_or(Value::Null);
     let default_model = match agent {
         Some("agy") => "AGY",
+        Some("opencode") => "OpenCode",
         Some("claude") => "Claude",
         _ => "Agent",
     };

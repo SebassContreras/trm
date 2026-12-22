@@ -1,5 +1,5 @@
 //! Pure card model for the Agents dock panel: builds card data for
-//! the agents (`claude`, `agy`) running in the active tab only.
+//! the agents (`claude`, `agy`, `opencode`) running in the active tab only.
 
 use trm_proto::{AgentKind, AgentStatus, AgentStatusLine, PaneGitInfo, SessionId};
 

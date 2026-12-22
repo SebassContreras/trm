@@ -30,7 +30,9 @@
       "Edit(~/.codex/**)",
       "Write(~/.codex/**)",
       "Edit(~/.config/claude/**)",
-      "Write(~/.config/claude/**)"
+      "Write(~/.config/claude/**)",
+      "Edit(~/.config/opencode/**)",
+      "Write(~/.config/opencode/**)"
     ]
   },
   "hooks": {

@@ -374,3 +374,75 @@ time.sleep(0.3)
     );
     Ok(())
 }
+
+#[test]
+fn opencode_gets_the_status_plugin_inline_and_drives_agent_status() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let user_config = dir.path().join(".config/opencode/cli.json");
+    fs::create_dir_all(user_config.parent().ok_or("no parent")?)?;
+    let user_json = r#"{"plugins":["user-plugin"]}"#;
+    fs::write(&user_config, user_json)?;
+
+    let fake_opencode = bin_dir.join("opencode");
+    fs::write(
+        &fake_opencode,
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+assert sys.argv[1:] == ["--standalone"], sys.argv
+plugins = json.loads(os.environ["OPENCODE_CLI_CONFIG_CONTENT"])["plugins"]
+assert plugins[0] == "user-plugin", plugins
+ours = plugins[1]
+assert "opencode:" in open(os.path.join(ours["package"], "tui.ts")).read()
+
+# The screen keeps saying "idle": the plugin must win over it.
+print("ready", flush=True)
+for status in ["working", "waiting_approval", "working", "idle"]:
+    subprocess.run([ours["options"]["trm"], "hook", "opencode:" + status], check=True)
+    time.sleep(0.6)
+"#,
+    )?;
+    let mut perms = fs::metadata(&fake_opencode)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_opencode, perms)?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["opencode".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    // The screen may report Idle before the first hook arrives.
+    let mut first = client.next_agent_status(pane.id)?;
+    if first == (AgentKind::Opencode, AgentStatus::Idle) {
+        first = client.next_agent_status(pane.id)?;
+    }
+    assert_eq!(first, (AgentKind::Opencode, AgentStatus::Working));
+    for expected in [
+        AgentStatus::WaitingApproval,
+        AgentStatus::Working,
+        AgentStatus::Idle,
+    ] {
+        assert_eq!(
+            client.next_agent_status(pane.id)?,
+            (AgentKind::Opencode, expected)
+        );
+    }
+    assert_eq!(fs::read_to_string(&user_config)?, user_json);
+    Ok(())
+}

@@ -45,7 +45,7 @@ use trm_proto::{
 use crate::{
     agents::{self, Tracker},
     cron::unix_now,
-    git,
+    git, opencode,
     reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
@@ -156,7 +156,7 @@ pub struct Session {
     writer: Arc<Mutex<File>>,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
-    /// The agent (`claude`, `agy`) running in the foreground of this pane, if any.
+    /// The agent (`claude`, `agy`, `opencode`) running in the foreground of this pane, if any.
     agent: Mutex<Tracker>,
     /// Latest status-line telemetry reported by `trm statusline` or parsed passively from screen.
     status_line: Mutex<Option<trm_proto::AgentStatusLine>>,
@@ -389,7 +389,7 @@ impl Session {
     fn refresh_agent(&self) {
         let screen = self.screen_lines();
         let fg = self.foreground_agent();
-        let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::classify(&screen)));
+        let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::screen_status(*kind, &screen)));
         let event = lock(&self.agent).observe(seen);
         if let Some((agent, status)) = event {
             let message = ServerMessage::AgentStatus {
@@ -1497,12 +1497,13 @@ struct PaneEnv<'a> {
 }
 
 /// Every variable that ties a process to a pane.
-const PANE_VARS: [&str; 5] = [
+const PANE_VARS: [&str; 6] = [
     "TRM_SOCKET",
     "TRM_PANE_ID",
     "TRM_PANE_NAME",
     "TRM_PROJECT",
     reaper::TOKEN_VAR,
+    opencode::CLI_CONFIG_VAR,
 ];
 
 /// Makes `command` independent of the pane this process may have been started from, so that
@@ -1513,12 +1514,12 @@ pub(crate) fn leave_pane(command: &mut Command) {
     }
 }
 
-/// After a daemon restart, only `claude` and `agy` are started again (fresh conversation);
+/// After a daemon restart, only `claude`, `agy` and `opencode` are started again (fresh conversation);
 /// any other stored command opens a plain shell so side effects are never repeated.
 fn restart_command(command: Option<Vec<String>>) -> Option<Vec<String>> {
     let argv = command?;
     let program = argv.first()?.rsplit('/').next().unwrap_or(&argv[0]);
-    if matches!(program, "claude" | "agy") {
+    if matches!(program, "claude" | "agy" | "opencode") {
         Some(vec![argv[0].clone()])
     } else {
         None
@@ -1562,6 +1563,19 @@ fn spawn_shell(
             };
             // Insert right after the binary so any trailing positional prompt (e.g. `claude "..."`) stays intact.
             args.splice(1..1, ["--settings".to_owned(), settings]);
+        }
+        if opencode::is_tui(&args) {
+            opencode::use_private_server(&mut args);
+            if let (Some(trm), Some(state_dir)) = (trm_ctl_exe(), pane_env.socket.parent()) {
+                match opencode::cli_config(state_dir, &trm) {
+                    Ok(config) => {
+                        command.env(opencode::CLI_CONFIG_VAR, config);
+                    }
+                    Err(e) => eprintln!(
+                        "trm-daemon: opencode starts without the trm plugin, status comes from its screen: {e}"
+                    ),
+                }
+            }
         }
         command.args(["-lc", "exec \"$@\"", "trm"]).args(&args);
     } else {

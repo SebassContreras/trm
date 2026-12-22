@@ -437,7 +437,7 @@ impl Scheduler {
 
     /// A new tab named after the job.
     ///
-    /// Direct `claude`/`agy` commands are launched interactively as the pane's own process
+    /// Direct agent commands are launched interactively as the pane's own process
     /// (preserving all flags and getting trm's inline `--settings` hooks/statusline).
     /// Shell commands and compound pipelines open a login shell and type the command in.
     fn open_pane(&self, job: &CronJobInfo) -> Result<SessionId, ProtocolError> {

@@ -114,7 +114,7 @@ is_secret_path() {
 is_global_agent_config_path() {
   local target="$1"
   local home_prefix='^(~|\$HOME|\$\{HOME\}|/home/[^/]+|/root|/Users/[^/]+)'
-  [[ "$target" =~ ${home_prefix}/(\.claude(/|$)|\.gemini/(antigravity-cli|config)(/|$)|\.codex(/|$)|\.config/claude(/|$)) ]] && return 0
+  [[ "$target" =~ ${home_prefix}/(\.claude(/|$)|\.gemini/(antigravity-cli|config)(/|$)|\.codex(/|$)|\.config/(claude|opencode)(/|$)) ]] && return 0
   return 1
 }
 
@@ -176,7 +176,7 @@ if [[ "$tool_name" == "run_command" || "$tool_name" == "Bash" ]]; then
   fi
 
   # Block shell commands that write/modify user-global agent config files.
-  agent_cfg_re='(~|\$HOME|\$\{HOME\}|/home/[^/[:space:]"'\'']+|/root|/Users/[^/[:space:]"'\'']+)/(\.claude(/|$|[[:space:]"'\''])|\.gemini/(antigravity-cli|config)(/|$|[[:space:]"'\''])|\.codex(/|$|[[:space:]"'\''])|\.config/claude(/|$|[[:space:]"'\'']))'
+  agent_cfg_re='(~|\$HOME|\$\{HOME\}|/home/[^/[:space:]"'\'']+|/root|/Users/[^/[:space:]"'\'']+)/(\.claude(/|$|[[:space:]"'\''])|\.gemini/(antigravity-cli|config)(/|$|[[:space:]"'\''])|\.codex(/|$|[[:space:]"'\''])|\.config/(claude|opencode)(/|$|[[:space:]"'\'']))'
   agent_redir_re='>>?'
   if [[ "$command_str" =~ ${agent_cfg_re} ]] &&
      { [[ "$command_str" =~ ${agent_redir_re} ]] ||

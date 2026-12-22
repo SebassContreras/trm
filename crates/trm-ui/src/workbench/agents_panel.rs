@@ -1,4 +1,4 @@
-//! Dockable Agents panel: compact cards for the agents (`claude`, `agy`)
+//! Dockable Agents panel: compact cards for the agents (`claude`, `agy`, `opencode`)
 //! running in the active tab, showing their live status and status-line telemetry.
 
 use gpui_kit::{
@@ -238,7 +238,7 @@ struct CardSurface {
 }
 
 /// Returns the card background and border colors for an agent's active `cycle_mode`.
-/// Colors are shared across `claude` and `agy`, staying low-saturation and dark-zinc based
+/// Colors are shared across agents, staying low-saturation and dark-zinc based
 /// so they harmonize with `trm` and keep WCAG AA contrast (>= 4.5:1) against `TEXT_PRIMARY`,
 /// `TEXT_COLOR`, and `TEXT_MUTED`.
 fn card_surface(cycle_mode: Option<&str>, is_focused: bool) -> CardSurface {

@@ -1,7 +1,7 @@
 //! Pure UI helpers for the scheduled-jobs panel: runner options, labels, and
 //! timestamp/run-history formatting.
 
-use trm_proto::{AgentKind, CronPermission, CronRunInfo, CronRunStatus};
+use trm_proto::{AgentKind, CronMode, CronPermission, CronRunInfo, CronRunStatus};
 
 /// What a scheduled job runs: a raw shell command, or a coding agent with structured options.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -11,8 +11,8 @@ pub enum CronRunner {
     Agent(AgentKind),
 }
 
-/// Permission modes offered in the UI for `agent`.
-pub fn permission_options(agent: AgentKind) -> &'static [CronPermission] {
+/// Permission modes offered in the UI for `agent` in `mode`.
+pub fn permission_options(agent: AgentKind, mode: CronMode) -> &'static [CronPermission] {
     match agent {
         AgentKind::Agy => &[
             CronPermission::Standard,
@@ -27,6 +27,14 @@ pub fn permission_options(agent: AgentKind) -> &'static [CronPermission] {
             CronPermission::Plan,
             CronPermission::DontAsk,
         ],
+        AgentKind::Opencode => match mode {
+            CronMode::Background => &[
+                CronPermission::Standard,
+                CronPermission::Auto,
+                CronPermission::Plan,
+            ],
+            CronMode::PersistentPane => &[CronPermission::Standard, CronPermission::Auto],
+        },
     }
 }
 
@@ -51,8 +59,13 @@ pub const EFFORT_LEVELS: &[Option<&str>] = &[
     Some("max"),
 ];
 
-/// Output formats accepted by both `agy --output-format` and `claude --output-format` (`-p` mode).
-pub const OUTPUT_FORMATS: &[Option<&str>] = &[None, Some("json"), Some("stream-json")];
+/// Output formats `agent` accepts in background jobs.
+pub fn output_formats(agent: AgentKind) -> &'static [Option<&'static str>] {
+    match agent {
+        AgentKind::Claude | AgentKind::Agy => &[None, Some("json"), Some("stream-json")],
+        AgentKind::Opencode => &[None, Some("json")],
+    }
+}
 
 /// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS` in `zone_name` (falling back to UTC).
 pub fn format_datetime(unix_secs: u64, zone_name: &str) -> String {
