@@ -70,6 +70,9 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     if asks_permission && offers_yes {
         return AgentStatus::WaitingApproval;
     }
+    if has_interactive_choice_prompt(screen) {
+        return AgentStatus::WaitingApproval;
+    }
     if text.contains("esc to interrupt")
         || text.contains("esc to cancel")
         || has_active_spinner(screen)
@@ -77,6 +80,50 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         return AgentStatus::Working;
     }
     AgentStatus::Idle
+}
+
+/// Detects an interactive option picker or question prompt near the bottom of the screen
+/// (e.g. Claude Code's `AskUserQuestion` or `agy`'s `ask_question` UI), where the agent
+/// is blocked waiting for the user to choose an option or submit an answer.
+fn has_interactive_choice_prompt(screen: &[String]) -> bool {
+    let bottom: Vec<String> = screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .map(|l| l.to_lowercase())
+        .collect();
+    if bottom.is_empty() {
+        return false;
+    }
+    let footer_hint = bottom.iter().any(|l| {
+        l.contains("enter to select")
+            || l.contains("enter to confirm")
+            || l.contains("enter to submit")
+            || l.contains("space to select")
+            || l.contains("space to toggle")
+            || l.contains("↑/↓ to navigate")
+            || l.contains("up/down to navigate")
+            || l.contains("arrow keys to navigate")
+            || l.contains("tab/arrow keys")
+            || l.contains("submit answers")
+    });
+    if footer_hint {
+        return true;
+    }
+    let has_numbered_cursor = bottom.iter().any(|l| {
+        let t = l.trim_start();
+        (t.starts_with("❯ ") || t.starts_with("> "))
+            && t.chars().nth(2).is_some_and(|c| c.is_ascii_digit())
+    });
+    let has_nav_or_cancel = bottom.iter().any(|l| {
+        l.contains("to navigate")
+            || l.contains("esc to cancel")
+            || l.contains("select an option")
+            || l.contains("choose an option")
+            || (l.contains("other") && l.contains("type"))
+    });
+    has_numbered_cursor && has_nav_or_cancel
 }
 
 /// Detects an active Braille spinner line (used by `agy` while thinking/running tools)
@@ -1061,6 +1108,39 @@ mod tests {
         assert_eq!(
             classify(&screen("Do you want to know more?")),
             AgentStatus::Idle
+        );
+        // Interactive option picker (e.g. Claude AskUserQuestion / agy ask_question).
+        assert_eq!(
+            classify(&screen(
+                "Which approach do you prefer?\n❯ 1. Keep current protocol\n  2. Add new enum variant\n  3. Type something.\nEnter to select · ↑/↓ to navigate · Esc to cancel"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        assert_eq!(
+            classify(&screen(
+                "Select features to enable:\n> [x] Caching\n  [ ] Logging\nSpace to toggle · Enter to confirm"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        assert_eq!(
+            classify(&screen(
+                "Pick a target:\n> 1. Debug\n  2. Release\nEsc to cancel"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        // Numbered cursor menu with a custom "Other (type ...)" option and no footer.
+        assert_eq!(
+            classify(&screen(
+                "Choose a branch strategy:\n❯ 1. Direct to main\n  2. Feature branch\n  3. Other (type your own)"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        // Ready-to-submit multi-question summary.
+        assert_eq!(
+            classify(&screen(
+                "Ready to submit your answers?\n❯ 1. Submit answers\n  2. Cancel"
+            )),
+            AgentStatus::WaitingApproval
         );
     }
 
