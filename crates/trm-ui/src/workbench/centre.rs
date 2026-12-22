@@ -541,7 +541,10 @@ impl CentrePanel {
             .children(wt_picker)
             .children(sep)
             .child(launcher("claude", Some(vec!["claude".to_owned()])))
-            .child(launcher("agy", Some(vec!["agy".to_owned()])))
+            .child(launcher(
+                "agy",
+                Some(vec!["agy".to_owned(), "--mode".to_owned(), "auto".to_owned()]),
+            ))
             .child(launcher("shell", None))
     }
 

@@ -210,16 +210,6 @@ fn effort_color(effort: &str) -> u32 {
     }
 }
 
-fn ctx_color(pct: u8) -> u32 {
-    if pct >= 80 {
-        0xe05252
-    } else if pct >= 50 {
-        0xe0b84c
-    } else {
-        0x4caf50
-    }
-}
-
 fn status_badge(color: u32) -> Div {
     div()
         .flex_none()
@@ -285,7 +275,7 @@ fn card_surface(cycle_mode: Option<&str>, is_focused: bool) -> CardSurface {
 }
 
 fn status_badges_row(sl: &AgentStatusLine) -> Option<Div> {
-    if sl.model.is_none() && sl.effort.is_none() && sl.context_pct.is_none() {
+    if sl.model.is_none() && sl.effort.is_none() {
         return None;
     }
 
@@ -316,10 +306,6 @@ fn status_badges_row(sl: &AgentStatusLine) -> Option<Div> {
                 )
                 .child(effort.clone()),
         );
-    }
-
-    if let Some(pct) = sl.context_pct {
-        row = row.child(status_badge(ctx_color(pct)).child(format!("{pct}%")));
     }
 
     Some(row)
