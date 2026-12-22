@@ -23,10 +23,11 @@ pub enum Action {
     ToggleFiles,
     ToggleGit,
     ToggleProcesses,
+    ToggleFullscreen,
 }
 
 impl Action {
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::Palette,
         Action::SplitRight,
         Action::SplitDown,
@@ -43,6 +44,7 @@ impl Action {
         Action::ToggleFiles,
         Action::ToggleGit,
         Action::ToggleProcesses,
+        Action::ToggleFullscreen,
     ];
 
     /// The name used in the keybindings file.
@@ -64,6 +66,7 @@ impl Action {
             Action::ToggleFiles => "toggle_files",
             Action::ToggleGit => "toggle_git",
             Action::ToggleProcesses => "toggle_processes",
+            Action::ToggleFullscreen => "toggle_fullscreen",
         }
     }
 
@@ -85,6 +88,7 @@ impl Action {
             Action::ToggleFiles => "Show or hide the file manager panel",
             Action::ToggleGit => "Show or hide the source control panel",
             Action::ToggleProcesses => "Show or hide the process control panel",
+            Action::ToggleFullscreen => "Toggle fullscreen",
         }
     }
 
@@ -106,6 +110,7 @@ impl Action {
             Action::ToggleFiles => "ctrl-shift-f",
             Action::ToggleGit => "ctrl-shift-g",
             Action::ToggleProcesses => "ctrl-shift-k",
+            Action::ToggleFullscreen => "f11",
         }
     }
 
@@ -147,7 +152,7 @@ impl Chord {
                 other => return Err(format!("unknown modifier {other:?}")),
             }
         }
-        if !(chord.control || chord.alt) {
+        if !(chord.control || chord.alt || is_function_key(&chord.name)) {
             return Err("it needs ctrl or alt, or it would steal normal typing".to_owned());
         }
         Ok(chord)
@@ -177,6 +182,12 @@ impl Chord {
         parts.push(key);
         parts.join("+")
     }
+}
+
+fn is_function_key(name: &str) -> bool {
+    name.strip_prefix('f')
+        .and_then(|digits| digits.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
 }
 
 #[derive(Debug, Clone)]
@@ -372,5 +383,26 @@ mod tests {
             Chord::parse("ctrl-shift-d").map(|c| c.describe()),
             Ok("Ctrl+Shift+D".to_owned())
         );
+        assert_eq!(
+            Chord::parse("f11").map(|c| c.describe()),
+            Ok("F11".to_owned())
+        );
+        assert!(Chord::parse("f0").is_err());
+        assert!(Chord::parse("f25").is_err());
+        assert!(Chord::parse("f").is_err());
+    }
+
+    #[test]
+    fn toggle_fullscreen_defaults_to_f11_and_can_be_disabled() {
+        let defaults = Keymap::defaults();
+        assert_eq!(
+            defaults.lookup("f11", false, false, false),
+            Some(Action::ToggleFullscreen)
+        );
+        assert_eq!(defaults.lookup("f11", false, false, true), None);
+
+        let (disabled, problems) = Keymap::with_overrides("toggle_fullscreen = \"\"");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(disabled.lookup("f11", false, false, false), None);
     }
 }

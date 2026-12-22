@@ -184,6 +184,16 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let handle = Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS);
+        Self::new_with_handle(handle, keymap, keymap_problems, window, cx)
+    }
+
+    fn new_with_handle(
+        handle: Handle,
+        keymap: Keymap,
+        keymap_problems: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
 
         // Wake GPUI immediately when the daemon thread mutates the model (zero polling) and
         // notify only the cached panel(s) whose data actually changed.
@@ -240,12 +250,13 @@ impl TerminalView {
         // Shortcuts are matched before GPUI sees the key: Tab never reaches `on_key_down`
         // because GPUI consumes it for focus traversal. Forward Tab and cursor arrows
         // directly to the shell when the terminal owns focus and no overlay/menu is open.
+        let own_window = window.window_handle();
         let view = cx.entity();
         let tab_handle = handle.clone();
         let tab_focus = focus.clone();
         let menu_centre = workbench.centre.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if !(tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
+            if window.window_handle() != own_window {
                 return;
             }
             let keystroke = &event.keystroke;
@@ -259,6 +270,15 @@ impl TerminalView {
                 modifiers.alt,
                 modifiers.shift,
             );
+            // ToggleFullscreen works anywhere in the window (terminal, side panels, overlays).
+            if bound == Some(Action::ToggleFullscreen) {
+                view.update(cx, |this, cx| this.run(Action::ToggleFullscreen, window, cx));
+                cx.stop_propagation();
+                return;
+            }
+            if !(tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
+                return;
+            }
             // While the palette is open it owns the keyboard; only its own shortcut works.
             let palette_open = view.read(cx).palette.is_some();
             // So does the question before closing a tab, which no shortcut may skip.
@@ -390,6 +410,7 @@ impl TerminalView {
                 window,
                 cx,
             ),
+            Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Palette => {
                 self.palette = if self.palette.is_some() {
                     None
@@ -1565,5 +1586,66 @@ fn blend(foreground: Rgb, background: Rgb, coverage: u8) -> Rgb {
         r: mix(foreground.r, background.r),
         g: mix(foreground.g, background.g),
         b: mix(foreground.b, background.b),
+    }
+}
+
+#[cfg(test)]
+mod gpui_tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn f11_toggles_fullscreen_across_panels_without_stealing_modified_f11(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+        });
+
+        let (view, window_cx) = cx.add_window_view(|window, cx| {
+            TerminalView::new_with_handle(
+                Handle::disconnected_for_test(),
+                Keymap::defaults(),
+                Vec::new(),
+                window,
+                cx,
+            )
+        });
+        window_cx.run_until_parked();
+
+        window_cx.update(|window, _| {
+            assert!(!window.is_fullscreen());
+        });
+
+        window_cx.simulate_keystrokes("f11");
+        window_cx.update(|window, _| {
+            assert!(window.is_fullscreen());
+        });
+
+        // Pressing F11 while focus is in a side panel still toggles fullscreen.
+        window_cx.update(|window, cx| {
+            view.read(cx)
+                .workbench
+                .projects
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        window_cx.simulate_keystrokes("f11");
+        window_cx.update(|window, _| {
+            assert!(!window.is_fullscreen());
+        });
+
+        // Modified F11 (e.g. Shift+F11) must not trigger ToggleFullscreen.
+        window_cx.simulate_keystrokes("shift-f11");
+        window_cx.update(|window, _| {
+            assert!(!window.is_fullscreen());
+        });
     }
 }
