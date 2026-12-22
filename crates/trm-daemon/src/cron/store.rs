@@ -1,8 +1,10 @@
 //! Persistence of scheduled jobs and their run history.
 
-use rusqlite::{OptionalExtension, params};
-use trm_proto::{CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, CronRunStatus};
-use trm_proto::{ProjectId, SessionId, TabId};
+use rusqlite::{OptionalExtension, params, types::FromSqlError};
+use trm_proto::{
+    CronCommand, CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, CronRunStatus,
+    ProjectId, SessionId, TabId,
+};
 
 use crate::{
     error::StoreError,
@@ -47,12 +49,15 @@ fn status_of(code: i64) -> CronRunStatus {
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobInfo> {
+    let raw_command: Vec<u8> = row.get(4)?;
+    let command: CronCommand = postcard::from_bytes(&raw_command)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Blob, Box::new(FromSqlError::Other(Box::new(e)))))?;
     Ok(CronJobInfo {
         id: CronJobId(uid(row, 0)?),
         project: row.get::<_, Option<i64>>(1)?.map(|id| ProjectId(row_id(id))),
         name: row.get(2)?,
         schedule: row.get(3)?,
-        command: row.get(4)?,
+        command,
         mode: mode_of(row.get(5)?),
         enabled: row.get::<_, i64>(6)? != 0,
         next_run: row.get::<_, Option<i64>>(7)?.map(row_id),
@@ -81,9 +86,20 @@ pub struct NewJob<'a> {
     pub project: Option<ProjectId>,
     pub name: &'a str,
     pub schedule: &'a str,
-    pub command: &'a str,
+    pub command: &'a CronCommand,
     pub mode: CronMode,
     pub next_run: u64,
+}
+
+/// Final outcome recorded for a finished cron run.
+pub struct FinishRun<'a> {
+    pub run: CronRunId,
+    pub finished: u64,
+    pub status: CronRunStatus,
+    pub exit_code: Option<i32>,
+    pub summary: &'a str,
+    pub pane: Option<SessionId>,
+    pub artifact_count: u32,
 }
 
 impl Store {
@@ -96,6 +112,7 @@ impl Store {
         {
             return Err(StoreError::UnknownProject(project));
         }
+        let encoded_command = postcard::to_allocvec(job.command)?;
         let conn = self.conn();
         conn.execute(
             "INSERT INTO cron_jobs (project_id, name, schedule, command, mode, enabled, next_run)
@@ -104,7 +121,7 @@ impl Store {
                 job.project.map(|p| sql(p.0)),
                 job.name,
                 job.schedule,
-                job.command,
+                encoded_command,
                 mode_code(job.mode),
                 sql(job.next_run)
             ],
@@ -114,7 +131,7 @@ impl Store {
             project: job.project,
             name: job.name.to_owned(),
             schedule: job.schedule.to_owned(),
-            command: job.command.to_owned(),
+            command: job.command.clone(),
             mode: job.mode,
             enabled: true,
             next_run: Some(job.next_run),
@@ -126,7 +143,7 @@ impl Store {
         id: CronJobId,
         name: &str,
         schedule: &str,
-        command: &str,
+        command: &CronCommand,
         mode: CronMode,
         next_run: u64,
     ) -> Result<CronJobInfo, StoreError> {
@@ -134,6 +151,7 @@ impl Store {
         if existing.project.is_none() && mode == CronMode::PersistentPane {
             return Err(StoreError::GlobalCronCannotUsePane);
         }
+        let encoded_command = postcard::to_allocvec(command)?;
         let next_run_sql = existing.enabled.then_some(sql(next_run));
         self.conn().execute(
             "UPDATE cron_jobs
@@ -142,7 +160,7 @@ impl Store {
             params![
                 name,
                 schedule,
-                command,
+                encoded_command,
                 mode_code(mode),
                 next_run_sql,
                 sql(id.0)
@@ -253,28 +271,19 @@ impl Store {
         Ok(CronRunId(row_id(conn.last_insert_rowid())))
     }
 
-    pub fn finish_cron_run(
-        &self,
-        run: CronRunId,
-        finished: u64,
-        status: CronRunStatus,
-        exit_code: Option<i32>,
-        summary: &str,
-        pane: Option<SessionId>,
-        artifact_count: u32,
-    ) -> Result<(), StoreError> {
+    pub fn finish_cron_run(&self, outcome: FinishRun<'_>) -> Result<(), StoreError> {
         self.conn().execute(
             "UPDATE cron_runs
              SET finished = ?1, status = ?2, exit_code = ?3, summary = ?4, pane_id = ?5, artifact_count = ?6
              WHERE id = ?7",
             params![
-                sql(finished),
-                status_code(status),
-                exit_code,
-                summary,
-                pane.map(|p| sql(p.0)),
-                i64::from(artifact_count),
-                sql(run.0)
+                sql(outcome.finished),
+                status_code(outcome.status),
+                outcome.exit_code,
+                outcome.summary,
+                outcome.pane.map(|p| sql(p.0)),
+                i64::from(outcome.artifact_count),
+                sql(outcome.run.0)
             ],
         )?;
         Ok(())
@@ -371,11 +380,12 @@ mod tests {
 
     fn job(store: &Store, next_run: u64) -> Result<CronJobInfo, StoreError> {
         let project = store.create_project("p", "/tmp")?;
+        let command = CronCommand::shell("true");
         store.create_cron_job(&NewJob {
             project: Some(project.id),
             name: "nightly",
             schedule: "every 1h",
-            command: "true",
+            command: &command,
             mode: CronMode::Background,
             next_run,
         })
@@ -402,7 +412,15 @@ mod tests {
         let store = Store::in_memory()?;
         let job = job(&store, 0)?;
         let first = store.start_cron_run(job.id, 10, CronRunStatus::Running, "")?;
-        store.finish_cron_run(first, 12, CronRunStatus::Succeeded, Some(0), "ok", None, 0)?;
+        store.finish_cron_run(FinishRun {
+            run: first,
+            finished: 12,
+            status: CronRunStatus::Succeeded,
+            exit_code: Some(0),
+            summary: "ok",
+            pane: None,
+            artifact_count: 0,
+        })?;
         store.start_cron_run(job.id, 20, CronRunStatus::Skipped, "missed")?;
         let runs = store.cron_runs(Some(job.id), 10)?;
         assert_eq!(runs.len(), 2);

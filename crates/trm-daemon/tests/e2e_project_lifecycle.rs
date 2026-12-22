@@ -12,8 +12,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronMode, PROTOCOL_VERSION, Placement, ProtocolError, ServerMessage,
-    WorkbenchScope, read_frame, write_frame,
+    ClientMessage, CronCommand, CronMode, PROTOCOL_VERSION, Placement, ProtocolError,
+    ServerMessage, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -126,7 +126,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         name: Some("agent".to_owned()),
         cols: 80,
         rows: 24,
-        placement: Placement::Bottom,
+        placement: Placement::ColumnsEqual,
         command: Some(vec!["sleep".to_owned(), "60".to_owned()]),
         cwd: None,
     })? {
@@ -150,7 +150,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         project: Some(project.id),
         name: "tick".to_owned(),
         schedule: "every 5s".to_owned(),
-        command: "true".to_owned(),
+        command: CronCommand::shell("true"),
         mode: CronMode::Background,
     })? {
         ServerMessage::CronJobCreated { job } => job,
@@ -160,7 +160,7 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
         project: Some(project.id),
         name: "off".to_owned(),
         schedule: "every 5s".to_owned(),
-        command: "true".to_owned(),
+        command: CronCommand::shell("true"),
         mode: CronMode::Background,
     })? {
         ServerMessage::CronJobCreated { job } => job,
@@ -169,10 +169,6 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
     fx.call(&ClientMessage::SetCronEnabled {
         job: job_disabled.id,
         enabled: false,
-    })?;
-    fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Project(project.id),
-        json: Some(r#"{"version":1}"#.to_owned()),
     })?;
 
     // Close project: kills processes, hides project, keeps folder & rows.

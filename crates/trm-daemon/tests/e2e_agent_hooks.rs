@@ -201,7 +201,7 @@ time.sleep(0.15)
         name: None,
         cols: 80,
         rows: 24,
-        placement: Placement::Bottom,
+        placement: Placement::ColumnsEqual,
         command: Some(vec!["claude".to_owned()]),
         cwd: None,
     })? {
@@ -340,7 +340,7 @@ time.sleep(0.3)
         name: None,
         cols: 100,
         rows: 30,
-        placement: Placement::Bottom,
+        placement: Placement::ColumnsEqual,
         command: Some(vec!["agy".to_owned()]),
         cwd: None,
     })? {

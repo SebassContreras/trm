@@ -13,8 +13,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo, ProcessInfo,
-    ProcessState, ProjectId, ServerMessage, SessionId, TabId, read_frame, write_frame,
+    ClientMessage, CronCommand, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo,
+    ProcessInfo, ProcessState, ProjectId, ServerMessage, SessionId, TabId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -319,7 +319,7 @@ fn killing_a_background_cron_run_stops_detached_children_and_marks_failed() -> T
         project: Some(proj),
         name: "long-job".to_owned(),
         schedule: "every 1s".to_owned(),
-        command,
+        command: CronCommand::shell(command),
         mode: CronMode::Background,
     })? {
         ServerMessage::CronJobCreated { job } => job,

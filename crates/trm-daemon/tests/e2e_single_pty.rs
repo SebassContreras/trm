@@ -13,8 +13,8 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, FrameError, MAX_PTY_CHUNK, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    SessionId, read_frame, write_frame,
+    ClientMessage, FrameError, MAX_PTY_CHUNK, PROTOCOL_VERSION, Placement, ProtocolError,
+    ServerMessage, SessionId, TabId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -129,11 +129,50 @@ impl Client {
         }
     }
 
-    fn create_session(&mut self, cols: u16, rows: u16) -> Result<SessionId, Box<dyn Error>> {
-        self.send(&ClientMessage::CreateSession { cols, rows })?;
+    fn ensure_tab(&mut self) -> Result<TabId, Box<dyn Error>> {
+        self.send(&ClientMessage::ListTabs)?;
+        let tabs = loop {
+            match self.next_message()? {
+                ServerMessage::Tabs { tabs } => break tabs,
+                ServerMessage::PtyOutput { .. } => {}
+                other => return Err(format!("expected Tabs, got {other:?}").into()),
+            }
+        };
+        if let Some(tab) = tabs.first() {
+            return Ok(tab.id);
+        }
+        self.send(&ClientMessage::CreateProject {
+            name: "test".to_owned(),
+            root: "/tmp".to_owned(),
+        })?;
+        let project = match self.next_message()? {
+            ServerMessage::ProjectCreated { project } => project.id,
+            other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
+        };
+        self.send(&ClientMessage::CreateTab {
+            project,
+            title: "main".to_owned(),
+        })?;
         match self.next_message()? {
-            ServerMessage::SessionCreated { session } => Ok(session),
-            other => Err(format!("expected SessionCreated, got {other:?}").into()),
+            ServerMessage::TabCreated { tab } => Ok(tab.id),
+            other => Err(format!("expected TabCreated, got {other:?}").into()),
+        }
+    }
+
+    fn create_session(&mut self, cols: u16, rows: u16) -> Result<SessionId, Box<dyn Error>> {
+        let tab = self.ensure_tab()?;
+        self.send(&ClientMessage::CreatePane {
+            tab,
+            name: None,
+            cols,
+            rows,
+            placement: Placement::Beside,
+            command: None,
+            cwd: None,
+        })?;
+        match self.next_message()? {
+            ServerMessage::PaneCreated { pane, .. } => Ok(pane.id),
+            other => Err(format!("expected PaneCreated, got {other:?}").into()),
         }
     }
 
@@ -369,7 +408,16 @@ fn invalid_requests_get_typed_errors_and_keep_the_connection_usable() -> TestRes
         })
     );
 
-    client.send(&ClientMessage::CreateSession { cols: 0, rows: 24 })?;
+    let tab = client.ensure_tab()?;
+    client.send(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 0,
+        rows: 24,
+        placement: Placement::Beside,
+        command: None,
+        cwd: None,
+    })?;
     assert_eq!(
         client.next_message()?,
         ServerMessage::Error(ProtocolError::InvalidSize { cols: 0, rows: 24 })

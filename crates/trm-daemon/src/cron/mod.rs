@@ -32,7 +32,7 @@ use trm_proto::{
     MAX_FS_READ, Placement, ProjectId, ProtocolError, SessionId,
 };
 
-pub use store::NewJob;
+pub use store::{FinishRun, NewJob};
 
 use crate::{
     error::StoreError,
@@ -246,8 +246,6 @@ pub fn start(sessions: &Arc<Sessions>, runs_root: PathBuf) -> Result<Arc<CronReg
         )?;
         advance(sessions, &job, now)?;
     }
-    // Daily jobs are read in the configured zone; this also fixes any stored before it existed.
-    reschedule_daily(sessions)?;
     let registry = Arc::new(CronRegistry::default());
     let _ = registry.runs_root.set(runs_root.clone());
     let scheduler = Arc::new(Scheduler {
@@ -398,7 +396,15 @@ impl Scheduler {
                         None,
                     ),
                 };
-                store.finish_cron_run(run, unix_now(), status, None, &summary, pane, 0)?;
+                store.finish_cron_run(FinishRun {
+                    run,
+                    finished: unix_now(),
+                    status,
+                    exit_code: None,
+                    summary: &summary,
+                    pane,
+                    artifact_count: 0,
+                })?;
                 Ok((run, pane))
             }
         }
@@ -433,14 +439,12 @@ impl Scheduler {
     ///
     /// Direct `claude`/`agy` commands are launched interactively as the pane's own process
     /// (preserving all flags and getting trm's inline `--settings` hooks/statusline).
-    /// Print-mode flags (`-p`, `--print`, `--prompt`) are converted to interactive form
-    /// (positional prompt for `claude`, `--prompt-interactive` for `agy`).
     /// Shell commands and compound pipelines open a login shell and type the command in.
     fn open_pane(&self, job: &CronJobInfo) -> Result<SessionId, ProtocolError> {
         let project = job.project.ok_or(ProtocolError::GlobalCronCannotUsePane)?;
         let store = self.sessions.store();
         let tab = store.create_tab(project, &job.name)?;
-        if let Some(argv) = interactive_agent_argv(&job.command) {
+        if let Some(argv) = job.command.agent_argv(CronMode::PersistentPane) {
             let (_session, pane) = self.sessions.spawn_detached_pane(NewPane {
                 tab: tab.id,
                 name: Some(&job.name),
@@ -462,7 +466,8 @@ impl Scheduler {
                 cwd: None,
             })?;
             // The tty holds the input until the shell is ready to read it.
-            session.write_input(format!("{}\n", job.command).as_bytes())?;
+            let line = job.command.to_shell_line(CronMode::PersistentPane);
+            session.write_input(format!("{line}\n").as_bytes())?;
             Ok(pane.id)
         }
     }
@@ -488,8 +493,9 @@ impl Scheduler {
                 None
             }
         };
+        let shell_line = job.command.to_shell_line(CronMode::Background);
         let result = execute(
-            &job.command,
+            &shell_line,
             root.as_deref(),
             Some((run, job.project, &self.registry)),
             workspace.as_ref().map(|ws| (job.id, run, ws)),
@@ -501,15 +507,15 @@ impl Scheduler {
             Ok(done) => (done.status, done.exit_code, done.summary),
             Err(e) => (CronRunStatus::Failed, None, format!("could not run: {e}")),
         };
-        if let Err(e) = self.sessions.store().finish_cron_run(
+        if let Err(e) = self.sessions.store().finish_cron_run(FinishRun {
             run,
-            unix_now(),
+            finished: unix_now(),
             status,
             exit_code,
-            &summary,
-            None,
+            summary: &summary,
+            pane: None,
             artifact_count,
-        ) {
+        }) {
             eprintln!("trm-daemon: cannot record the result of cron run {run:?}: {e}");
         }
         if let Ok(expired) = self
@@ -891,148 +897,9 @@ fn keep_tail(mut source: impl Read, tail: &Mutex<Vec<u8>>, mut log: Option<File>
     }
 }
 
-/// Splits a simple POSIX-quoted command into words. Returns `None` on unbalanced quotes
-/// or unquoted shell control operators (`&&`, `||`, `;`, `|`, `<`, `>`, `$`, `` ` ``).
-fn split_simple_command(input: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            ' ' | '\t' | '\n' if in_word => {
-                words.push(std::mem::take(&mut current));
-                in_word = false;
-            }
-            ' ' | '\t' | '\n' => {}
-            ';' | '|' | '&' | '<' | '>' | '$' | '`' => return None,
-            '\'' => {
-                in_word = true;
-                let mut closed = false;
-                for ch in chars.by_ref() {
-                    if ch == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    current.push(ch);
-                }
-                if !closed {
-                    return None;
-                }
-            }
-            '"' => {
-                in_word = true;
-                let mut closed = false;
-                while let Some(ch) = chars.next() {
-                    match ch {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '\\' => {
-                            if let Some(escaped) = chars.next() {
-                                current.push(escaped);
-                            }
-                        }
-                        other => current.push(other),
-                    }
-                }
-                if !closed {
-                    return None;
-                }
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
-            other => {
-                in_word = true;
-                current.push(other);
-            }
-        }
-    }
-    if in_word {
-        words.push(current);
-    }
-    Some(words)
-}
-
-/// If `command` directly invokes `claude` or `agy`, returns argv suited for an interactive
-/// persistent pane (preserving all flags and converting print-mode `-p`/`--print`/`--prompt`
-/// into positional prompt for `claude` or `--prompt-interactive` for `agy`).
-fn interactive_agent_argv(command: &str) -> Option<Vec<String>> {
-    let words = split_simple_command(command.trim())?;
-    let program = words.first()?.rsplit('/').next().unwrap_or(&words[0]);
-    let is_claude = program == "claude";
-    let is_agy = program == "agy";
-    if !is_claude && !is_agy {
-        return None;
-    }
-
-    let mut out = vec![words[0].clone()];
-    let mut prompt = None;
-    let mut i = 1;
-    while i < words.len() {
-        let token = &words[i];
-        if matches!(token.as_str(), "-p" | "--print" | "--prompt") && i + 1 < words.len() {
-            if is_claude {
-                prompt = Some(words[i + 1].clone());
-            } else {
-                out.push("--prompt-interactive".to_owned());
-                out.push(words[i + 1].clone());
-            }
-            i += 2;
-        } else {
-            out.push(token.clone());
-            i += 1;
-        }
-    }
-    if let Some(p) = prompt {
-        out.push(p);
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn interactive_agent_argv_preserves_flags_and_switches_print_to_interactive() {
-        assert_eq!(
-            interactive_agent_argv(
-                "claude --model sonnet --effort high --permission-mode acceptEdits -p 'review PRs'"
-            ),
-            Some(vec![
-                "claude".to_owned(),
-                "--model".to_owned(),
-                "sonnet".to_owned(),
-                "--effort".to_owned(),
-                "high".to_owned(),
-                "--permission-mode".to_owned(),
-                "acceptEdits".to_owned(),
-                "review PRs".to_owned(),
-            ])
-        );
-        assert_eq!(
-            interactive_agent_argv(
-                "agy --model gemini-4-neon-high --dangerously-skip-permissions -p 'check logs'"
-            ),
-            Some(vec![
-                "agy".to_owned(),
-                "--model".to_owned(),
-                "gemini-4-neon-high".to_owned(),
-                "--dangerously-skip-permissions".to_owned(),
-                "--prompt-interactive".to_owned(),
-                "check logs".to_owned(),
-            ])
-        );
-        assert_eq!(interactive_agent_argv("echo hi"), None);
-        assert_eq!(interactive_agent_argv("sudo agy -p hi"), None);
-        assert_eq!(interactive_agent_argv("claude -p hi && echo done"), None);
-    }
 
     #[test]
     fn a_background_run_captures_both_streams_and_the_exit_code() -> std::io::Result<()> {

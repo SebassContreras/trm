@@ -184,7 +184,7 @@ fn eventually<T>(
 }
 
 #[test]
-fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResult {
+fn equal_column_launches_preserve_argv_and_remove_pane_on_exit() -> TestResult {
     let daemon = Daemon::start()?;
     let mut client = daemon.client()?;
     let root = daemon.dir.path().join("proj");
@@ -192,10 +192,10 @@ fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResu
     let proj = client.create_project("proj", &root)?;
     let tab = client.create_tab(proj, "main")?;
 
-    let (top, _) = client.create_pane(tab, Placement::Beside, None)?;
-    let (first_bot, tab_info) = client.create_pane(
+    let (first, _) = client.create_pane(tab, Placement::ColumnsEqual, None)?;
+    let (second, tab_info) = client.create_pane(
         tab,
-        Placement::Bottom,
+        Placement::ColumnsEqual,
         Some(vec![
             "sh".to_owned(),
             "-c".to_owned(),
@@ -207,46 +207,46 @@ fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResu
     assert_eq!(
         tab_info.layout,
         Some(Layout::Split {
-            axis: SplitAxis::Vertical,
-            ratio: 650,
-            first: Box::new(Layout::Pane(top.id)),
-            second: Box::new(Layout::Pane(first_bot.id)),
+            axis: SplitAxis::Horizontal,
+            ratio: 500,
+            first: Box::new(Layout::Pane(first.id)),
+            second: Box::new(Layout::Pane(second.id)),
         })
     );
 
     eventually("argv output on screen", || {
-        let lines = client.read_screen(first_bot.id)?;
+        let lines = client.read_screen(second.id)?;
         Ok(lines
             .iter()
             .any(|l| l.contains("hello \"world\" $(uname)"))
             .then_some(()))
     })?;
 
-    let (second_bot, tab_info) = client.create_pane(
+    let (third, tab_info) = client.create_pane(
         tab,
-        Placement::Bottom,
+        Placement::ColumnsEqual,
         Some(vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]),
     )?;
     assert_eq!(
         tab_info.layout,
         Some(Layout::Split {
-            axis: SplitAxis::Vertical,
-            ratio: 650,
-            first: Box::new(Layout::Pane(top.id)),
+            axis: SplitAxis::Horizontal,
+            ratio: 333,
+            first: Box::new(Layout::Pane(first.id)),
             second: Box::new(Layout::Split {
                 axis: SplitAxis::Horizontal,
                 ratio: 500,
-                first: Box::new(Layout::Pane(first_bot.id)),
-                second: Box::new(Layout::Pane(second_bot.id)),
+                first: Box::new(Layout::Pane(second.id)),
+                second: Box::new(Layout::Pane(third.id)),
             }),
         })
     );
 
     // Exiting the command removes its pane automatically.
-    eventually("second_bot pane removed after exit", || {
+    eventually("third pane removed after exit", || {
         match client.call(&ClientMessage::ListPanes)? {
             ServerMessage::Panes { panes } => {
-                Ok(panes.iter().all(|p| p.id != second_bot.id).then_some(()))
+                Ok(panes.iter().all(|p| p.id != third.id).then_some(()))
             }
             _ => Ok(None),
         }
@@ -258,7 +258,7 @@ fn bottom_launches_share_row_preserve_argv_and_remove_pane_on_exit() -> TestResu
         name: None,
         cols: 80,
         rows: 24,
-        placement: Placement::Bottom,
+        placement: Placement::ColumnsEqual,
         command: Some(Vec::new()),
         cwd: None,
     })?;
@@ -289,7 +289,7 @@ fn unknown_command_emits_launch_failed_and_login_path_works() -> TestResult {
 
     let (ok_pane, _) = client.create_pane(
         tab,
-        Placement::Bottom,
+        Placement::ColumnsEqual,
         Some(vec!["my-login-tool".to_owned()]),
     )?;
     eventually("login PATH tool output", || {
@@ -299,7 +299,7 @@ fn unknown_command_emits_launch_failed_and_login_path_works() -> TestResult {
 
     let (bad_pane, _) = client.create_pane(
         tab,
-        Placement::Bottom,
+        Placement::ColumnsEqual,
         Some(vec!["definitely_no_such_trm_program_12345".to_owned()]),
     )?;
     let failed = client.read_until(|m| {

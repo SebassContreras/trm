@@ -349,7 +349,7 @@ mod tests {
             project: Some(ProjectId(1)),
             name: "nightly".to_owned(),
             schedule: "every 1h".to_owned(),
-            command: "true".to_owned(),
+            command: trm_proto::CronCommand::shell("true"),
             mode: CronMode::Background,
             enabled: true,
             next_run: Some(999),

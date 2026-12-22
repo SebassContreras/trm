@@ -344,14 +344,11 @@ impl TerminalView {
     }
 
     /// Notifies only the cached workbench panel(s) affected by `dirty`. On `PtyOutput`,
-    /// only `CentrePanel` is invalidated (plus `AgentsPanel` when an agent tail card is open),
-    /// leaving `TerminalView` and all other docked panels untouched.
+    /// only `CentrePanel` is invalidated, leaving `TerminalView` and all other docked panels
+    /// untouched.
     fn apply_dirty(&mut self, dirty: DirtyFlags, cx: &mut Context<Self>) {
         if dirty.contains(DirtyFlags::TERMINAL) {
             self.workbench.centre.update(cx, |_, cx| cx.notify());
-            if self.workbench.agents.read(cx).has_expanded() {
-                self.workbench.agents.update(cx, |_, cx| cx.notify());
-            }
         }
         if dirty.contains(DirtyFlags::PROJECTS) {
             self.workbench.projects.update(cx, |_, cx| cx.notify());
@@ -470,7 +467,6 @@ impl TerminalView {
                 if let Some(item) = list.get(palette.selected) {
                     match item.entry {
                         Entry::NewProject => palette.ask_for_project_folder(),
-                        Entry::NewCronJob => palette.ask_for_cron_job(),
                         Entry::SetTimezone => {
                             let current =
                                 self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
@@ -482,30 +478,6 @@ impl TerminalView {
                         }
                     }
                 }
-            }
-            ("enter", Mode::NewCronJob) => {
-                keep = false;
-                let project = self.handle.read(|m| m.active_project());
-                match (project, cron::parse_form(&palette.query)) {
-                    (Some(project), Ok(form)) => self.handle.cron_create(
-                        Some(project),
-                        form.name,
-                        form.schedule,
-                        form.command,
-                        form.mode,
-                    ),
-                    (None, _) => self
-                        .keymap_problems
-                        .push("open a project before scheduling a job".to_owned()),
-                    (_, Err(problem)) => self.keymap_problems.push(problem),
-                }
-                // Show the result where it will appear.
-                workbench::open_or_focus_panel(
-                    &self.workbench,
-                    workbench::catalogue::CRON_PROJECT_PANEL_NAME,
-                    window,
-                    cx,
-                );
             }
             ("enter", Mode::SetTimezone) => {
                 keep = false;
@@ -548,7 +520,31 @@ impl TerminalView {
                 workbench::open_or_focus_panel(&self.workbench, panel_name, window, cx);
             }
             Entry::SwitchProject(project) => self.handle.select_project(project),
-            Entry::NewProject | Entry::NewCronJob | Entry::SetTimezone => {}
+            Entry::NewCronJob => {
+                let project = self.handle.read(|m| m.active_project());
+                if let Some(project) = project {
+                    workbench::open_or_focus_panel(
+                        &self.workbench,
+                        workbench::catalogue::CRON_PROJECT_PANEL_NAME,
+                        window,
+                        cx,
+                    );
+                    self.workbench
+                        .cron_project
+                        .update(cx, |panel, cx| panel.open_new_job_form(Some(project), cx));
+                } else {
+                    workbench::open_or_focus_panel(
+                        &self.workbench,
+                        workbench::catalogue::CRON_GLOBAL_PANEL_NAME,
+                        window,
+                        cx,
+                    );
+                    self.workbench
+                        .cron_global
+                        .update(cx, |panel, cx| panel.open_new_job_form(None, cx));
+                }
+            }
+            Entry::NewProject | Entry::SetTimezone => {}
         }
     }
 
@@ -669,8 +665,7 @@ impl Render for TerminalView {
                 workbench::settings_panel::SettingsAction::ResetToDefault => {
                     self.pending_layout_save_json = None;
                     self.layout_save_task = None;
-                    self.handle
-                        .reset_workbench_layout(trm_proto::WorkbenchScope::Global);
+                    self.handle.reset_workbench_layout();
                     workbench::reset_to_default_layout(&self.workbench, window, cx);
                     self.handle
                         .set_notice("Reset workbench layout to default.".to_owned());
@@ -736,8 +731,7 @@ impl Render for TerminalView {
                             {
                                 *view.workbench.last_saved_layout_json.borrow_mut() =
                                     Some(json.clone());
-                                view.handle
-                                    .save_workbench_layout(trm_proto::WorkbenchScope::Global, json);
+                                view.handle.save_workbench_layout(json);
                             }
                         });
                     }));
@@ -1040,10 +1034,6 @@ impl TerminalView {
             Mode::NewProject => (
                 format!("Project folder (a WSL path): {}", palette.query),
                 Vec::new(),
-            ),
-            Mode::NewCronJob => (
-                format!("Job: {}", palette.query),
-                vec![(cron::FORM_HINT.to_owned(), None, false)],
             ),
             Mode::SetTimezone => (
                 format!("Time zone: {}", palette.query),

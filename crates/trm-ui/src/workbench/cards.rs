@@ -1,10 +1,6 @@
-//! Pure card model for the Agents dock panel: builds collapsible card data for
+//! Pure card model for the Agents dock panel: builds card data for
 //! the agents (`claude`, `agy`) running in the active tab only.
 
-use alacritty_terminal::{
-    grid::Dimensions as _,
-    index::{Column, Line, Point},
-};
 use trm_proto::{AgentKind, AgentStatus, AgentStatusLine, PaneGitInfo, SessionId};
 
 use crate::client::Model;
@@ -14,9 +10,6 @@ pub struct AgentCard {
     pub session: SessionId,
     pub agent: AgentKind,
     pub status: AgentStatus,
-    pub pane_name: String,
-    pub cwd: String,
-    pub tail_lines: Vec<String>,
     pub status_line: Option<AgentStatusLine>,
     /// Live daemon-computed git/worktree summary (independent of agent statusline hooks).
     pub git: Option<PaneGitInfo>,
@@ -40,41 +33,12 @@ fn urgency_rank(status: AgentStatus) -> u8 {
     }
 }
 
-/// Returns the last `limit` non-empty trimmed lines from a pane's terminal screen.
-fn screen_tail(pane: &crate::client::PaneView, limit: usize) -> Vec<String> {
-    let rows = pane.term.grid().screen_lines();
-    let cols = pane.term.grid().columns();
-    let mut lines = Vec::new();
-    for row in (0..rows).rev() {
-        let mut line = String::with_capacity(cols);
-        for col in 0..cols {
-            let cell = &pane.term.grid()[Point::new(Line(row as i32), Column(col))];
-            line.push(cell.c);
-        }
-        let trimmed = line.trim_end().to_owned();
-        if !trimmed.is_empty() {
-            lines.push(trimmed);
-            if lines.len() >= limit {
-                break;
-            }
-        }
-    }
-    lines.reverse();
-    lines
-}
-
 /// Builds the ordered list of agent cards for `model.active_tab` only.
 /// Plain shells (panes without an `agents` entry) are excluded.
 pub fn cards_for_tab(model: &Model) -> Vec<AgentCard> {
     let Some(tab) = model.active_tab_info() else {
         return Vec::new();
     };
-    let cwd = model
-        .projects
-        .iter()
-        .find(|p| p.id == tab.project)
-        .map(|p| p.root.clone())
-        .unwrap_or_default();
 
     let pane_ids: Vec<SessionId> = match &tab.layout {
         Some(layout) => layout.panes(),
@@ -90,14 +54,11 @@ pub fn cards_for_tab(model: &Model) -> Vec<AgentCard> {
         .into_iter()
         .filter_map(|session| {
             let (agent, status) = *model.agents.get(&session)?;
-            let pane = model.panes.get(&session)?;
+            model.panes.get(&session)?;
             Some(AgentCard {
                 session,
                 agent,
                 status,
-                pane_name: pane.info.name.clone(),
-                cwd: cwd.clone(),
-                tail_lines: screen_tail(pane, 4),
                 status_line: model.status_lines.get(&session).cloned(),
                 git: model.pane_git.get(&session).cloned(),
             })

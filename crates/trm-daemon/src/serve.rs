@@ -15,9 +15,9 @@ use std::{
 };
 
 use trm_proto::{
-    AgentKind, ClientMessage, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN, PROTOCOL_VERSION, PaneInfo,
-    Placement, ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo, read_frame,
-    write_frame,
+    AgentKind, ClientMessage, CronCommand, FrameError, MAX_CRON_RUNS, MAX_NAME_LEN,
+    PROTOCOL_VERSION, PaneInfo, ProjectId, ProtocolError, ServerMessage, SessionId, TabInfo,
+    read_frame, write_frame,
 };
 
 use crate::{
@@ -30,9 +30,6 @@ use crate::{
     session::{NewPane, Session, Sessions},
     storage::Store,
 };
-
-/// Longest command line a cron job may hold.
-const MAX_COMMAND_LEN: usize = 4096;
 
 /// Messages queued per connection before producers (PTY pumps) must wait for the client.
 const OUTBOUND_QUEUE: usize = 64;
@@ -152,13 +149,15 @@ fn handle_connection(
     let mut watches = files::Watches::default();
     let served = serve_requests(
         BufReader::new(stream),
-        sessions,
-        cron,
-        connection,
-        &queue,
-        &slow_tx,
-        &mut attached,
-        &mut watches,
+        ConnCtx {
+            sessions,
+            cron,
+            connection,
+            queue: &queue,
+            slow_tx: &slow_tx,
+            attached: &mut attached,
+            watches: &mut watches,
+        },
     );
 
     // Sessions outlive their clients: just stop delivering to this connection.
@@ -280,16 +279,29 @@ fn send(queue: &SyncSender<ServerMessage>, message: ServerMessage) -> Result<(),
     queue.send(message).map_err(|_| ConnectionError::ClientGone)
 }
 
+struct ConnCtx<'a> {
+    sessions: &'a Arc<Sessions>,
+    cron: &'a Arc<cron::CronRegistry>,
+    connection: u64,
+    queue: &'a SyncSender<ServerMessage>,
+    slow_tx: &'a SyncSender<SlowRpc>,
+    attached: &'a mut Vec<Arc<Session>>,
+    watches: &'a mut files::Watches,
+}
+
 fn serve_requests(
     mut reader: BufReader<UnixStream>,
-    sessions: &Arc<Sessions>,
-    cron: &Arc<cron::CronRegistry>,
-    connection: u64,
-    queue: &SyncSender<ServerMessage>,
-    slow_tx: &SyncSender<SlowRpc>,
-    attached: &mut Vec<Arc<Session>>,
-    watches: &mut files::Watches,
+    ctx: ConnCtx<'_>,
 ) -> Result<(), ConnectionError> {
+    let ConnCtx {
+        sessions,
+        cron,
+        connection,
+        queue,
+        slow_tx,
+        attached,
+        watches,
+    } = ctx;
     match read_frame::<ClientMessage, _>(&mut reader)? {
         None => return Ok(()),
         Some(ClientMessage::Hello { version }) if version == PROTOCOL_VERSION => send(
@@ -322,32 +334,6 @@ fn serve_requests(
                     queue,
                     ServerMessage::Error(ProtocolError::UnexpectedMessage),
                 )?;
-            }
-            ClientMessage::ListSessions => send(
-                queue,
-                ServerMessage::Sessions {
-                    sessions: sessions.ids(),
-                },
-            )?,
-            ClientMessage::CreateSession { cols, rows } => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-                match sessions.store().default_tab(&home) {
-                    Ok(tab) => {
-                        let request = NewPane {
-                            tab,
-                            name: None,
-                            cols,
-                            rows,
-                            placement: Placement::Beside,
-                            command: None,
-                            cwd: None,
-                        };
-                        start_pane(sessions, request, connection, queue, attached, |pane, _| {
-                            ServerMessage::SessionCreated { session: pane.id }
-                        })?;
-                    }
-                    Err(e) => send(queue, ServerMessage::Error(e.into()))?,
-                }
             }
             ClientMessage::CreatePane {
                 tab,
@@ -483,11 +469,11 @@ fn serve_requests(
                     reason: "background request queue is full".to_owned(),
                 },
             )?,
-            ClientMessage::GetWorkbenchLayout { scope } => {
-                reply(queue, get_workbench_layout(sessions, scope))?;
+            ClientMessage::GetWorkbenchLayout => {
+                reply(queue, get_workbench_layout(sessions))?;
             }
-            ClientMessage::SetWorkbenchLayout { scope, json } => {
-                reply(queue, set_workbench_layout(sessions, scope, json))?;
+            ClientMessage::SetWorkbenchLayout { json } => {
+                reply(queue, set_workbench_layout(sessions, json))?;
             }
             ClientMessage::SaveTemplate {
                 scope,
@@ -941,11 +927,10 @@ fn git_dir_for(
     Ok(root)
 }
 
-fn check_command(command: &str) -> Result<(), ProtocolError> {
-    if command.trim().is_empty() || command.len() > MAX_COMMAND_LEN || command.contains('\0') {
-        return Err(ProtocolError::InvalidName);
-    }
-    Ok(())
+fn check_command(command: &CronCommand) -> Result<(), ProtocolError> {
+    command
+        .validate()
+        .map_err(|reason| ProtocolError::InvalidCommand { reason })
 }
 
 /// Enabling schedules the next run from now; disabling clears it.
@@ -1043,36 +1028,17 @@ fn resolve_linux_to_windows_path(linux_path: &Path) -> Result<String, ProtocolEr
     Ok(translated)
 }
 
-fn workbench_setting_key(
-    sessions: &Sessions,
-    scope: trm_proto::WorkbenchScope,
-) -> Result<String, ProtocolError> {
-    match scope {
-        trm_proto::WorkbenchScope::Global => Ok("workbench.global".to_owned()),
-        trm_proto::WorkbenchScope::Project(project) => {
-            if !sessions.store().project_exists(project)? {
-                return Err(ProtocolError::UnknownProject { project });
-            }
-            Ok(format!("workbench.project.{}", project.0))
-        }
-    }
-}
+const WORKBENCH_LAYOUT_KEY: &str = "workbench.global";
 
-fn get_workbench_layout(
-    sessions: &Sessions,
-    scope: trm_proto::WorkbenchScope,
-) -> Result<ServerMessage, ProtocolError> {
-    let key = workbench_setting_key(sessions, scope)?;
-    let json = sessions.store().setting(&key)?;
-    Ok(ServerMessage::WorkbenchLayout { scope, json })
+fn get_workbench_layout(sessions: &Sessions) -> Result<ServerMessage, ProtocolError> {
+    let json = sessions.store().setting(WORKBENCH_LAYOUT_KEY)?;
+    Ok(ServerMessage::WorkbenchLayout { json })
 }
 
 fn set_workbench_layout(
     sessions: &Sessions,
-    scope: trm_proto::WorkbenchScope,
     json: Option<String>,
 ) -> Result<ServerMessage, ProtocolError> {
-    let key = workbench_setting_key(sessions, scope)?;
     match &json {
         Some(raw) => {
             if raw.len() > trm_proto::MAX_WORKBENCH_LAYOUT_BYTES {
@@ -1092,13 +1058,13 @@ fn set_workbench_layout(
                     reason: "layout must be a JSON object".to_owned(),
                 });
             }
-            sessions.store().set_setting(&key, raw)?;
+            sessions.store().set_setting(WORKBENCH_LAYOUT_KEY, raw)?;
         }
         None => {
-            sessions.store().delete_setting(&key)?;
+            sessions.store().delete_setting(WORKBENCH_LAYOUT_KEY)?;
         }
     }
-    Ok(ServerMessage::WorkbenchLayout { scope, json })
+    Ok(ServerMessage::WorkbenchLayout { json })
 }
 
 fn delete_project_folder(

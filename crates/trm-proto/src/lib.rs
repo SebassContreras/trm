@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -29,6 +29,9 @@ pub const DEFAULT_TIMEZONE: &str = "Europe/Madrid";
 
 /// Most runs a `ListCronRuns` answer carries.
 pub const MAX_CRON_RUNS: u32 = 200;
+
+/// Longest rendered shell command or prompt a cron job may hold.
+pub const MAX_CRON_COMMAND_LEN: usize = 4096;
 
 /// Maximum byte size of a persisted workbench layout JSON document.
 pub const MAX_WORKBENCH_LAYOUT_BYTES: usize = 256 * 1024;
@@ -88,16 +91,391 @@ pub enum CronMode {
     PersistentPane,
 }
 
+/// Execution mode granted to an agent scheduled job.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CronPermission {
+    #[default]
+    Standard,
+    Auto,
+    AcceptEdits,
+    Plan,
+    /// Claude-only (`--permission-mode dontAsk`): auto-deny anything that would prompt.
+    DontAsk,
+}
+
+/// Structured configuration for a coding agent (`claude` or `agy`) scheduled job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCronCommand {
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: CronPermission,
+    pub full_access: bool,
+    /// `agy --sandbox`
+    pub sandbox: bool,
+    /// `agy --no-server`
+    pub no_server: bool,
+    /// `claude --restricted`
+    pub restricted: bool,
+    /// `claude --worktree`
+    pub worktree: bool,
+    /// `claude --no-session-persistence` (Background `-p` only)
+    pub no_session_persistence: bool,
+    /// `claude --permission-prompts none` (Background `-p` only)
+    pub deny_prompts: bool,
+    /// `--disable-slash-commands` (Agy: Background `-p` only; Claude: both modes)
+    pub disable_slash_commands: bool,
+    /// `agy --print-timeout <dur>` (Background `-p` only)
+    pub print_timeout: Option<String>,
+    /// `claude --max-budget-usd <usd>` (Background `-p` only)
+    pub max_budget_usd: Option<String>,
+    /// `--output-format json|stream-json` (Background `-p` only)
+    pub output_format: Option<String>,
+    /// `--agent <name>` (both Agy and Claude)
+    pub agent_name: Option<String>,
+    /// Repeatable `--add-dir <dir>` (both Agy and Claude)
+    pub add_dirs: Vec<String>,
+    /// `--json-schema <schema-or-path>` (both Agy and Claude, Background `-p` only)
+    pub json_schema: Option<String>,
+    /// `claude --fallback-model <models>`
+    pub fallback_model: Option<String>,
+    /// `claude --allowed-tools <tools>`
+    pub allowed_tools: Option<String>,
+    pub prompt: String,
+}
+
+impl AgentCronCommand {
+    /// Returns a minimal agent cron command with default options.
+    pub fn new(agent: AgentKind, prompt: impl Into<String>) -> Self {
+        Self {
+            agent,
+            model: None,
+            effort: None,
+            permission: CronPermission::Standard,
+            full_access: false,
+            sandbox: false,
+            no_server: false,
+            restricted: false,
+            worktree: false,
+            no_session_persistence: false,
+            deny_prompts: false,
+            disable_slash_commands: false,
+            print_timeout: None,
+            max_budget_usd: None,
+            output_format: None,
+            agent_name: None,
+            add_dirs: Vec::new(),
+            json_schema: None,
+            fallback_model: None,
+            allowed_tools: None,
+            prompt: prompt.into(),
+        }
+    }
+}
+
+/// Structured command executed by a scheduled job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CronCommand {
+    Shell { command: String, sudo: bool },
+    Agent(Box<AgentCronCommand>),
+}
+
+/// POSIX single-quote escaping so prompts and flags with spaces, quotes, or newlines stay intact.
+pub fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_owned();
+    }
+    if s.bytes().all(|b| {
+        matches!(
+            b,
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b':' | b'@'
+        )
+    }) {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl CronCommand {
+    /// Convenience constructor for a non-sudo shell command.
+    pub fn shell(command: impl Into<String>) -> Self {
+        Self::Shell {
+            command: command.into(),
+            sudo: false,
+        }
+    }
+
+    /// Validates that the command/prompt is non-empty, contains no NUL bytes, and fits within
+    /// [`MAX_CRON_COMMAND_LEN`].
+    pub fn validate(&self) -> Result<(), String> {
+        let check_field = |s: &str| {
+            if s.contains('\0') {
+                Err("cron command fields cannot contain NUL bytes".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            Self::Shell { command, .. } => {
+                check_field(command)?;
+                let trimmed = command.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_CRON_COMMAND_LEN {
+                    return Err("cron command must be non-empty and within length limit".to_owned());
+                }
+            }
+            Self::Agent(spec) => {
+                check_field(&spec.prompt)?;
+                let trimmed = spec.prompt.trim();
+                if trimmed.is_empty() {
+                    return Err("agent prompt must be non-empty".to_owned());
+                }
+                for opt in [
+                    spec.model.as_deref(),
+                    spec.effort.as_deref(),
+                    spec.print_timeout.as_deref(),
+                    spec.max_budget_usd.as_deref(),
+                    spec.output_format.as_deref(),
+                    spec.agent_name.as_deref(),
+                    spec.json_schema.as_deref(),
+                    spec.fallback_model.as_deref(),
+                    spec.allowed_tools.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    check_field(opt)?;
+                }
+                for dir in &spec.add_dirs {
+                    check_field(dir)?;
+                }
+                if self.to_shell_line(CronMode::Background).len() > MAX_CRON_COMMAND_LEN {
+                    return Err("rendered agent command exceeds length limit".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the argv vector for launching an `Agent` cron directly (without a shell),
+    /// or `None` for `Shell` crons.
+    pub fn agent_argv(&self, mode: CronMode) -> Option<Vec<String>> {
+        let Self::Agent(spec) = self else {
+            return None;
+        };
+        let kind = spec.agent;
+        let trimmed = spec.prompt.trim();
+        let mut argv = vec![kind.name().to_owned()];
+
+        if let Some(m) = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--model".to_owned());
+            argv.push(m.to_owned());
+        }
+        if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--effort".to_owned());
+            argv.push(e.to_owned());
+        }
+        if let Some(a) = spec
+            .agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            argv.push("--agent".to_owned());
+            argv.push(a.to_owned());
+        }
+        match (kind, spec.permission) {
+            (_, CronPermission::Standard) => {}
+            (AgentKind::Claude, CronPermission::Auto) => {
+                argv.push("--permission-mode".to_owned());
+                argv.push("auto".to_owned());
+            }
+            (AgentKind::Claude, CronPermission::AcceptEdits) => {
+                argv.push("--permission-mode".to_owned());
+                argv.push("acceptEdits".to_owned());
+            }
+            (AgentKind::Claude, CronPermission::Plan) => {
+                argv.push("--permission-mode".to_owned());
+                argv.push("plan".to_owned());
+            }
+            (AgentKind::Claude, CronPermission::DontAsk) => {
+                argv.push("--permission-mode".to_owned());
+                argv.push("dontAsk".to_owned());
+            }
+            (AgentKind::Agy, CronPermission::Auto) => {
+                argv.push("--mode".to_owned());
+                argv.push("auto".to_owned());
+            }
+            (AgentKind::Agy, CronPermission::AcceptEdits) => {
+                argv.push("--mode".to_owned());
+                argv.push("accept-edits".to_owned());
+            }
+            (AgentKind::Agy, CronPermission::Plan) => {
+                argv.push("--mode".to_owned());
+                argv.push("plan".to_owned());
+            }
+            (AgentKind::Agy, CronPermission::DontAsk) => {}
+        }
+        if spec.full_access {
+            argv.push("--dangerously-skip-permissions".to_owned());
+        }
+        if kind == AgentKind::Agy {
+            if spec.sandbox {
+                argv.push("--sandbox".to_owned());
+            }
+            if spec.no_server {
+                argv.push("--no-server".to_owned());
+            }
+        }
+        // Claude-specific variadic/optional-arg flags that could swallow a positional
+        // prompt in PersistentPane mode unless separated by `--`.
+        let mut claude_needs_prompt_sep = false;
+        if kind == AgentKind::Claude {
+            if spec.restricted {
+                argv.push("--restricted".to_owned());
+            }
+            if spec.worktree {
+                argv.push("--worktree".to_owned());
+                claude_needs_prompt_sep = true;
+            }
+            if spec.disable_slash_commands {
+                argv.push("--disable-slash-commands".to_owned());
+            }
+            if let Some(fb) = spec
+                .fallback_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                argv.push("--fallback-model".to_owned());
+                argv.push(fb.to_owned());
+            }
+            if let Some(tools) = spec
+                .allowed_tools
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                argv.push("--allowed-tools".to_owned());
+                argv.push(tools.to_owned());
+                claude_needs_prompt_sep = true;
+            }
+        }
+        for dir in spec
+            .add_dirs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            argv.push("--add-dir".to_owned());
+            argv.push(dir.to_owned());
+            if kind == AgentKind::Claude {
+                claude_needs_prompt_sep = true;
+            }
+        }
+        if mode == CronMode::Background {
+            if kind == AgentKind::Agy && spec.disable_slash_commands {
+                argv.push("--disable-slash-commands".to_owned());
+            }
+            if kind == AgentKind::Claude && spec.no_session_persistence {
+                argv.push("--no-session-persistence".to_owned());
+            }
+            if kind == AgentKind::Claude && spec.deny_prompts {
+                argv.push("--permission-prompts".to_owned());
+                argv.push("none".to_owned());
+            }
+            if kind == AgentKind::Agy
+                && let Some(t) = spec
+                    .print_timeout
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                argv.push("--print-timeout".to_owned());
+                argv.push(t.to_owned());
+            }
+            if kind == AgentKind::Claude
+                && let Some(b) = spec
+                    .max_budget_usd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                argv.push("--max-budget-usd".to_owned());
+                argv.push(b.to_owned());
+            }
+            if let Some(fmt) = spec
+                .output_format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "text")
+            {
+                argv.push("--output-format".to_owned());
+                argv.push(fmt.to_owned());
+            }
+            if let Some(schema) = spec
+                .json_schema
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                argv.push("--json-schema".to_owned());
+                argv.push(schema.to_owned());
+            }
+        }
+        if !trimmed.is_empty() {
+            match (mode, kind) {
+                (CronMode::Background, _) => argv.push("-p".to_owned()),
+                (CronMode::PersistentPane, AgentKind::Agy) => {
+                    argv.push("--prompt-interactive".to_owned());
+                }
+                (CronMode::PersistentPane, AgentKind::Claude) => {
+                    if claude_needs_prompt_sep {
+                        argv.push("--".to_owned());
+                    }
+                }
+            }
+            argv.push(trimmed.to_owned());
+        }
+        Some(argv)
+    }
+
+    /// Renders the concrete POSIX shell command line executed in `mode` (also used for UI
+    /// previews).
+    pub fn to_shell_line(&self, mode: CronMode) -> String {
+        match self {
+            Self::Shell { command, sudo } => {
+                let trimmed = command.trim();
+                if *sudo && !trimmed.is_empty() {
+                    let prefix = match mode {
+                        CronMode::Background => "sudo -n",
+                        CronMode::PersistentPane => "sudo",
+                    };
+                    format!("{prefix} {trimmed}")
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+            Self::Agent(_) => self
+                .agent_argv(mode)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|arg| shell_quote(&arg))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJobInfo {
     pub id: CronJobId,
     /// `None` for global jobs (run in `$HOME`, background mode only).
     pub project: Option<ProjectId>,
     pub name: String,
-    /// `every <n>s|m|h` or `daily HH:MM` (UTC).
+    /// `every <n>s|m|h` or `daily HH:MM` (in the configured daemon time zone).
     pub schedule: String,
-    /// A shell command line, run in the project's root.
-    pub command: String,
+    /// Structured shell or agent command run in the project's root (or `$HOME` if global).
+    pub command: CronCommand,
     pub mode: CronMode,
     pub enabled: bool,
     /// Unix seconds of the next run; `None` while disabled.
@@ -233,8 +611,6 @@ pub struct SplitRequest {
 pub enum Placement {
     /// Side by side with the whole layout.
     Beside,
-    /// Full-width bottom row; later `Bottom` launches share that row.
-    Bottom,
     /// Splits `target` along `axis`.
     Split(SplitRequest),
     /// Places all panes side by side as full-height columns sharing width equally (`1/N` each).
@@ -674,14 +1050,6 @@ pub enum ClientMessage {
     Ping {
         seq: u64,
     },
-    /// Asks which sessions are alive, so a restarted client can reattach instead of creating.
-    ListSessions,
-    /// Starts a shell in a new pane of the `default` project and attaches this connection to
-    /// it. Meant for simple clients; workspace-aware ones use `CreatePane`.
-    CreateSession {
-        cols: u16,
-        rows: u16,
-    },
     CreateProject {
         name: String,
         root: String,
@@ -736,14 +1104,14 @@ pub enum ClientMessage {
         project: Option<ProjectId>,
         name: String,
         schedule: String,
-        command: String,
+        command: CronCommand,
         mode: CronMode,
     },
     UpdateCronJob {
         job: CronJobId,
         name: String,
         schedule: String,
-        command: String,
+        command: CronCommand,
         mode: CronMode,
     },
     ListCronJobs,
@@ -835,13 +1203,10 @@ pub enum ClientMessage {
     ResolveWindowsPath {
         path: String,
     },
-    /// Reads the saved workbench dock layout for `scope`.
-    GetWorkbenchLayout {
-        scope: WorkbenchScope,
-    },
-    /// Saves or clears (`None`) the workbench dock layout for `scope`.
+    /// Reads the saved global workbench dock layout.
+    GetWorkbenchLayout,
+    /// Saves or clears (`None`) the global workbench dock layout.
     SetWorkbenchLayout {
-        scope: WorkbenchScope,
         json: Option<String>,
     },
     /// Closes a project: kills its processes, hides it from `ListProjects`, keeps data & pauses crons.
@@ -983,22 +1348,13 @@ pub struct WorktreeInfo {
     pub is_main: bool,
 }
 
-/// Structured status-line info reported by `trm statusline` for `claude` and `agy`.
+/// Structured status-line telemetry reported by `trm statusline` or parsed natively
+/// from `claude` and `agy` screens.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusLine {
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub context_pct: Option<u8>,
     pub cycle_mode: Option<String>,
-    pub cwd: Option<String>,
-    pub repo: Option<String>,
-    pub worktree: Option<String>,
-    pub branch: Option<String>,
-    pub dirty: bool,
-    pub ahead: Option<u32>,
-    pub behind: Option<u32>,
-    pub has_upstream: bool,
-    pub stash: u32,
 }
 
 /// Scope of a persisted workbench layout.
@@ -1045,8 +1401,9 @@ pub enum AgentStatus {
     Done,
 }
 
-/// Variants are encoded by position, so they are append-only. `Hello`, `Pong` and `Error` sit
-/// first and never move: that is what lets an old client still decode "version mismatch".
+/// `Hello`, `Pong` and `Error` sit first so a mismatched client/daemon pair still decodes
+/// `ProtocolError::VersionMismatch`; all other variants may be freely changed or removed
+/// when bumping `PROTOCOL_VERSION`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
     Hello {
@@ -1057,10 +1414,6 @@ pub enum ServerMessage {
         seq: u64,
     },
     Error(ProtocolError),
-    /// The live sessions, in ascending id order.
-    Sessions {
-        sessions: Vec<SessionId>,
-    },
     ProjectCreated {
         project: ProjectInfo,
     },
@@ -1090,9 +1443,6 @@ pub enum ServerMessage {
     /// Answer to `SetLayout`.
     TabUpdated {
         tab: TabInfo,
-    },
-    SessionCreated {
-        session: SessionId,
     },
     Attached {
         session: SessionId,
@@ -1250,7 +1600,6 @@ pub enum ServerMessage {
     },
     /// Answer to `GetWorkbenchLayout` / `SetWorkbenchLayout`.
     WorkbenchLayout {
-        scope: WorkbenchScope,
         json: Option<String>,
     },
     /// Answer to `CloseProject`.
@@ -1536,11 +1885,6 @@ mod tests {
     fn session_messages_round_trip() -> Result<(), FrameError> {
         let session = SessionId(9);
         let messages = [
-            ClientMessage::CreateSession {
-                cols: 120,
-                rows: 40,
-            },
-            ClientMessage::ListSessions,
             ClientMessage::Attach { session },
             ClientMessage::Detach { session },
             ClientMessage::PtyInput {
@@ -1918,6 +2262,102 @@ mod tests {
         assert_eq!(
             read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
             Some(msg)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cron_command_renders_shell_and_agent_argv_cleanly() -> Result<(), FrameError> {
+        let shell_sudo = CronCommand::Shell {
+            command: "apt update".to_owned(),
+            sudo: true,
+        };
+        assert_eq!(
+            shell_sudo.to_shell_line(CronMode::Background),
+            "sudo -n apt update"
+        );
+        assert_eq!(
+            shell_sudo.to_shell_line(CronMode::PersistentPane),
+            "sudo apt update"
+        );
+        assert_eq!(shell_sudo.agent_argv(CronMode::PersistentPane), None);
+
+        let mut claude = AgentCronCommand::new(AgentKind::Claude, "review PRs");
+        claude.model = Some("sonnet".to_owned());
+        claude.effort = Some("high".to_owned());
+        claude.permission = CronPermission::AcceptEdits;
+        claude.worktree = true;
+        claude.allowed_tools = Some("Bash(git:*) Read".to_owned());
+        claude.add_dirs = vec!["../shared".to_owned()];
+        claude.no_session_persistence = true;
+        claude.deny_prompts = true;
+        claude.max_budget_usd = Some("2".to_owned());
+        claude.output_format = Some("json".to_owned());
+        let claude_cmd = CronCommand::Agent(Box::new(claude));
+
+        assert_eq!(
+            claude_cmd.to_shell_line(CronMode::Background),
+            "claude --model sonnet --effort high --permission-mode acceptEdits --worktree --allowed-tools 'Bash(git:*) Read' --add-dir ../shared --no-session-persistence --permission-prompts none --max-budget-usd 2 --output-format json -p 'review PRs'"
+        );
+        assert_eq!(
+            claude_cmd.agent_argv(CronMode::PersistentPane),
+            Some(vec![
+                "claude".to_owned(),
+                "--model".to_owned(),
+                "sonnet".to_owned(),
+                "--effort".to_owned(),
+                "high".to_owned(),
+                "--permission-mode".to_owned(),
+                "acceptEdits".to_owned(),
+                "--worktree".to_owned(),
+                "--allowed-tools".to_owned(),
+                "Bash(git:*) Read".to_owned(),
+                "--add-dir".to_owned(),
+                "../shared".to_owned(),
+                "--".to_owned(),
+                "review PRs".to_owned(),
+            ])
+        );
+
+        let mut agy = AgentCronCommand::new(AgentKind::Agy, "check 'logs'");
+        agy.model = Some("gemini-4-neon-high".to_owned());
+        agy.permission = CronPermission::Plan;
+        agy.sandbox = true;
+        agy.no_server = true;
+        agy.print_timeout = Some("15m".to_owned());
+        let agy_cmd = CronCommand::Agent(Box::new(agy));
+        assert_eq!(
+            agy_cmd.to_shell_line(CronMode::Background),
+            "agy --model gemini-4-neon-high --mode plan --sandbox --no-server --print-timeout 15m -p 'check '\\''logs'\\'''"
+        );
+        assert_eq!(
+            agy_cmd.agent_argv(CronMode::PersistentPane),
+            Some(vec![
+                "agy".to_owned(),
+                "--model".to_owned(),
+                "gemini-4-neon-high".to_owned(),
+                "--mode".to_owned(),
+                "plan".to_owned(),
+                "--sandbox".to_owned(),
+                "--no-server".to_owned(),
+                "--prompt-interactive".to_owned(),
+                "check 'logs'".to_owned(),
+            ])
+        );
+
+        // Wire round-trip preserves every structured field losslessly.
+        let req = ClientMessage::CreateCronJob {
+            project: None,
+            name: "audit".to_owned(),
+            schedule: "every 1h".to_owned(),
+            command: claude_cmd,
+            mode: CronMode::Background,
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &req)?;
+        assert_eq!(
+            read_frame::<ClientMessage, _>(&mut wire.as_slice())?,
+            Some(req)
         );
         Ok(())
     }

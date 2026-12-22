@@ -142,8 +142,6 @@ impl Render for SettingsPanel {
             })
             .collect();
 
-        let _ = WorkbenchScope::Global;
-
         div()
             .id("settings-panel")
             .track_focus(&self.focus)

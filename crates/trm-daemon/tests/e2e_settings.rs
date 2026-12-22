@@ -1,5 +1,5 @@
-//! E2E over the real socket: workbench layout persistence (global + per-project),
-//! restart survival, clearing, and validation of unknown/oversized/malformed values.
+//! E2E over the real socket: global workbench layout persistence,
+//! restart survival, clearing, and validation of oversized/malformed values.
 
 use std::{
     error::Error,
@@ -12,8 +12,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, MAX_WORKBENCH_LAYOUT_BYTES, PROTOCOL_VERSION, ProjectId, ProtocolError,
-    ServerMessage, WorkbenchScope, read_frame, write_frame,
+    ClientMessage, MAX_WORKBENCH_LAYOUT_BYTES, PROTOCOL_VERSION, ProtocolError, ServerMessage,
+    read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -76,11 +76,9 @@ impl Fixture {
 
     fn call(&mut self, msg: &ClientMessage) -> Result<ServerMessage, Box<dyn Error>> {
         write_frame(&mut self.client, msg)?;
-        loop {
-            match read_frame::<ServerMessage, _>(&mut self.client)? {
-                Some(msg) => return Ok(msg),
-                None => return Err("unexpected EOF from daemon".into()),
-            }
+        match read_frame::<ServerMessage, _>(&mut self.client)? {
+            Some(msg) => Ok(msg),
+            None => Err("unexpected EOF from daemon".into()),
         }
     }
 }
@@ -99,73 +97,26 @@ fn connect_when_ready(socket: &Path) -> Result<UnixStream, Box<dyn Error>> {
 #[test]
 fn workbench_layout_persists_across_restart_and_validates_inputs() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let proj_dir = dir.path().join("repo");
-    std::fs::create_dir_all(&proj_dir)?;
-
     let mut fx = Fixture::start(dir)?;
 
     // Initially empty.
-    let reply = fx.call(&ClientMessage::GetWorkbenchLayout {
-        scope: WorkbenchScope::Global,
-    })?;
-    assert_eq!(
-        reply,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Global,
-            json: None,
-        }
-    );
+    let reply = fx.call(&ClientMessage::GetWorkbenchLayout)?;
+    assert_eq!(reply, ServerMessage::WorkbenchLayout { json: None });
 
-    // Create a project.
-    let project = match fx.call(&ClientMessage::CreateProject {
-        name: "repo".to_owned(),
-        root: proj_dir.to_string_lossy().into_owned(),
-    })? {
-        ServerMessage::ProjectCreated { project } => project.id,
-        other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
-    };
-
-    // Save global and per-project layouts.
+    // Save global layout.
     let global_json = r#"{"version":1,"left_open":true}"#.to_owned();
-    let project_json = r#"{"version":1,"left_open":false}"#.to_owned();
-
-    let saved_global = fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Global,
+    let saved = fx.call(&ClientMessage::SetWorkbenchLayout {
         json: Some(global_json.clone()),
     })?;
     assert_eq!(
-        saved_global,
+        saved,
         ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Global,
             json: Some(global_json.clone()),
         }
     );
 
-    let saved_proj = fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Project(project),
-        json: Some(project_json.clone()),
-    })?;
-    assert_eq!(
-        saved_proj,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-            json: Some(project_json.clone()),
-        }
-    );
-
-    // Reject unknown project, malformed JSON, non-object JSON, and oversized JSON.
-    let unknown = fx.call(&ClientMessage::GetWorkbenchLayout {
-        scope: WorkbenchScope::Project(ProjectId(9999)),
-    })?;
-    assert_eq!(
-        unknown,
-        ServerMessage::Error(ProtocolError::UnknownProject {
-            project: ProjectId(9999)
-        })
-    );
-
+    // Reject malformed JSON, non-object JSON, and oversized JSON.
     let malformed = fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Global,
         json: Some("{not-json".to_owned()),
     })?;
     assert!(matches!(
@@ -174,7 +125,6 @@ fn workbench_layout_persists_across_restart_and_validates_inputs() -> TestResult
     ));
 
     let non_object = fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Global,
         json: Some("[1,2,3]".to_owned()),
     })?;
     assert!(matches!(
@@ -187,7 +137,6 @@ fn workbench_layout_persists_across_restart_and_validates_inputs() -> TestResult
         "x".repeat(MAX_WORKBENCH_LAYOUT_BYTES + 16)
     );
     let oversized = fx.call(&ClientMessage::SetWorkbenchLayout {
-        scope: WorkbenchScope::Global,
         json: Some(oversized_payload),
     })?;
     assert!(matches!(
@@ -195,55 +144,23 @@ fn workbench_layout_persists_across_restart_and_validates_inputs() -> TestResult
         ServerMessage::Error(ProtocolError::InvalidWorkbenchLayout { .. })
     ));
 
-    // Restart daemon and verify both layouts survive.
+    // Restart daemon and verify layout survives.
     fx.restart()?;
     assert_eq!(
-        fx.call(&ClientMessage::GetWorkbenchLayout {
-            scope: WorkbenchScope::Global,
-        })?,
+        fx.call(&ClientMessage::GetWorkbenchLayout)?,
         ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Global,
-            json: Some(global_json.clone()),
-        }
-    );
-    assert_eq!(
-        fx.call(&ClientMessage::GetWorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-        })?,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-            json: Some(project_json),
+            json: Some(global_json),
         }
     );
 
-    // Clearing the project override leaves global intact.
+    // Clearing the layout persists as None.
     assert_eq!(
-        fx.call(&ClientMessage::SetWorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-            json: None,
-        })?,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-            json: None,
-        }
+        fx.call(&ClientMessage::SetWorkbenchLayout { json: None })?,
+        ServerMessage::WorkbenchLayout { json: None }
     );
     assert_eq!(
-        fx.call(&ClientMessage::GetWorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-        })?,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Project(project),
-            json: None,
-        }
-    );
-    assert_eq!(
-        fx.call(&ClientMessage::GetWorkbenchLayout {
-            scope: WorkbenchScope::Global,
-        })?,
-        ServerMessage::WorkbenchLayout {
-            scope: WorkbenchScope::Global,
-            json: Some(global_json),
-        }
+        fx.call(&ClientMessage::GetWorkbenchLayout)?,
+        ServerMessage::WorkbenchLayout { json: None }
     );
 
     Ok(())

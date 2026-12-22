@@ -349,7 +349,7 @@ fn the_time_zone_defaults_to_madrid_is_validated_and_moves_daily_jobs() -> TestR
         project: Some(project),
         name: "morning".to_owned(),
         schedule: "daily 09:00".to_owned(),
-        command: "true".to_owned(),
+        command: trm_proto::CronCommand::shell("true"),
         mode: CronMode::Background,
     })?
     else {
@@ -575,7 +575,7 @@ fn daemon_tracks_pane_git_worktree_stash_ahead_behind_and_enforces_cwd_confineme
             name: Some("escape".to_owned()),
             cols: 80,
             rows: 24,
-            placement: Placement::Bottom,
+            placement: Placement::ColumnsEqual,
             command: None,
             cwd: Some(escape_dir.to_string_lossy().into_owned()),
         },
@@ -593,7 +593,7 @@ fn daemon_tracks_pane_git_worktree_stash_ahead_behind_and_enforces_cwd_confineme
             name: Some("wt-shell".to_owned()),
             cols: 80,
             rows: 24,
-            placement: Placement::Bottom,
+            placement: Placement::ColumnsEqual,
             command: None,
             cwd: Some(wt.path.clone()),
         },

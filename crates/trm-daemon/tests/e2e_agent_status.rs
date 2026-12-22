@@ -15,8 +15,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, ServerMessage, SessionId, read_frame,
-    write_frame,
+    AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, Placement, ServerMessage, SessionId,
+    read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -140,12 +140,41 @@ impl Client {
     }
 
     fn create_session(&mut self) -> Result<SessionId, Box<dyn Error>> {
-        self.send(&ClientMessage::CreateSession {
+        self.send(&ClientMessage::ListTabs)?;
+        let tab = if let Some(tab) = self.wait_for(|m| match m {
+            ServerMessage::Tabs { tabs } => Some(tabs.first().map(|t| t.id)),
+            _ => None,
+        })? {
+            tab
+        } else {
+            self.send(&ClientMessage::CreateProject {
+                name: "test".to_owned(),
+                root: "/tmp".to_owned(),
+            })?;
+            let project = self.wait_for(|m| match m {
+                ServerMessage::ProjectCreated { project } => Some(project.id),
+                _ => None,
+            })?;
+            self.send(&ClientMessage::CreateTab {
+                project,
+                title: "main".to_owned(),
+            })?;
+            self.wait_for(|m| match m {
+                ServerMessage::TabCreated { tab } => Some(tab.id),
+                _ => None,
+            })?
+        };
+        self.send(&ClientMessage::CreatePane {
+            tab,
+            name: None,
             cols: 100,
             rows: 30,
+            placement: Placement::Beside,
+            command: None,
+            cwd: None,
         })?;
         Ok(self.wait_for(|m| match m {
-            ServerMessage::SessionCreated { session } => Some(*session),
+            ServerMessage::PaneCreated { pane, .. } => Some(pane.id),
             _ => None,
         })?)
     }

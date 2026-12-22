@@ -20,8 +20,9 @@ use gpui_kit::{
     px, rgb,
 };
 use trm_proto::{
-    AgentKind, AgentModelInfo, CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId,
-    CronRunInfo, CronRunStatus, MAX_FS_READ, ProjectId,
+    AgentCronCommand, AgentKind, AgentModelInfo, CronArtifactInfo, CronCommand, CronJobId,
+    CronJobInfo, CronMode, CronPermission, CronRunId, CronRunInfo, CronRunStatus, MAX_FS_READ,
+    ProjectId,
 };
 
 use super::{
@@ -33,8 +34,8 @@ use crate::{
     TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
     cron::{
-        CronPermission, CronRunner, EFFORT_LEVELS, ParsedCommand, compose_command, format_datetime,
-        parse_command, run_line,
+        CronRunner, EFFORT_LEVELS, EFFORT_LEVELS_AGY, MAX_BUDGETS, OUTPUT_FORMATS, PRINT_TIMEOUTS,
+        format_datetime, permission_label, permission_options, run_line, split_add_dirs,
     },
 };
 
@@ -55,6 +56,11 @@ pub enum CronFormRequest {
 enum FormField {
     Name,
     Schedule,
+    AgentName,
+    AddDirs,
+    FallbackModel,
+    AllowedTools,
+    JsonSchema,
     Command,
 }
 
@@ -69,6 +75,22 @@ struct JobForm {
     effort: Option<String>,
     permission: CronPermission,
     full_access: bool,
+    sandbox: bool,
+    no_server: bool,
+    restricted: bool,
+    worktree: bool,
+    no_session_persistence: bool,
+    deny_prompts: bool,
+    disable_slash_commands: bool,
+    print_timeout: Option<String>,
+    max_budget_usd: Option<String>,
+    output_format: Option<String>,
+    agent_name: String,
+    add_dirs: String,
+    json_schema: String,
+    fallback_model: String,
+    allowed_tools: String,
+    show_advanced: bool,
     sudo: bool,
     command: String,
     mode: CronMode,
@@ -88,6 +110,22 @@ impl JobForm {
             effort: None,
             permission: CronPermission::Standard,
             full_access: false,
+            sandbox: false,
+            no_server: false,
+            restricted: false,
+            worktree: false,
+            no_session_persistence: false,
+            deny_prompts: false,
+            disable_slash_commands: false,
+            print_timeout: None,
+            max_budget_usd: None,
+            output_format: None,
+            agent_name: String::new(),
+            add_dirs: String::new(),
+            json_schema: String::new(),
+            fallback_model: String::new(),
+            allowed_tools: String::new(),
+            show_advanced: false,
             sudo: false,
             command: String::new(),
             mode: CronMode::Background,
@@ -97,26 +135,63 @@ impl JobForm {
     }
 
     fn edit_job(job: &CronJobInfo) -> Self {
-        let parsed = parse_command(&job.command);
-        let effort = match parsed.runner {
-            CronRunner::Agent(AgentKind::Agy) => None,
-            _ => parsed.effort,
-        };
-        Self {
-            editing: Some(job.id),
-            project: job.project,
-            name: job.name.clone(),
-            schedule: job.schedule.clone(),
-            runner: parsed.runner,
-            model: parsed.model,
-            effort,
-            permission: parsed.permission,
-            full_access: parsed.full_access,
-            sudo: parsed.sudo,
-            command: parsed.text,
-            mode: job.mode,
-            active_field: FormField::Name,
-            error: None,
+        match &job.command {
+            CronCommand::Shell { command, sudo } => Self {
+                editing: Some(job.id),
+                project: job.project,
+                name: job.name.clone(),
+                schedule: job.schedule.clone(),
+                runner: CronRunner::Shell,
+                sudo: *sudo,
+                command: command.clone(),
+                mode: job.mode,
+                ..Self::new_job(job.project)
+            },
+            CronCommand::Agent(spec) => {
+                let agent_name = spec.agent_name.clone().unwrap_or_default();
+                let add_dirs = spec.add_dirs.join(", ");
+                let json_schema = spec.json_schema.clone().unwrap_or_default();
+                let fallback_model = spec.fallback_model.clone().unwrap_or_default();
+                let allowed_tools = spec.allowed_tools.clone().unwrap_or_default();
+                let show_advanced = !agent_name.is_empty()
+                    || !add_dirs.is_empty()
+                    || !json_schema.is_empty()
+                    || !fallback_model.is_empty()
+                    || !allowed_tools.is_empty()
+                    || (spec.agent == AgentKind::Agy && spec.effort.is_some());
+                Self {
+                    editing: Some(job.id),
+                    project: job.project,
+                    name: job.name.clone(),
+                    schedule: job.schedule.clone(),
+                    runner: CronRunner::Agent(spec.agent),
+                    model: spec.model.clone(),
+                    effort: spec.effort.clone(),
+                    permission: spec.permission,
+                    full_access: spec.full_access,
+                    sandbox: spec.sandbox,
+                    no_server: spec.no_server,
+                    restricted: spec.restricted,
+                    worktree: spec.worktree,
+                    no_session_persistence: spec.no_session_persistence,
+                    deny_prompts: spec.deny_prompts,
+                    disable_slash_commands: spec.disable_slash_commands,
+                    print_timeout: spec.print_timeout.clone(),
+                    max_budget_usd: spec.max_budget_usd.clone(),
+                    output_format: spec.output_format.clone(),
+                    agent_name,
+                    add_dirs,
+                    json_schema,
+                    fallback_model,
+                    allowed_tools,
+                    show_advanced,
+                    sudo: false,
+                    command: spec.prompt.clone(),
+                    mode: job.mode,
+                    active_field: FormField::Name,
+                    error: None,
+                }
+            }
         }
     }
 
@@ -128,29 +203,105 @@ impl JobForm {
         }
     }
 
-    fn composed_command(&self, scope: CronScope) -> String {
-        let effort = match self.runner {
-            CronRunner::Agent(AgentKind::Claude) => self.effort.clone(),
-            _ => None,
+    fn advanced_count(&self, scope: CronScope) -> usize {
+        let is_background = self.effective_mode(scope) == CronMode::Background;
+        let mut count = 0;
+        if !self.agent_name.trim().is_empty() {
+            count += 1;
+        }
+        if !split_add_dirs(&self.add_dirs).is_empty() {
+            count += 1;
+        }
+        if is_background && !self.json_schema.trim().is_empty() {
+            count += 1;
+        }
+        match self.runner {
+            CronRunner::Agent(AgentKind::Agy) => {
+                if self.effort.is_some() {
+                    count += 1;
+                }
+            }
+            CronRunner::Agent(AgentKind::Claude) => {
+                if !self.fallback_model.trim().is_empty() {
+                    count += 1;
+                }
+                if !self.allowed_tools.trim().is_empty() {
+                    count += 1;
+                }
+            }
+            CronRunner::Shell => {}
+        }
+        count
+    }
+
+    fn visible_fields(&self, scope: CronScope) -> Vec<FormField> {
+        let mut fields = vec![FormField::Name, FormField::Schedule];
+        if self.show_advanced
+            && let CronRunner::Agent(kind) = self.runner
+        {
+            fields.push(FormField::AgentName);
+            fields.push(FormField::AddDirs);
+            if kind == AgentKind::Claude {
+                fields.push(FormField::FallbackModel);
+                fields.push(FormField::AllowedTools);
+            }
+            if self.effective_mode(scope) == CronMode::Background {
+                fields.push(FormField::JsonSchema);
+            }
+        }
+        fields.push(FormField::Command);
+        fields
+    }
+
+    fn to_command(&self) -> CronCommand {
+        let opt = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
         };
-        compose_command(
-            &ParsedCommand {
-                runner: self.runner,
+        match self.runner {
+            CronRunner::Shell => CronCommand::Shell {
+                command: self.command.trim().to_owned(),
+                sudo: self.sudo,
+            },
+            CronRunner::Agent(agent) => CronCommand::Agent(Box::new(AgentCronCommand {
+                agent,
                 model: self.model.clone(),
-                effort,
+                effort: self.effort.clone(),
                 permission: self.permission,
                 full_access: self.full_access,
-                sudo: self.sudo,
-                text: self.command.clone(),
-            },
-            self.effective_mode(scope),
-        )
+                sandbox: self.sandbox,
+                no_server: self.no_server,
+                restricted: self.restricted,
+                worktree: self.worktree,
+                no_session_persistence: self.no_session_persistence,
+                deny_prompts: self.deny_prompts,
+                disable_slash_commands: self.disable_slash_commands,
+                print_timeout: self.print_timeout.clone(),
+                max_budget_usd: self.max_budget_usd.clone(),
+                output_format: self.output_format.clone(),
+                agent_name: opt(&self.agent_name),
+                add_dirs: split_add_dirs(&self.add_dirs),
+                json_schema: opt(&self.json_schema),
+                fallback_model: opt(&self.fallback_model),
+                allowed_tools: opt(&self.allowed_tools),
+                prompt: self.command.trim().to_owned(),
+            })),
+        }
+    }
+
+    fn preview_command(&self, scope: CronScope) -> String {
+        self.to_command().to_shell_line(self.effective_mode(scope))
     }
 
     fn active_text_mut(&mut self) -> &mut String {
         match self.active_field {
             FormField::Name => &mut self.name,
             FormField::Schedule => &mut self.schedule,
+            FormField::AgentName => &mut self.agent_name,
+            FormField::AddDirs => &mut self.add_dirs,
+            FormField::FallbackModel => &mut self.fallback_model,
+            FormField::AllowedTools => &mut self.allowed_tools,
+            FormField::JsonSchema => &mut self.json_schema,
             FormField::Command => &mut self.command,
         }
     }
@@ -292,6 +443,16 @@ impl CronPanel {
         }
     }
 
+    pub fn open_new_job_form(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
+        let target = match self.scope {
+            CronScope::Global => None,
+            CronScope::Project => project,
+        };
+        self.form = Some(JobForm::new_job(target));
+        self.confirm_delete = None;
+        cx.notify();
+    }
+
     fn toggle_card(&mut self, id: CronJobId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
@@ -329,7 +490,7 @@ impl CronPanel {
         let name = form.name.trim().to_owned();
         let schedule = form.schedule.trim().to_owned();
         let mode = form.effective_mode(self.scope);
-        let command = form.composed_command(self.scope);
+        let command = form.to_command();
         match form.editing {
             Some(job) => self.handle.cron_update(job, name, schedule, command, mode),
             None => self
@@ -350,11 +511,13 @@ impl CronPanel {
                 cx.notify();
             }
             "tab" => {
-                form.active_field = match form.active_field {
-                    FormField::Name => FormField::Schedule,
-                    FormField::Schedule => FormField::Command,
-                    FormField::Command => FormField::Name,
-                };
+                let fields = form.visible_fields(self.scope);
+                let next = fields
+                    .iter()
+                    .position(|f| *f == form.active_field)
+                    .map(|idx| fields[(idx + 1) % fields.len()])
+                    .unwrap_or(FormField::Name);
+                form.active_field = next;
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -595,6 +758,23 @@ impl Render for CronPanel {
                                         f.effort = None;
                                         f.permission = CronPermission::Standard;
                                         f.full_access = false;
+                                        f.sandbox = false;
+                                        f.no_server = false;
+                                        f.restricted = false;
+                                        f.worktree = false;
+                                        f.no_session_persistence = false;
+                                        f.deny_prompts = false;
+                                        f.disable_slash_commands = false;
+                                        f.print_timeout = None;
+                                        f.max_budget_usd = None;
+                                        f.output_format = None;
+                                        f.agent_name.clear();
+                                        f.add_dirs.clear();
+                                        f.json_schema.clear();
+                                        f.fallback_model.clear();
+                                        f.allowed_tools.clear();
+                                        f.show_advanced = false;
+                                        f.active_field = FormField::Command;
                                         f.error = None;
                                     }
                                     cx.notify();
@@ -612,6 +792,12 @@ impl Render for CronPanel {
                                     if let Some(f) = &mut this.form {
                                         f.runner = CronRunner::Agent(AgentKind::Claude);
                                         f.model = None;
+                                        if f.effort.as_deref() == Some("none") {
+                                            f.effort = None;
+                                        }
+                                        f.sandbox = false;
+                                        f.no_server = false;
+                                        f.print_timeout = None;
                                         f.error = None;
                                     }
                                     this.ensure_models_loaded(AgentKind::Claude);
@@ -628,6 +814,16 @@ impl Render for CronPanel {
                                             f.runner = CronRunner::Agent(AgentKind::Agy);
                                             f.model = None;
                                             f.effort = None;
+                                            f.restricted = false;
+                                            f.worktree = false;
+                                            f.no_session_persistence = false;
+                                            f.deny_prompts = false;
+                                            f.max_budget_usd = None;
+                                            f.fallback_model.clear();
+                                            f.allowed_tools.clear();
+                                            if f.permission == CronPermission::DontAsk {
+                                                f.permission = CronPermission::Standard;
+                                            }
                                             f.error = None;
                                         }
                                         this.ensure_models_loaded(AgentKind::Agy);
@@ -720,11 +916,12 @@ impl Render for CronPanel {
                             ),
                     );
 
-                let mut perm_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for perm in [CronPermission::Standard, CronPermission::Auto] {
+                let is_background = form.effective_mode(self.scope) == CronMode::Background;
+                let mut mode_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                for &perm in permission_options(agent_kind) {
                     let selected = form.permission == perm;
-                    perm_chips = perm_chips.child(
-                        option_chip(perm.label(agent_kind), selected).on_mouse_down(
+                    mode_chips = mode_chips.child(
+                        option_chip(permission_label(perm), selected).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
                                 if let Some(f) = &mut this.form {
@@ -735,7 +932,8 @@ impl Render for CronPanel {
                         ),
                     );
                 }
-                perm_chips = perm_chips.child(
+
+                let mut flag_chips = div().flex().flex_row().flex_wrap().gap(px(4.0)).child(
                     option_chip("Full access", form.full_access).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _window, cx| {
@@ -746,6 +944,96 @@ impl Render for CronPanel {
                         }),
                     ),
                 );
+                if agent_kind == AgentKind::Agy {
+                    flag_chips = flag_chips
+                        .child(option_chip("Sandbox", form.sandbox).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.sandbox = !f.sandbox;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(option_chip("No server", form.no_server).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.no_server = !f.no_server;
+                                }
+                                cx.notify();
+                            }),
+                        ));
+                    if is_background {
+                        flag_chips = flag_chips.child(
+                            option_chip("No skills", form.disable_slash_commands).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.disable_slash_commands = !f.disable_slash_commands;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                } else {
+                    flag_chips = flag_chips
+                        .child(option_chip("Restricted", form.restricted).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.restricted = !f.restricted;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(option_chip("Worktree", form.worktree).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.worktree = !f.worktree;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            option_chip("No skills", form.disable_slash_commands).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.disable_slash_commands = !f.disable_slash_commands;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    if is_background {
+                        flag_chips = flag_chips
+                            .child(
+                                option_chip("No history", form.no_session_persistence)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                            if let Some(f) = &mut this.form {
+                                                f.no_session_persistence =
+                                                    !f.no_session_persistence;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(option_chip("Deny prompts", form.deny_prompts).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                    if let Some(f) = &mut this.form {
+                                        f.deny_prompts = !f.deny_prompts;
+                                    }
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                }
 
                 box_div = box_div.child(
                     div()
@@ -785,35 +1073,258 @@ impl Render for CronPanel {
                             .child(effort_chips),
                     );
                 }
-                box_div = box_div.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .child("Permissions"),
-                        )
-                        .child(perm_chips),
-                );
+                box_div = box_div
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .child("Execution mode"),
+                            )
+                            .child(mode_chips),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .child("Flags"),
+                            )
+                            .child(flag_chips),
+                    );
 
-                if form.full_access {
+                if is_background {
+                    if agent_kind == AgentKind::Agy {
+                        let mut timeout_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                        for timeout in PRINT_TIMEOUTS {
+                            let label = timeout.unwrap_or("None");
+                            let selected = form.print_timeout.as_deref() == *timeout;
+                            let owned = timeout.map(str::to_owned);
+                            timeout_chips = timeout_chips.child(
+                                option_chip(label, selected).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        if let Some(f) = &mut this.form {
+                                            f.print_timeout = owned.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        if let Some(custom) = form
+                            .print_timeout
+                            .as_deref()
+                            .filter(|v| !PRINT_TIMEOUTS.contains(&Some(*v)))
+                        {
+                            timeout_chips =
+                                timeout_chips.child(option_chip(custom.to_owned(), true));
+                        }
+                        box_div = box_div.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_COLOR))
+                                        .child("Print timeout (--print-timeout)"),
+                                )
+                                .child(timeout_chips),
+                        );
+                    } else {
+                        let mut budget_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                        for budget in MAX_BUDGETS {
+                            let label = match budget {
+                                None => "None".to_owned(),
+                                Some(v) => format!("${v}"),
+                            };
+                            let selected = form.max_budget_usd.as_deref() == *budget;
+                            let owned = budget.map(str::to_owned);
+                            budget_chips = budget_chips.child(
+                                option_chip(label, selected).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        if let Some(f) = &mut this.form {
+                                            f.max_budget_usd = owned.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        if let Some(custom) = form
+                            .max_budget_usd
+                            .as_deref()
+                            .filter(|v| !MAX_BUDGETS.contains(&Some(*v)))
+                        {
+                            budget_chips =
+                                budget_chips.child(option_chip(format!("${custom}"), true));
+                        }
+                        box_div = box_div.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_COLOR))
+                                        .child("Max budget (--max-budget-usd)"),
+                                )
+                                .child(budget_chips),
+                        );
+                    }
+
+                    let mut fmt_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                    for fmt in OUTPUT_FORMATS {
+                        let label = fmt.unwrap_or("text");
+                        let selected = form.output_format.as_deref() == *fmt;
+                        let owned = fmt.map(str::to_owned);
+                        fmt_chips = fmt_chips.child(option_chip(label, selected).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.output_format = owned.clone();
+                                }
+                                cx.notify();
+                            }),
+                        ));
+                    }
                     box_div = box_div.child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xf87171))
-                            .child("Bypasses approval prompts (--dangerously-skip-permissions). Use only for trusted tasks."),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_COLOR))
+                                    .child("Print output (--output-format)"),
+                            )
+                            .child(fmt_chips),
                     );
                 }
-                if form.sudo {
+
+                if form.full_access {
+                    let msg = if agent_kind == AgentKind::Agy && form.sandbox {
+                        "Full access (--dangerously-skip-permissions) bypasses prompts and sandbox restrictions."
+                    } else if agent_kind == AgentKind::Claude && form.restricted {
+                        "Restricted mode (--restricted) refuses Full access / bypassPermissions."
+                    } else {
+                        "Bypasses approval prompts (--dangerously-skip-permissions). Use only for trusted tasks."
+                    };
                     box_div = box_div.child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(0xf87171))
-                            .child("`sudo` was removed from agent jobs (`agy`/`claude` live in ~/.local/bin and need your $HOME). Save to update."),
+                            .child(msg),
                     );
+                }
+
+                let adv_count = form.advanced_count(self.scope);
+                let adv_label = match (form.show_advanced, adv_count) {
+                    (true, 0) => "Advanced options ▾".to_owned(),
+                    (true, n) => format!("Advanced options ({n}) ▾"),
+                    (false, 0) => "Advanced options ▸".to_owned(),
+                    (false, n) => format!("Advanced options ({n}) ▸"),
+                };
+                box_div = box_div.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_COLOR))
+                        .hover(|d| d.text_color(rgb(TEXT_PRIMARY)))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.show_advanced = !f.show_advanced;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(adv_label),
+                );
+
+                if form.show_advanced {
+                    let mut adv_box = div()
+                        .pl(px(8.0))
+                        .border_l_1()
+                        .border_color(rgb(BORDER_COLOR))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(field_row("Agent (--agent)", &form.agent_name, FormField::AgentName))
+                        .child(field_row(
+                            "Extra dirs (--add-dir, comma-separated)",
+                            &form.add_dirs,
+                            FormField::AddDirs,
+                        ));
+
+                    if agent_kind == AgentKind::Agy {
+                        let mut effort_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                        for level in EFFORT_LEVELS_AGY {
+                            let label = level.unwrap_or("Default");
+                            let selected = form.effort.as_deref() == *level;
+                            let owned = level.map(str::to_owned);
+                            effort_chips = effort_chips.child(
+                                option_chip(label, selected).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        if let Some(f) = &mut this.form {
+                                            f.effort = owned.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        adv_box = adv_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_COLOR))
+                                        .child("Effort override (--effort)"),
+                                )
+                                .child(effort_chips),
+                        );
+                    } else {
+                        adv_box = adv_box
+                            .child(field_row(
+                                "Fallback model (--fallback-model, e.g. sonnet,haiku)",
+                                &form.fallback_model,
+                                FormField::FallbackModel,
+                            ))
+                            .child(field_row(
+                                "Allowed tools (--allowed-tools, e.g. Read,Bash(git *))",
+                                &form.allowed_tools,
+                                FormField::AllowedTools,
+                            ));
+                    }
+
+                    if is_background {
+                        adv_box = adv_box.child(field_row(
+                            "JSON schema (--json-schema, inline JSON or file path)",
+                            &form.json_schema,
+                            FormField::JsonSchema,
+                        ));
+                    }
+
+                    box_div = box_div.child(adv_box);
                 }
 
                 box_div = box_div
@@ -826,7 +1337,7 @@ impl Render for CronPanel {
                             .font_family(FONT_FAMILY)
                             .text_size(px(10.0))
                             .text_color(rgb(TEXT_COLOR))
-                            .child(form.composed_command(self.scope)),
+                            .child(form.preview_command(self.scope)),
                     );
             } else {
                 box_div = box_div
@@ -1467,7 +1978,7 @@ impl Render for CronPanel {
                                     .font_family(FONT_FAMILY)
                                     .text_size(px(11.0))
                                     .text_color(rgb(0xcccccc))
-                                    .child(job.command),
+                                    .child(job.command.to_shell_line(job.mode)),
                             )
                             .child(
                                 div()

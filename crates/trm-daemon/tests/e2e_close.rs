@@ -14,8 +14,8 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo, ProjectId,
-    ProtocolError, ServerMessage, SessionId, TabId, TabInfo, read_frame, write_frame,
+    ClientMessage, CronCommand, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo,
+    ProjectId, ProtocolError, ServerMessage, SessionId, TabId, TabInfo, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -304,10 +304,6 @@ fn closing_a_tab_ends_everything_started_from_it_and_nothing_else() -> TestResul
         client.panes()?.iter().map(|p| p.id).collect::<Vec<_>>(),
         [sibling]
     );
-    match client.call(&ClientMessage::ListSessions)? {
-        ServerMessage::Sessions { sessions } => assert_eq!(sessions, [sibling]),
-        other => return Err(format!("expected Sessions, got {other:?}").into()),
-    }
     for request in [
         ClientMessage::CloseTab { tab: doomed },
         ClientMessage::InspectTab { tab: doomed },
@@ -362,14 +358,16 @@ fn repeat_job(command: &str) -> Result<(usize, Vec<CronRunInfo>), Box<dyn Error>
         project: Some(project),
         name: "often".to_owned(),
         schedule: "every 1s".to_owned(),
-        command: command.to_owned(),
+        command: CronCommand::shell(command),
         mode: CronMode::PersistentPane,
     })? {
         ServerMessage::CronJobCreated { .. } => {}
         other => return Err(format!("expected CronJobCreated, got {other:?}").into()),
     }
-    let runs = eventually("eight runs", || {
-        Ok(Some(client.runs()?).filter(|runs| runs.len() >= 8))
+    let runs = eventually("eight finished runs", || {
+        Ok(Some(client.runs()?).filter(|runs| {
+            runs.len() >= 8 && runs.iter().all(|r| r.status != CronRunStatus::Running)
+        }))
     })?;
     Ok((client.tabs()?.len(), runs))
 }

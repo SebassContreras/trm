@@ -14,8 +14,8 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION,
-    ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
+    ClientMessage, CronCommand, CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus,
+    PROTOCOL_VERSION, ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -140,7 +140,7 @@ impl Client {
             project,
             name: name.to_owned(),
             schedule: schedule.to_owned(),
-            command: command.to_owned(),
+            command: CronCommand::shell(command),
             mode,
         })
     }
@@ -345,7 +345,7 @@ fn bad_requests_get_typed_errors_and_leave_nothing_behind() -> TestResult {
     let empty = client.job(project, "j", "every 1m", "   ", CronMode::Background)?;
     assert!(matches!(
         empty,
-        ServerMessage::Error(ProtocolError::InvalidName)
+        ServerMessage::Error(ProtocolError::InvalidCommand { .. })
     ));
     let orphan = client.job(
         ProjectId(999),
@@ -410,7 +410,7 @@ fn global_cron_persists_updates_survives_project_removal_and_rejects_pane_mode()
         job: global.id,
         name: "global-clean-v2".to_owned(),
         schedule: "every 1h".to_owned(),
-        command: "echo hi".to_owned(),
+        command: CronCommand::shell("echo hi"),
         mode: CronMode::Background,
     })? {
         ServerMessage::CronJobUpdated { job } => job,

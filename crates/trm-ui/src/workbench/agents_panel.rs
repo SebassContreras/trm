@@ -35,10 +35,6 @@ impl AgentsPanel {
             focus: cx.focus_handle(),
         }
     }
-
-    pub fn has_expanded(&self) -> bool {
-        false
-    }
 }
 
 impl BasePanel for AgentsPanel {

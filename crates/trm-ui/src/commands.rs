@@ -76,8 +76,6 @@ pub enum Mode {
     Commands,
     /// The text box holds the WSL folder of a project about to be created.
     NewProject,
-    /// The text box holds `name :: schedule :: mode :: command`.
-    NewCronJob,
     /// The text box holds an IANA time zone name.
     SetTimezone,
 }
@@ -116,13 +114,6 @@ impl Palette {
         }
         let next = (self.selected as isize + step).rem_euclid(len as isize);
         self.selected = next as usize;
-    }
-
-    /// Turns the text box into the prompt of a new scheduled job.
-    pub fn ask_for_cron_job(&mut self) {
-        self.mode = Mode::NewCronJob;
-        self.query.clear();
-        self.selected = 0;
     }
 
     /// Turns the text box into the time-zone prompt, starting from the current zone.

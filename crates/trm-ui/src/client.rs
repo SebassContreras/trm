@@ -886,16 +886,14 @@ impl Handle {
             .post(ClientMessage::ApplyTemplate { project, scope });
     }
 
-    pub fn save_workbench_layout(&self, scope: WorkbenchScope, json: String) {
-        self.shared.post(ClientMessage::SetWorkbenchLayout {
-            scope,
-            json: Some(json),
-        });
+    pub fn save_workbench_layout(&self, json: String) {
+        self.shared
+            .post(ClientMessage::SetWorkbenchLayout { json: Some(json) });
     }
 
-    pub fn reset_workbench_layout(&self, scope: WorkbenchScope) {
+    pub fn reset_workbench_layout(&self) {
         self.shared
-            .post(ClientMessage::SetWorkbenchLayout { scope, json: None });
+            .post(ClientMessage::SetWorkbenchLayout { json: None });
     }
 
     pub fn close_project(&self, project: ProjectId) {
@@ -1192,7 +1190,7 @@ impl Handle {
         project: Option<ProjectId>,
         name: String,
         schedule: String,
-        command: String,
+        command: trm_proto::CronCommand,
         mode: CronMode,
     ) {
         self.shared.post(ClientMessage::CreateCronJob {
@@ -1209,7 +1207,7 @@ impl Handle {
         job: CronJobId,
         name: String,
         schedule: String,
-        command: String,
+        command: trm_proto::CronCommand,
         mode: CronMode,
     ) {
         self.shared.post(ClientMessage::UpdateCronJob {
@@ -1532,107 +1530,6 @@ impl Shared {
             },
         )?;
         match read_message(&mut reader)? {
-            ServerMessage::Processes { processes } => {
-                lock(&self.model).processes = processes;
-            }
-            ServerMessage::SessionKilled { session } => {
-                lock(&self.model).processes.retain(|p| p.session != session);
-            }
-            ServerMessage::CronRunKilled { run } => {
-                let mut model = lock(&self.model);
-                if let Some(entry) = model.cron_runs.iter_mut().find(|r| r.id == run) {
-                    entry.status = trm_proto::CronRunStatus::Failed;
-                    entry.summary = "killed by the user".to_owned();
-                }
-            }
-            ServerMessage::CronJobTriggered { pane, .. } => {
-                self.post(ClientMessage::ListCronRuns {
-                    job: None,
-                    limit: CRON_RUNS_SHOWN,
-                });
-                if pane.is_some() {
-                    self.post(ClientMessage::ListTabs);
-                    self.post(ClientMessage::ListPanes);
-                }
-            }
-            ServerMessage::CronRunArtifacts { run, artifacts } => {
-                lock(&self.model).cron_artifacts.insert(run, artifacts);
-            }
-            ServerMessage::CronRunLog {
-                run,
-                content,
-                total_size,
-                ..
-            } => {
-                lock(&self.model)
-                    .cron_logs
-                    .insert(run, (content, total_size));
-            }
-            ServerMessage::CronArtifactPathResolved { windows_path, .. } => {
-                open_windows_path(&windows_path);
-            }
-            ServerMessage::LaunchFailed {
-                exit_code, tail, ..
-            } => {
-                let code = exit_code.map_or_else(|| "signal".to_owned(), |c| format!("exit {c}"));
-                let last = tail
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("command failed")
-                    .trim();
-                lock(&self.model).notice = Some(format!("Launch failed ({code}): {last}"));
-            }
-            ServerMessage::WindowsPathResolved { linux_path } => {
-                let name = wsl_path::folder_name(&linux_path);
-                if wsl_path::is_windows_drive_mount(&linux_path) {
-                    lock(&self.model).notice = Some(
-                        "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files."
-                            .to_owned(),
-                    );
-                }
-                self.post(ClientMessage::CreateProject {
-                    name,
-                    root: linux_path,
-                });
-            }
-            ServerMessage::WorkbenchLayout { scope, json } => {
-                if scope == WorkbenchScope::Global {
-                    lock(&self.model).workbench_global = Some(json);
-                }
-            }
-            ServerMessage::ProjectClosed { project } => {
-                lock(&self.model).purge_project(project, false);
-            }
-            ServerMessage::ProjectRemoved { project } => {
-                lock(&self.model).purge_project(project, true);
-            }
-            ServerMessage::ProjectFolderDeleted { .. } => {
-                lock(&self.model).notice = Some("Project folder moved to trash.".to_owned());
-            }
-            ServerMessage::TemplateSaved { scope, template } => {
-                let mut model = lock(&self.model);
-                if scope == WorkbenchScope::Global {
-                    model.global_template = Some(template);
-                }
-                model.notice = Some("Saved workspace template.".to_owned());
-            }
-            ServerMessage::Template { scope, template } => {
-                if scope == WorkbenchScope::Global {
-                    lock(&self.model).global_template = template;
-                }
-            }
-            ServerMessage::TemplateApplied { .. } => {}
-            ServerMessage::PanePinned { session, cells } => {
-                if let Some(pane) = lock(&self.model).panes.get_mut(&session) {
-                    pane.info.pinned_cells = cells;
-                }
-            }
-            ServerMessage::AgentModels { agent, models } => {
-                let mut model = lock(&self.model);
-                model.agent_models_loading.remove(&agent);
-                model.agent_models.insert(agent, models);
-            }
             ServerMessage::Hello { .. } => {}
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(Box::new(other))),
@@ -1645,9 +1542,7 @@ impl Shared {
         self.post(ClientMessage::ListProjects);
         self.post(ClientMessage::ListTabs);
         self.post(ClientMessage::ListPanes);
-        self.post(ClientMessage::GetWorkbenchLayout {
-            scope: WorkbenchScope::Global,
-        });
+        self.post(ClientMessage::GetWorkbenchLayout);
         self.post(ClientMessage::GetTemplate {
             scope: WorkbenchScope::Global,
         });
@@ -1710,23 +1605,6 @@ impl Shared {
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::AGENTS)
-                    .union(DirtyFlags::PROCESSES)
-            }
-            ServerMessage::SessionCreated { session } => {
-                // The bootstrap pane: output may follow before the lists come back.
-                let info = PaneInfo {
-                    id: session,
-                    tab: TabId(0),
-                    name: String::new(),
-                    running: true,
-                    pinned_cells: None,
-                };
-                self.add_pane(sync, info, cols, rows);
-                self.post(ClientMessage::ListProjects);
-                self.post(ClientMessage::ListTabs);
-                self.post(ClientMessage::ListPanes);
-                DirtyFlags::TERMINAL
-                    .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::PaneCreated { pane, tab } => {
@@ -2172,10 +2050,8 @@ impl Shared {
                 });
                 dirty
             }
-            ServerMessage::WorkbenchLayout { scope, json } => {
-                if scope == WorkbenchScope::Global {
-                    lock(&self.model).workbench_global = Some(json);
-                }
+            ServerMessage::WorkbenchLayout { json } => {
+                lock(&self.model).workbench_global = Some(json);
                 DirtyFlags::CHROME.union(DirtyFlags::SETTINGS)
             }
             ServerMessage::ProjectClosed { project } => {
@@ -2229,7 +2105,6 @@ impl Shared {
             }
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
-            | ServerMessage::Sessions { .. }
             | ServerMessage::Attached { .. }
             // Only the `trm` CLI asks for screen text.
             | ServerMessage::ScreenText { .. } => DirtyFlags::NONE,

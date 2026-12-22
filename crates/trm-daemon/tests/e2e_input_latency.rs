@@ -11,7 +11,7 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, PROTOCOL_VERSION, ServerMessage, SessionId, read_frame, write_frame,
+    ClientMessage, PROTOCOL_VERSION, Placement, ServerMessage, SessionId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -71,15 +71,36 @@ impl BridgeClient {
     }
 
     fn create_session(&mut self) -> Result<SessionId, Box<dyn Error>> {
-        self.send(&ClientMessage::CreateSession {
+        self.send(&ClientMessage::CreateProject {
+            name: "test".to_owned(),
+            root: "/tmp".to_owned(),
+        })?;
+        let project = match self.next_message()? {
+            ServerMessage::ProjectCreated { project } => project.id,
+            other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
+        };
+        self.send(&ClientMessage::CreateTab {
+            project,
+            title: "main".to_owned(),
+        })?;
+        let tab = match self.next_message()? {
+            ServerMessage::TabCreated { tab } => tab.id,
+            other => return Err(format!("expected TabCreated, got {other:?}").into()),
+        };
+        self.send(&ClientMessage::CreatePane {
+            tab,
+            name: None,
             cols: 100,
             rows: 30,
+            placement: Placement::Beside,
+            command: None,
+            cwd: None,
         })?;
         loop {
             match self.next_message()? {
-                ServerMessage::SessionCreated { session } => return Ok(session),
+                ServerMessage::PaneCreated { pane, .. } => return Ok(pane.id),
                 ServerMessage::PtyOutput { .. } | ServerMessage::AgentStatus { .. } => continue,
-                other => return Err(format!("expected SessionCreated, got {other:?}").into()),
+                other => return Err(format!("expected PaneCreated, got {other:?}").into()),
             }
         }
     }

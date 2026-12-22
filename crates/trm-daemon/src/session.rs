@@ -545,6 +545,9 @@ impl Session {
     }
 }
 
+type SessionNames = (String, String, String);
+type RemovedSession = (Arc<Session>, SessionNames);
+
 #[derive(Clone)]
 struct ClosingSession {
     marker: Marker,
@@ -641,13 +644,6 @@ impl Sessions {
         Ok(session)
     }
 
-    /// Ids of the live sessions, ascending.
-    pub fn ids(&self) -> Vec<SessionId> {
-        let mut ids: Vec<SessionId> = lock(&self.map).values().map(|s| s.id()).collect();
-        ids.sort_by_key(|id| id.0);
-        ids
-    }
-
     /// Every pane of the workspace, running or not.
     pub fn panes(&self) -> Result<Vec<PaneInfo>, ProtocolError> {
         let running = lock(&self.map);
@@ -675,12 +671,12 @@ impl Sessions {
     ) -> Result<(Arc<Session>, Pump, PaneInfo, TabInfo), ProtocolError> {
         // Checked first so an invalid size or command leaves nothing behind in the workspace.
         winsize(request.cols, request.rows)?;
-        if let Some(argv) = request.command {
-            if argv.is_empty() || argv.iter().any(|arg| arg.is_empty() || arg.contains('\0')) {
-                return Err(ProtocolError::InvalidCommand {
-                    reason: "command argv must be non-empty and contain no NUL bytes".to_owned(),
-                });
-            }
+        if let Some(argv) = request.command
+            && (argv.is_empty() || argv.iter().any(|arg| arg.is_empty() || arg.contains('\0')))
+        {
+            return Err(ProtocolError::InvalidCommand {
+                reason: "command argv must be non-empty and contain no NUL bytes".to_owned(),
+            });
         }
         let validated_cwd = match request.cwd {
             Some(dir) => {
@@ -909,7 +905,7 @@ impl Sessions {
         (project_name, tab_title, pane.name)
     }
 
-    fn begin_closing(&self, removed: &[(Arc<Session>, (String, String, String))]) {
+    fn begin_closing(&self, removed: &[RemovedSession]) {
         if removed.is_empty() {
             return;
         }
