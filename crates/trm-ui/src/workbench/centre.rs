@@ -7,7 +7,7 @@ use alacritty_terminal::selection::SelectionType;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    Size, Window,
+    ScrollDelta, ScrollEvent, Size, Window,
     component::{
         ElementExt as _,
         dock::{BasePanel, Panel, PanelEvent},
@@ -28,7 +28,7 @@ use crate::{
     AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, FONT_FAMILY,
     LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR,
     TAB_ACTIVE_COLOR, TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
-    client::{Handle, Status},
+    client::{Handle, ScrollModifiers, Status},
     geometry::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
         neighbor, ratio_for, with_ratio,
@@ -136,6 +136,7 @@ pub struct CentrePanel {
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
     pane_area_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scroll_remainder: HashMap<SessionId, f32>,
 }
 
 impl CentrePanel {
@@ -157,6 +158,7 @@ impl CentrePanel {
                 Point::default(),
                 Size::new(px(900.0), px(600.0)),
             ))),
+            scroll_remainder: HashMap::new(),
         }
     }
 
@@ -367,6 +369,31 @@ impl CentrePanel {
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    fn on_pane_scroll(&mut self, pane: SessionId, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let raw_lines = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / LINE_HEIGHT,
+        };
+        if !raw_lines.is_finite() || raw_lines == 0.0 {
+            return;
+        }
+        let acc = self.scroll_remainder.entry(pane).or_insert(0.0);
+        let total = *acc + raw_lines;
+        let whole = total.trunc() as i32;
+        *acc = total - (whole as f32);
+        if whole == 0 {
+            return;
+        }
+        let spot = self.spot(pane, event.position);
+        let modifiers = ScrollModifiers {
+            shift: event.modifiers.shift,
+            alt: event.modifiers.alt,
+            control: event.modifiers.control,
+        };
+        self.handle.scroll_pane(pane, whole, spot, modifiers);
+        cx.notify();
     }
 
     fn on_divider_press(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -772,10 +799,15 @@ impl Render for CentrePanel {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
                 let pane_git: Option<&PaneGitInfo> = pane_git_map.get(&id);
-                let rows_data = self.handle.read(|m| {
+                let (rows_data, display_offset) = self.handle.read(|m| {
                     m.panes
                         .get(&id)
-                        .map(|pane| crate::capture_grid(pane, is_focused))
+                        .map(|pane| {
+                            (
+                                crate::capture_grid(pane, is_focused),
+                                pane.term.grid().display_offset(),
+                            )
+                        })
                         .unwrap_or_default()
                 });
                 let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
@@ -852,6 +884,32 @@ impl Render for CentrePanel {
                     .items_center()
                     .children(pane_git.map(render_git_strip));
 
+                let scroll_badge = (display_offset > 0).then(|| {
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgb(BORDER_COLOR))
+                        .bg(rgb(SIDEBAR_COLOR))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
+                        .cursor_pointer()
+                        .child(format!("↑ {display_offset}"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle.scroll_to_bottom(id);
+                                cx.notify();
+                            }),
+                        )
+                });
+
                 let header = div()
                     .flex_none()
                     .h(px(PANE_HEADER_HEIGHT))
@@ -876,6 +934,7 @@ impl Render for CentrePanel {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .children(scroll_badge)
                             .children(pin_button)
                             .child(
                                 div()
@@ -983,6 +1042,9 @@ impl Render for CentrePanel {
                             cx.notify();
                         }),
                     )
+                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
+                        this.on_pane_scroll(id, event, cx);
+                    }))
                     .child(header)
                     .child(
                         div()

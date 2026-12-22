@@ -20,10 +20,10 @@ use std::{
 
 use alacritty_terminal::{
     event::{Event, EventListener},
-    grid::Dimensions,
-    index::{Column, Line, Point, Side},
+    grid::{Dimensions, Scroll},
+    index::{Column, Point, Side},
     selection::{Selection, SelectionType},
-    term::{Config, Term},
+    term::{Config, Term, TermMode, viewport_to_point},
     vte::ansi::Processor,
 };
 use trm_proto::{
@@ -89,9 +89,8 @@ impl Dimensions for GridSize {
 }
 
 impl GridSpot {
-    fn point(self) -> Point {
-        let line = i32::try_from(self.row).unwrap_or(i32::MAX);
-        Point::new(Line(line), Column(self.col))
+    fn point(self, display_offset: usize) -> Point {
+        viewport_to_point(display_offset, Point::new(self.row, Column(self.col)))
     }
 
     fn side(self) -> Side {
@@ -100,6 +99,44 @@ impl GridSpot {
         } else {
             Side::Left
         }
+    }
+}
+
+/// Modifier keys relevant to terminal mouse-wheel and alternate-scroll encoding.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+
+fn encode_mouse_wheel(
+    out: &mut Vec<u8>,
+    mode: TermMode,
+    button: u8,
+    col: usize,
+    row: usize,
+) {
+    if mode.contains(TermMode::SGR_MOUSE) {
+        use std::io::Write as _;
+        let _ = write!(out, "\x1b[<{button};{col};{row}M");
+    } else if mode.contains(TermMode::UTF8_MOUSE) {
+        out.extend_from_slice(b"\x1b[M");
+        let mut buf = [0u8; 4];
+        for val in [32 + usize::from(button), 32 + col, 32 + row] {
+            if let Some(ch) = u32::try_from(val).ok().and_then(char::from_u32) {
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    } else if col <= 223 && row <= 223 {
+        out.extend_from_slice(&[
+            0x1b,
+            b'[',
+            b'M',
+            32 + button,
+            32 + col as u8,
+            32 + row as u8,
+        ]);
     }
 }
 
@@ -608,7 +645,110 @@ impl Handle {
     }
 
     pub fn send_input(&self, session: SessionId, data: Vec<u8>) {
+        let snapped = {
+            let mut model = lock(&self.shared.model);
+            if let Some(pane) = model.panes.get_mut(&session)
+                && pane.term.grid().display_offset() != 0
+            {
+                pane.term.scroll_display(Scroll::Bottom);
+                true
+            } else {
+                false
+            }
+        };
+        if snapped {
+            self.shared.touch(DirtyFlags::TERMINAL);
+        }
         self.shared.post(ClientMessage::PtyInput { session, data });
+    }
+
+    /// Scrolls a pane by `delta_lines` (> 0 scrolls up into history, < 0 scrolls down).
+    /// When the running application has mouse tracking or alternate scroll enabled (and Shift
+    /// is not held), forwards the wheel event to the PTY instead of scrolling local history.
+    pub fn scroll_pane(
+        &self,
+        session: SessionId,
+        delta_lines: i32,
+        spot: Option<GridSpot>,
+        modifiers: ScrollModifiers,
+    ) {
+        if delta_lines == 0 {
+            return;
+        }
+        let mut pty_bytes: Option<Vec<u8>> = None;
+        let mut scrolled_local = false;
+
+        {
+            let mut model = lock(&self.shared.model);
+            let Some(pane) = model.panes.get_mut(&session) else {
+                return;
+            };
+            let mode = pane.term.mode();
+            let count = delta_lines.unsigned_abs().min(32);
+
+            if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
+                let col = spot
+                    .map_or(1, |s| s.col.saturating_add(1))
+                    .min(usize::from(pane.cols).max(1));
+                let row = spot
+                    .map_or(1, |s| s.row.saturating_add(1))
+                    .min(usize::from(pane.rows).max(1));
+                let mod_bits = (if modifiers.shift { 4 } else { 0 })
+                    | (if modifiers.alt { 8 } else { 0 })
+                    | (if modifiers.control { 16 } else { 0 });
+                let button = (if delta_lines > 0 { 64 } else { 65 }) | mod_bits;
+                let mut out = Vec::new();
+                for _ in 0..count {
+                    encode_mouse_wheel(&mut out, *mode, button, col, row);
+                }
+                if !out.is_empty() {
+                    pty_bytes = Some(out);
+                }
+            } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+                && !modifiers.shift
+            {
+                let seq: &[u8] = match (delta_lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                    (true, true) => b"\x1bOA",
+                    (true, false) => b"\x1b[A",
+                    (false, true) => b"\x1bOB",
+                    (false, false) => b"\x1b[B",
+                };
+                let mut out = Vec::with_capacity(seq.len() * count as usize);
+                for _ in 0..count {
+                    out.extend_from_slice(seq);
+                }
+                pty_bytes = Some(out);
+            } else {
+                let before = pane.term.grid().display_offset();
+                pane.term.scroll_display(Scroll::Delta(delta_lines));
+                scrolled_local = pane.term.grid().display_offset() != before;
+            }
+        }
+
+        if let Some(data) = pty_bytes {
+            self.shared.post(ClientMessage::PtyInput { session, data });
+        } else if scrolled_local {
+            self.shared.touch(DirtyFlags::TERMINAL);
+        }
+    }
+
+    /// Jumps a pane's viewport back to the live bottom (`display_offset == 0`).
+    pub fn scroll_to_bottom(&self, session: SessionId) {
+        let changed = {
+            let mut model = lock(&self.shared.model);
+            let Some(pane) = model.panes.get_mut(&session) else {
+                return;
+            };
+            if pane.term.grid().display_offset() == 0 {
+                false
+            } else {
+                pane.term.scroll_display(Scroll::Bottom);
+                true
+            }
+        };
+        if changed {
+            self.shared.touch(DirtyFlags::TERMINAL);
+        }
     }
 
     /// Starts selecting text in a pane, replacing any other selection.
@@ -618,7 +758,8 @@ impl Handle {
             pane.term.selection = None;
         }
         if let Some(pane) = model.panes.get_mut(&session) {
-            pane.term.selection = Some(Selection::new(kind, at.point(), at.side()));
+            let offset = pane.term.grid().display_offset();
+            pane.term.selection = Some(Selection::new(kind, at.point(offset), at.side()));
         }
         drop(model);
         self.shared.touch(DirtyFlags::TERMINAL);
@@ -626,10 +767,11 @@ impl Handle {
 
     pub fn extend_selection(&self, session: SessionId, to: GridSpot) {
         let mut model = lock(&self.shared.model);
-        if let Some(pane) = model.panes.get_mut(&session)
-            && let Some(selection) = pane.term.selection.as_mut()
-        {
-            selection.update(to.point(), to.side());
+        if let Some(pane) = model.panes.get_mut(&session) {
+            let offset = pane.term.grid().display_offset();
+            if let Some(selection) = pane.term.selection.as_mut() {
+                selection.update(to.point(offset), to.side());
+            }
         }
         drop(model);
         self.shared.touch(DirtyFlags::TERMINAL);
@@ -2223,6 +2365,133 @@ mod tab_tests {
         handle.start_selection(id, SelectionType::Simple, spot(4, 0, false));
         assert_eq!(handle.finish_selection(id), None);
         assert!(handle.read(|m| m.panes[&id].term.selection.is_none()));
+    }
+
+    #[test]
+    fn scroll_pane_scrolls_history_supports_selection_and_snaps_on_input() {
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let mut m = model(1);
+        let id = SessionId(10);
+        if let Some(pane) = m.panes.get_mut(&id) {
+            let mut processor: Processor = Processor::default();
+            for i in 0..30 {
+                let line = format!("line {i:02}\r\n");
+                processor.advance(&mut pane.term, line.as_bytes());
+            }
+        }
+        let handle = Handle {
+            shared: Arc::new(Shared {
+                model: Mutex::new(m),
+                dirty: DirtySignal::new(DirtyFlags::NONE),
+                requests,
+                default_size: (80, 24),
+            }),
+        };
+
+        handle.scroll_pane(id, 3, None, ScrollModifiers::default());
+        assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 3);
+
+        // Selecting row 0 while scrolled up by 3 hits scrollback line 04 (30 lines + trailing newline -> top was 07).
+        let expected_top = handle.read(|m| {
+            use alacritty_terminal::index::Line;
+            let grid = m.panes[&id].term.grid();
+            let line = Line(-3);
+            (0..7)
+                .map(|c| grid[Point::new(line, Column(c))].c)
+                .collect::<String>()
+        });
+        handle.start_selection(
+            id,
+            SelectionType::Simple,
+            GridSpot {
+                col: 0,
+                row: 0,
+                right_half: false,
+            },
+        );
+        handle.extend_selection(
+            id,
+            GridSpot {
+                col: 6,
+                row: 0,
+                right_half: true,
+            },
+        );
+        assert_eq!(
+            handle.finish_selection(id).as_deref(),
+            Some(expected_top.as_str())
+        );
+
+        // Typing snaps back to the live bottom.
+        handle.send_input(id, b"a".to_vec());
+        assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 0);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(ClientMessage::PtyInput { session, data }) if session == id && data == b"a"
+        ));
+    }
+
+    #[test]
+    fn scroll_pane_forwards_mouse_wheel_and_alternate_scroll_unless_shift_held() {
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let mut m = model(1);
+        let id = SessionId(10);
+        if let Some(pane) = m.panes.get_mut(&id) {
+            let mut processor: Processor = Processor::default();
+            for i in 0..30 {
+                processor.advance(&mut pane.term, format!("line {i:02}\r\n").as_bytes());
+            }
+            processor.advance(&mut pane.term, b"\x1b[?1000h\x1b[?1006h");
+        }
+        let handle = Handle {
+            shared: Arc::new(Shared {
+                model: Mutex::new(m),
+                dirty: DirtySignal::new(DirtyFlags::NONE),
+                requests,
+                default_size: (80, 24),
+            }),
+        };
+
+        let at = Some(GridSpot {
+            col: 4,
+            row: 2,
+            right_half: false,
+        });
+        handle.scroll_pane(id, 2, at, ScrollModifiers::default());
+        assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 0);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(ClientMessage::PtyInput { session, data })
+                if session == id && data == b"\x1b[<64;5;3M\x1b[<64;5;3M"
+        ));
+
+        // Shift overrides mouse mode and scrolls local history.
+        handle.scroll_pane(
+            id,
+            2,
+            at,
+            ScrollModifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 2);
+        assert!(inbox.try_recv().is_err());
+
+        // Disable mouse mode, enable alt-screen + alternate scroll.
+        {
+            let mut guard = lock(&handle.shared.model);
+            if let Some(pane) = guard.panes.get_mut(&id) {
+                pane.term.scroll_display(Scroll::Bottom);
+                let mut processor: Processor = Processor::default();
+                processor.advance(&mut pane.term, b"\x1b[?1000l\x1b[?1049h\x1b[?1007h");
+            }
+        }
+        handle.scroll_pane(id, -1, None, ScrollModifiers::default());
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(ClientMessage::PtyInput { session, data }) if session == id && data == b"\x1b[B"
+        ));
     }
 
     #[test]

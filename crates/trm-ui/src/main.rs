@@ -1250,13 +1250,14 @@ pub(crate) fn capture_grid(pane: &PaneView, focused: bool) -> Vec<Vec<Run>> {
     let colors = term.colors();
     let grid = term.grid();
     let content = term.renderable_content();
-    let (cursor, selection) = (content.cursor.point, content.selection);
+    let (cursor, selection, display_offset) =
+        (content.cursor.point, content.selection, content.display_offset);
     let show_cursor = focused && term.mode().contains(TermMode::SHOW_CURSOR);
     let (cols, rows) = (usize::from(pane.cols), usize::from(pane.rows));
 
     (0..rows)
         .map(|row| {
-            let line = Line(row as i32);
+            let line = Line(row as i32) - display_offset;
             let cursor_col = (show_cursor && cursor.line == line).then_some(cursor.column.0);
             // Skip trailing default-background blank cells to avoid allocating empty runs.
             let mut end_col = cols;
@@ -1651,5 +1652,34 @@ mod gpui_tests {
         window_cx.update(|window, _| {
             assert!(!window.is_fullscreen());
         });
+    }
+
+    #[test]
+    fn capture_grid_renders_scrollback_when_scrolled_up() {
+        use alacritty_terminal::{grid::Scroll, vte::ansi::Processor};
+        use trm_proto::{PaneInfo, SessionId, TabId};
+
+        let mut pane = client::PaneView::for_test(
+            PaneInfo {
+                id: SessionId(1),
+                tab: TabId(1),
+                name: "test".to_owned(),
+                running: true,
+                pinned_cells: None,
+            },
+            80,
+            24,
+        );
+        let mut processor: Processor = Processor::default();
+        for i in 0..30 {
+            processor.advance(&mut pane.term, format!("line {i:02}\r\n").as_bytes());
+        }
+        pane.term.scroll_display(Scroll::Delta(4));
+        let rows = capture_grid(&pane, false);
+        let first_line: String = rows[0].iter().map(|run| run.text.as_str()).collect();
+        assert!(
+            first_line.starts_with("line 03"),
+            "expected scrollback line 03 at top row, got {first_line:?}"
+        );
     }
 }
