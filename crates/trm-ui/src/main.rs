@@ -43,7 +43,7 @@ use gpui_kit::{
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{AgentKind, AgentStatus, ProjectId, SplitAxis, TabId};
+use trm_proto::{AgentStatus, ProjectId, SplitAxis, TabId};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 /// A socket other than the default one, to run a development daemon beside the daily one.
@@ -1115,8 +1115,6 @@ impl TerminalView {
         )
     }
 }
-
-pub(crate) type AgentState = (AgentKind, AgentStatus);
 
 /// Whether the user is being asked before a tab is closed.
 fn asks_to_close(model: &Model) -> bool {

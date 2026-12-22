@@ -25,7 +25,7 @@ use super::{
     catalogue::CENTRE_PANEL_NAME, git_strip::render_git_strip, layout_math::centre_pane_area,
 };
 use crate::{
-    AgentState, BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, FONT_FAMILY,
+    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, FONT_FAMILY,
     LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR,
     TAB_ACTIVE_COLOR, TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
     client::{Handle, ScrollModifiers, Status},
@@ -33,7 +33,7 @@ use crate::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
         neighbor, ratio_for, with_ratio,
     },
-    palette, pane_box, status_dot,
+    palette, pane_box,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1079,17 +1079,17 @@ impl Render for CentrePanel {
             .collect();
 
         let (tabs, active_tab, status) = self.handle.read(|m| {
-            let tabs: Vec<(TabId, String, Option<AgentState>)> = m
+            let tabs: Vec<(TabId, String)> = m
                 .visible_tabs()
                 .iter()
-                .map(|t| (t.id, t.title.clone(), m.tab_agent(t.id)))
+                .map(|t| (t.id, t.title.clone()))
                 .collect();
             (tabs, m.active_tab, m.status.clone())
         });
 
         let tab_buttons: Vec<Div> = tabs
             .into_iter()
-            .map(|(id, title, agent)| {
+            .map(|(id, title)| {
                 let active = active_tab == Some(id);
                 let focus_select = self.focus.clone();
                 let focus_close = self.focus.clone();
@@ -1122,7 +1122,6 @@ impl Render for CentrePanel {
                     } else {
                         div().child(title.clone())
                     })
-                    .children(agent.map(|state| status_dot(state.1)))
                     .child(
                         div()
                             .flex_none()

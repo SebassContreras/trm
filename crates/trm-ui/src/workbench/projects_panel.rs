@@ -18,7 +18,7 @@ use super::{catalogue::PROJECTS_PANEL_NAME, small_button};
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR,
     TAB_ACTIVE_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
-    pick_project_folder_with_handle,
+    pick_project_folder_with_handle, status_dot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,27 +176,20 @@ impl Render for ProjectsPanel {
                 .map(|(id, name, root)| {
                     let active = active_project == Some(id);
                     let menu_open = self.menu_project == Some(id);
-                    let (tabs, panes, crons) =
-                        self.handle.read(|m| m.project_destruction_counts(id));
+                    let ((tabs, panes, crons), agent_statuses) = self.handle.read(|m| {
+                        (
+                            m.project_destruction_counts(id),
+                            m.project_agent_statuses(id),
+                        )
+                    });
 
-                    let row = div()
-                        .flex_none()
-                        .h(px(28.0))
-                        .px(px(12.0))
+                    let header = div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(13.0))
-                        .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_COLOR }))
-                        .bg(rgb(if active {
-                            TAB_ACTIVE_COLOR
-                        } else {
-                            SIDEBAR_COLOR
-                        }))
-                        .cursor_pointer()
                         .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name.clone()))
                         .child(
                             div()
@@ -222,7 +215,25 @@ impl Render for ProjectsPanel {
                                         cx.notify();
                                     }),
                                 ),
-                        )
+                        );
+
+                    let mut row = div()
+                        .flex_none()
+                        .min_h(px(28.0))
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_COLOR }))
+                        .bg(rgb(if active {
+                            TAB_ACTIVE_COLOR
+                        } else {
+                            SIDEBAR_COLOR
+                        }))
+                        .cursor_pointer()
+                        .child(header)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -231,6 +242,18 @@ impl Render for ProjectsPanel {
                                 cx.notify();
                             }),
                         );
+                    if !agent_statuses.is_empty() {
+                        row = row.child(
+                            div()
+                                .mt(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(agent_statuses.into_iter().map(status_dot)),
+                        );
+                    }
 
                     let mut container = div().flex_none().flex().flex_col().child(row);
                     if menu_open {

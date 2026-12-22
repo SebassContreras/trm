@@ -225,6 +225,8 @@ pub enum Placement {
     Bottom,
     /// Splits `target` along `axis`.
     Split(SplitRequest),
+    /// Places all panes side by side as full-height columns sharing width equally (`1/N` each).
+    ColumnsEqual,
 }
 
 /// Deepest accepted layout tree, so a client cannot make the daemon recurse without bound.
@@ -360,6 +362,50 @@ impl Layout {
                 first.split(target, axis, new) || second.split(target, axis, new)
             }
         }
+    }
+
+    /// Builds a balanced split tree along `axis` where every pane receives an equal share
+    /// (`1 / panes.len()`). Returns `None` when `panes` is empty.
+    pub fn equal_split(panes: &[SessionId], axis: SplitAxis) -> Option<Layout> {
+        match panes {
+            [] => None,
+            [only] => Some(Layout::Pane(*only)),
+            _ => {
+                let mid = panes.len() / 2;
+                let ratio = ((mid as f64 / panes.len() as f64) * 1000.0)
+                    .round()
+                    .clamp(1.0, f64::from(MAX_SPLIT_RATIO)) as u16;
+                let first = Self::equal_split(&panes[..mid], axis)?;
+                let second = Self::equal_split(&panes[mid..], axis)?;
+                Some(Layout::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
+            }
+        }
+    }
+
+    /// Returns `true` if every split in the tree uses `axis` (a single pane is trivially uniform).
+    pub fn is_uniform_axis(&self, target: SplitAxis) -> bool {
+        match self {
+            Layout::Pane(_) => true,
+            Layout::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => *axis == target && first.is_uniform_axis(target) && second.is_uniform_axis(target),
+        }
+    }
+
+    /// Appends `new` and distributes all panes in the tab equally side by side as
+    /// full-height columns (each taking `1/N` of the width).
+    pub fn insert_column_equal(self, new: SessionId) -> Layout {
+        let mut panes = self.panes();
+        panes.push(new);
+        Self::equal_split(&panes, SplitAxis::Horizontal).unwrap_or(Layout::Pane(new))
     }
 
     /// Places `new` in a full-width row at the bottom of the tab. If a bottom row already
@@ -1590,6 +1636,81 @@ mod tests {
         wire.push(0xff);
         let err = read_error(&wire);
         assert!(matches!(err, FrameError::Codec(_)), "{err}");
+    }
+
+    #[test]
+    fn insert_column_equal_distributes_width_equally() {
+        let two = Layout::Pane(SessionId(1)).insert_column_equal(SessionId(2));
+        assert_eq!(
+            two,
+            Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 500,
+                first: Box::new(Layout::Pane(SessionId(1))),
+                second: Box::new(Layout::Pane(SessionId(2))),
+            }
+        );
+
+        let three = two.insert_column_equal(SessionId(3));
+        assert_eq!(
+            three,
+            Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 333,
+                first: Box::new(Layout::Pane(SessionId(1))),
+                second: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(SessionId(2))),
+                    second: Box::new(Layout::Pane(SessionId(3))),
+                }),
+            }
+        );
+        assert!(three.is_uniform_axis(SplitAxis::Horizontal));
+        assert!(!three.is_uniform_axis(SplitAxis::Vertical));
+
+        let four = three.insert_column_equal(SessionId(4));
+        assert_eq!(
+            four,
+            Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 500,
+                first: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(SessionId(1))),
+                    second: Box::new(Layout::Pane(SessionId(2))),
+                }),
+                second: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(SessionId(3))),
+                    second: Box::new(Layout::Pane(SessionId(4))),
+                }),
+            }
+        );
+
+        let five = four.insert_column_equal(SessionId(5));
+        assert_eq!(
+            five.panes(),
+            vec![
+                SessionId(1),
+                SessionId(2),
+                SessionId(3),
+                SessionId(4),
+                SessionId(5),
+            ]
+        );
+        assert!(
+            five.validate(&[
+                SessionId(1),
+                SessionId(2),
+                SessionId(3),
+                SessionId(4),
+                SessionId(5),
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

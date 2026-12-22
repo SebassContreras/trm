@@ -718,6 +718,7 @@ impl Store {
                 layout
             }
             (Some(layout), Placement::Bottom) => layout.insert_at_bottom(id),
+            (Some(layout), Placement::ColumnsEqual) => layout.insert_column_equal(id),
             (Some(layout), Placement::Beside) => Layout::Split {
                 axis: SplitAxis::Horizontal,
                 ratio: 500,
@@ -761,7 +762,14 @@ impl Store {
         };
         let (mut info, _) = load_tab(&tx, tab)?;
         tx.execute("DELETE FROM panes WHERE id = ?1", [sql(id.0)])?;
-        info.layout = info.layout.and_then(|layout| layout.without(id));
+        info.layout = info.layout.and_then(|layout| {
+            let next = layout.without(id)?;
+            if next.is_uniform_axis(SplitAxis::Horizontal) {
+                Some(Layout::equal_split(&next.panes(), SplitAxis::Horizontal).unwrap_or(next))
+            } else {
+                Some(next)
+            }
+        });
         if let Some(layout) = &info.layout {
             store_layout(&tx, tab, Some(layout))?;
             if let Layout::Pane(remaining) = layout {
@@ -1309,6 +1317,68 @@ mod tests {
             store.rename_tab(TabId(999), "nope"),
             Err(StoreError::UnknownTab(TabId(999)))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn columns_equal_adds_and_rebalances_on_close() -> TestResult {
+        let store = Store::in_memory()?;
+        let project = store.create_project("app", "/tmp")?;
+        let tab = store.create_tab(project.id, "agents")?.id;
+
+        let (p1, _) = store.create_pane(tab, None, Placement::ColumnsEqual, None, None)?;
+        let (p2, _) = store.create_pane(tab, None, Placement::ColumnsEqual, None, None)?;
+        let (p3, info3) = store.create_pane(tab, None, Placement::ColumnsEqual, None, None)?;
+        let (p4, info4) = store.create_pane(tab, None, Placement::ColumnsEqual, None, None)?;
+
+        assert_eq!(
+            info3.layout,
+            Some(Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 333,
+                first: Box::new(Layout::Pane(p1.id)),
+                second: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(p2.id)),
+                    second: Box::new(Layout::Pane(p3.id)),
+                }),
+            })
+        );
+        assert!(info4.layout.as_ref().is_some_and(|l| l.is_uniform_axis(SplitAxis::Horizontal)));
+
+        // Closing one of 4 columns rebalances the remaining 3 to 333 / 500.
+        let after_del_p4 = store.delete_pane(p2.id)?.ok_or("tab missing")?;
+        assert_eq!(
+            after_del_p4.layout,
+            Some(Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 333,
+                first: Box::new(Layout::Pane(p1.id)),
+                second: Box::new(Layout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(p3.id)),
+                    second: Box::new(Layout::Pane(p4.id)),
+                }),
+            })
+        );
+
+        // Closing one of 3 columns rebalances the remaining 2 to 500 / 500.
+        let after_del_p3 = store.delete_pane(p1.id)?.ok_or("tab missing")?;
+        assert_eq!(
+            after_del_p3.layout,
+            Some(Layout::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 500,
+                first: Box::new(Layout::Pane(p3.id)),
+                second: Box::new(Layout::Pane(p4.id)),
+            })
+        );
+
+        // Closing down to 1 pane leaves a single leaf (100%).
+        let after_del_p4_last = store.delete_pane(p4.id)?.ok_or("tab missing")?;
+        assert_eq!(after_del_p4_last.layout, Some(Layout::Pane(p3.id)));
         Ok(())
     }
 }

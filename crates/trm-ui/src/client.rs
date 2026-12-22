@@ -252,6 +252,7 @@ const BY_URGENCY: [AgentStatus; 4] = [
 ];
 
 /// The most urgent state among `states`.
+#[cfg(test)]
 pub fn most_urgent(
     states: impl Iterator<Item = (AgentKind, AgentStatus)>,
 ) -> Option<(AgentKind, AgentStatus)> {
@@ -360,15 +361,19 @@ impl Model {
         self.active_tab_info()?.layout.as_ref()
     }
 
-    /// The most urgent agent state among the panes of `tab`.
-    pub fn tab_agent(&self, tab: TabId) -> Option<(AgentKind, AgentStatus)> {
-        let layout = self.tabs.iter().find(|t| t.id == tab)?.layout.as_ref()?;
-        most_urgent(
-            layout
-                .panes()
-                .into_iter()
-                .filter_map(|pane| self.agents.get(&pane).copied()),
-        )
+    /// Every open agent's status in `project` (across all its tabs, worktrees and branches),
+    /// ordered with the most urgent first.
+    pub fn project_agent_statuses(&self, project: ProjectId) -> Vec<AgentStatus> {
+        let mut states: Vec<AgentStatus> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.project == project)
+            .filter_map(|tab| tab.layout.as_ref())
+            .flat_map(Layout::panes)
+            .filter_map(|pane| Some(self.agents.get(&pane)?.1))
+            .collect();
+        states.sort_by_key(|status| BY_URGENCY.iter().position(|s| s == status));
+        states
     }
 
     /// The states the agents of `project` are in, each once, the most urgent first.
@@ -902,8 +907,9 @@ impl Handle {
         self.shared.touch(DirtyFlags::CHROME);
     }
 
-    /// Opens a pane at the bottom of the focused tab, or creates a new tab in the active
-    /// project when no tab is open yet. Uses the project's selected launch worktree, if any.
+    /// Opens a pane side by side as an equal-width full-height column in the focused tab, or
+    /// creates a new tab in the active project when no tab is open yet. Uses the project's
+    /// selected launch worktree, if any.
     pub fn launch_bottom(&self, command: Option<Vec<String>>) {
         let request = {
             let mut model = lock(&self.shared.model);
@@ -923,7 +929,7 @@ impl Handle {
                     name,
                     cols,
                     rows,
-                    placement: Placement::Bottom,
+                    placement: Placement::ColumnsEqual,
                     command,
                     cwd,
                 }
@@ -953,12 +959,19 @@ impl Handle {
         if shown.contains(&session) && model.focused != Some(session) {
             model.focused = Some(session);
             // Looking at a pane acknowledges that its agent has finished.
-            if matches!(model.agents.get(&session), Some((_, AgentStatus::Done))) {
+            let cleared_done = if matches!(model.agents.get(&session), Some((_, AgentStatus::Done)))
+            {
                 model.agents.remove(&session);
-            }
+                true
+            } else {
+                false
+            };
             drop(model);
-            self.shared
-                .touch(DirtyFlags::TERMINAL.union(DirtyFlags::AGENTS));
+            let mut flags = DirtyFlags::TERMINAL.union(DirtyFlags::AGENTS);
+            if cleared_done {
+                flags = flags.union(DirtyFlags::PROJECTS);
+            }
+            self.shared.touch(flags);
         }
     }
 
@@ -1790,6 +1803,7 @@ impl Shared {
                 model.agents.insert(session, (agent, status));
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::PROCESSES)
             }
             ServerMessage::AgentStatusLineChanged {
@@ -2255,6 +2269,30 @@ mod tab_tests {
             active_tab: Some(TabId(active)),
             ..Model::new()
         }
+    }
+
+    #[test]
+    fn a_project_shows_every_agent_status_by_urgency() {
+        let mut m = model(1);
+        assert!(m.project_agent_statuses(P).is_empty());
+        m.agents = HashMap::from([
+            (SessionId(10), (AgentKind::Claude, AgentStatus::Working)),
+            (
+                SessionId(20),
+                (AgentKind::Agy, AgentStatus::WaitingApproval),
+            ),
+            (SessionId(30), (AgentKind::Claude, AgentStatus::Working)),
+            (SessionId(90), (AgentKind::Claude, AgentStatus::Idle)),
+        ]);
+        assert_eq!(
+            m.project_agent_statuses(P),
+            [
+                AgentStatus::WaitingApproval,
+                AgentStatus::Working,
+                AgentStatus::Working,
+            ]
+        );
+        assert_eq!(m.project_agent_statuses(Q), [AgentStatus::Idle]);
     }
 
     #[test]
