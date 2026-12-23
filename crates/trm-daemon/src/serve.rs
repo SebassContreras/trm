@@ -659,7 +659,7 @@ fn serve_requests(
                         sessions
                             .store()
                             .set_setting(cron::TIMEZONE_SETTING, &name)?;
-                        cron::reschedule_daily(sessions)?;
+                        cron::reschedule_clock_times(sessions)?;
                         Ok(ServerMessage::Timezone { name })
                     });
                 reply(queue, changed)?;

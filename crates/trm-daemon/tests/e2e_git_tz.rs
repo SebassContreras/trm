@@ -386,6 +386,39 @@ fn the_time_zone_defaults_to_madrid_is_validated_and_moves_daily_jobs() -> TestR
 }
 
 #[test]
+fn a_weekly_job_runs_on_its_day_and_moves_with_the_time_zone() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (project, _) = fx.project("p")?;
+    let set_zone = |name: &str| ClientMessage::SetTimezone {
+        name: name.to_owned(),
+    };
+    fx.call(&set_zone("UTC"))?;
+    let ServerMessage::CronJobCreated { job } = fx.call(&ClientMessage::CreateCronJob {
+        project: Some(project),
+        name: "mondays".to_owned(),
+        schedule: "weekly mon 09:00".to_owned(),
+        command: trm_proto::CronCommand::shell("true"),
+        mode: CronMode::Background,
+    })?
+    else {
+        return Err("no job".into());
+    };
+    assert_eq!(job.schedule, "weekly mon 09:00");
+    // The Unix epoch was a Thursday, so Mondays start four days into each 7-day period.
+    let into_week = |job: &trm_proto::CronJobInfo| job.next_run.map(|t| t % (7 * 86_400));
+    assert_eq!(into_week(&job), Some(4 * 86_400 + 9 * 3600));
+
+    // Tokyo is UTC+9 all year, so Monday 09:00 there is Monday 00:00 UTC.
+    fx.call(&set_zone("Asia/Tokyo"))?;
+    let ServerMessage::CronJobs { jobs } = fx.call(&ClientMessage::ListCronJobs)? else {
+        return Err("no jobs".into());
+    };
+    let moved = jobs.iter().find(|j| j.id == job.id).ok_or("job vanished")?;
+    assert_eq!(into_week(moved), Some(4 * 86_400));
+    Ok(())
+}
+
+#[test]
 fn the_time_zone_survives_a_daemon_restart() -> TestResult {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("state/daemon.sock");

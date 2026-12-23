@@ -2,12 +2,14 @@
 //!
 //! A frame is a `u32` big-endian payload length followed by a `postcard`-encoded message.
 
+pub mod schedule;
+
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -415,7 +417,7 @@ pub struct CronJobInfo {
     /// `None` for global jobs (run in `$HOME`, background mode only).
     pub project: Option<ProjectId>,
     pub name: String,
-    /// `every <n>s|m|h` or `daily HH:MM` (in the configured daemon time zone).
+    /// Text form of a [`schedule::Schedule`]; clock times are in the daemon's time zone.
     pub schedule: String,
     /// Structured shell or agent command run in the project's root (or `$HOME` if global).
     pub command: CronCommand,
@@ -1070,7 +1072,7 @@ pub enum ClientMessage {
         job: Option<CronJobId>,
         limit: u32,
     },
-    /// The time zone `daily HH:MM` schedules are read in.
+    /// The time zone `daily` and `weekly` schedules are read in.
     GetTimezone,
     /// Changes it (an IANA name such as `Europe/Madrid`) and recomputes the next run of every
     /// enabled job.
