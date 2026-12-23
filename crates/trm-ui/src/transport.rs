@@ -20,6 +20,75 @@ pub enum TransportError {
     },
     #[error("invalid SSH host {host:?}: {reason}")]
     InvalidHost { host: String, reason: &'static str },
+    #[error("invalid remote WSL argument {value:?}: {reason}")]
+    InvalidRemoteArg { value: String, reason: &'static str },
+}
+
+/// High-level category for SSH transport failures reported on stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshFailureKind {
+    HostKey,
+    Auth,
+    DaemonNotFound,
+    Unreachable,
+    Unknown,
+}
+
+impl SshFailureKind {
+    /// Classifies OpenSSH / remote shell stderr text without modifying any host config.
+    pub fn classify(stderr: &str) -> Self {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("host key verification failed")
+            || lower.contains("remote host identification has changed")
+            || lower.contains("no matching host key")
+            || lower.contains("offending")
+        {
+            Self::HostKey
+        } else if lower.contains("permission denied")
+            || lower.contains("authentication failed")
+            || lower.contains("too many authentication failures")
+            || lower.contains("no more authentication methods")
+        {
+            Self::Auth
+        } else if lower.contains("command not found")
+            || lower.contains("not found")
+            || lower.contains("no such file or directory")
+            || lower.contains("cannot execute")
+        {
+            Self::DaemonNotFound
+        } else if lower.contains("connection refused")
+            || lower.contains("could not resolve hostname")
+            || lower.contains("connection timed out")
+            || lower.contains("network is unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+        {
+            Self::Unreachable
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Actionable hint shown to the user for SSH failures.
+    pub fn hint(self, host: &str) -> Option<String> {
+        match self {
+            Self::HostKey => Some(format!(
+                "host key rejected; run `ssh {host}` once in a terminal to verify and accept it"
+            )),
+            Self::Auth => Some(format!(
+                "SSH authentication failed; verify your key is loaded in ssh-agent for `{host}`"
+            )),
+            Self::DaemonNotFound => Some(
+                "remote `trm-daemon` was not found; check the Daemon binary path in the Daemons panel"
+                    .to_owned(),
+            ),
+            Self::Unreachable => Some(format!(
+                "could not reach `{host}`; check network connectivity and ~/.ssh/config"
+            )),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// A running `wsl.exe` or `ssh.exe` child running `trm-daemon connect`.
@@ -96,6 +165,33 @@ pub fn validate_ssh_host(host: &str) -> Result<(), TransportError> {
     Ok(())
 }
 
+/// Validates an argument interpolated into a Windows `cmd.exe` remote command line.
+/// Rejects shell metacharacters so `wsl.exe -d <distro> -e <daemon> connect` cannot be injected.
+fn validate_cmd_arg(value: &str, allow_leading_dash: bool) -> Result<(), TransportError> {
+    if value.is_empty() {
+        return Err(TransportError::InvalidRemoteArg {
+            value: value.to_owned(),
+            reason: "value cannot be empty",
+        });
+    }
+    if !allow_leading_dash && value.starts_with('-') {
+        return Err(TransportError::InvalidRemoteArg {
+            value: value.to_owned(),
+            reason: "value cannot start with '-'",
+        });
+    }
+    let is_safe = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | ':' | '@' | '~')
+    };
+    if !value.chars().all(is_safe) {
+        return Err(TransportError::InvalidRemoteArg {
+            value: value.to_owned(),
+            reason: "contains characters unsafe for remote cmd.exe",
+        });
+    }
+    Ok(())
+}
+
 fn build_wsl_command(distro: Option<&str>, daemon_path: &str, socket: Option<&str>) -> Command {
     let mut command = Command::new("wsl.exe");
     if let Some(distro) = distro.filter(|d| !d.is_empty()) {
@@ -138,6 +234,8 @@ fn build_ssh_args(
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
         "-o".to_owned(),
+        "StrictHostKeyChecking=yes".to_owned(),
+        "-o".to_owned(),
         "ServerAliveInterval=15".to_owned(),
         "-o".to_owned(),
         "ServerAliveCountMax=3".to_owned(),
@@ -153,11 +251,11 @@ fn build_ssh_wsl_remote_command(
     daemon_path: &str,
     socket: Option<&str>,
 ) -> Result<String, TransportError> {
-    validate_ssh_host(distro)?;
-    validate_ssh_host(daemon_path)?;
+    validate_cmd_arg(distro, false)?;
+    validate_cmd_arg(daemon_path, false)?;
     let mut cmd = format!("wsl.exe -d {distro} -e {daemon_path} connect");
     if let Some(path) = socket.filter(|s| !s.is_empty()) {
-        validate_ssh_host(path)?;
+        validate_cmd_arg(path, false)?;
         cmd.push_str(" --socket ");
         cmd.push_str(path);
     }
@@ -308,6 +406,9 @@ mod tests {
         if let Ok(args) = args {
             assert!(args.contains(&"-T".to_owned()));
             assert!(args.contains(&"BatchMode=yes".to_owned()));
+            assert!(args.contains(&"StrictHostKeyChecking=yes".to_owned()));
+            assert!(args.contains(&"ServerAliveInterval=15".to_owned()));
+            assert!(args.contains(&"ServerAliveCountMax=3".to_owned()));
             assert!(args.contains(&"--".to_owned()));
             assert!(args.contains(&"dev-server".to_owned()));
         }
@@ -320,5 +421,38 @@ mod tests {
                 Some("wsl.exe -d Debian -e /usr/local/bin/trm-daemon connect")
             );
         }
+    }
+
+    #[test]
+    fn ssh_wsl_remote_command_rejects_cmd_metacharacters() {
+        assert!(build_ssh_wsl_remote_command("Debian&calc", "trm-daemon", None).is_err());
+        assert!(build_ssh_wsl_remote_command("Debian", "trm-daemon|id", None).is_err());
+        assert!(build_ssh_wsl_remote_command("Debian", "trm-daemon", Some("%TEMP%\\s")).is_err());
+        assert!(build_ssh_wsl_remote_command("Debian", "-flag", None).is_err());
+        assert!(build_ssh_wsl_remote_command("Ubuntu-24.04", "/usr/local/bin/trm-daemon", Some("/tmp/trm.sock")).is_ok());
+    }
+
+    #[test]
+    fn ssh_failure_kind_classifies_common_stderr() {
+        assert_eq!(
+            SshFailureKind::classify("Host key verification failed."),
+            SshFailureKind::HostKey
+        );
+        assert_eq!(
+            SshFailureKind::classify("user@host: Permission denied (publickey)."),
+            SshFailureKind::Auth
+        );
+        assert_eq!(
+            SshFailureKind::classify("sh: 1: trm-daemon: not found"),
+            SshFailureKind::DaemonNotFound
+        );
+        assert_eq!(
+            SshFailureKind::classify("ssh: connect to host foo port 22: Connection refused"),
+            SshFailureKind::Unreachable
+        );
+        assert_eq!(
+            SshFailureKind::classify("some unexpected diagnostic"),
+            SshFailureKind::Unknown
+        );
     }
 }
