@@ -132,6 +132,8 @@ pub struct CronPanel {
     daemon_name: Option<String>,
     focus: FocusHandle,
     expanded: HashSet<CronJobId>,
+    /// Jobs whose whole command is shown; it may be a very long prompt.
+    expanded_commands: HashSet<CronJobId>,
     expanded_runs: HashSet<CronRunId>,
     full_log_runs: HashSet<CronRunId>,
     confirm_delete: Option<ConfirmDelete>,
@@ -151,6 +153,7 @@ impl CronPanel {
             daemon_name: None,
             focus: cx.focus_handle(),
             expanded: HashSet::new(),
+            expanded_commands: HashSet::new(),
             expanded_runs: HashSet::new(),
             full_log_runs: HashSet::new(),
             confirm_delete: None,
@@ -195,6 +198,12 @@ impl CronPanel {
         }
     }
 
+    fn toggle_command(&mut self, id: CronJobId) {
+        if !self.expanded_commands.remove(&id) {
+            self.expanded_commands.insert(id);
+        }
+    }
+
     fn toggle_run(&mut self, id: CronRunId, has_dir: bool) {
         if !self.expanded_runs.remove(&id) {
             self.expanded_runs.insert(id);
@@ -210,6 +219,7 @@ impl ToolPanel for CronPanel {
         self.handle = handle;
         self.confirm_delete = None;
         self.expanded.clear();
+        self.expanded_commands.clear();
         self.expanded_runs.clear();
         self.full_log_runs.clear();
     }
@@ -492,7 +502,7 @@ impl CronPanel {
                     .child(next)
                     .child(last),
             )
-            .child(code_block(job.command.to_shell_line(job.mode), cx))
+            .child(self.render_command(job, cx))
             .child(
                 button_row()
                     .child(
@@ -516,6 +526,54 @@ impl CronPanel {
                     .map(|run| self.render_run(run, snap, cx))
                     .collect::<Vec<_>>(),
             )
+    }
+
+    /// What the job runs: its first line, and the rest on demand.
+    fn render_command(&self, job: &CronJobInfo, cx: &mut Context<Self>) -> Div {
+        let id = job.id;
+        let expanded = self.expanded_commands.contains(&id);
+        let command = job.command.to_shell_line(job.mode);
+        let first_line = command.lines().next().unwrap_or_default().to_owned();
+        let theme = cx.theme();
+        let row = row_button(("cron-command", id.0))
+            .accessibility_label("Command")
+            .aria_expanded(expanded)
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(theme.muted_foreground)
+                    .child(disclosure_icon(expanded))
+                    .child("Command")
+                    .when(!expanded, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_family(FONT_FAMILY)
+                                .text_color(theme.foreground)
+                                .child(first_line),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_command(id);
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(row)
+            .when(expanded, |this| {
+                this.child(
+                    code_block(command, cx).debug_selector(|| "cron-command-text".to_owned()),
+                )
+            })
     }
 
     fn render_run(&self, run: &CronRunInfo, snap: &CronSnapshot, cx: &mut Context<Self>) -> Div {
@@ -808,6 +866,12 @@ mod tests {
         });
 
         click(cx, ("cron-job", JOB.0));
+        assert!(cx.debug_bounds("cron-command-text").is_none());
+        click(cx, ("cron-command", JOB.0));
+        assert!(cx.debug_bounds("cron-command-text").is_some());
+        click(cx, ("cron-command", JOB.0));
+        assert!(cx.debug_bounds("cron-command-text").is_none());
+
         click(cx, ("cron-run", RUN.0));
         assert_eq!(
             daemon.next_request(),
@@ -821,6 +885,7 @@ mod tests {
                 ("cron-job", JOB.0).into(),
                 ("cron-run-now", JOB.0).into(),
                 ("cron-edit", JOB.0).into(),
+                ("cron-command", JOB.0).into(),
                 ("cron-toggle", JOB.0).into(),
                 ("cron-delete", JOB.0).into(),
                 ("cron-stop-run", RUN.0).into(),
