@@ -15,6 +15,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
   - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` (`--release` for daily use)
   - `cargo.exe run -p trm-ui --target-dir 'C:\cargo-target\trm'`
 - **Clean rebuild & relaunch (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release`, `--reset-db`)
+- **Rebuild & relaunch only the UI (daemon and shells keep running):** `./scripts/ui-restart.sh` (`--release`)
 - **Dependency hygiene (on-demand):** `cargo machete`
 
 ## Workspace Map
