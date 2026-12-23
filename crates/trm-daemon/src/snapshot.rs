@@ -17,7 +17,7 @@ use alacritty_terminal::{
         Term, TermMode,
         cell::{Cell, Flags},
     },
-    vte::ansi::{Color, NamedColor, Processor},
+    vte::ansi::{Color, NamedColor},
 };
 
 /// Terminal modes replayed as private mode set/reset sequences.
@@ -38,24 +38,21 @@ const PRIVATE_MODES: [(TermMode, u16); 11] = [
 /// Captures `term` as a VT stream no larger than `max_len` bytes. When the stream would be
 /// larger, the oldest scrollback lines are dropped; the visible screen is always kept.
 ///
-/// While the alternate screen is active the primary screen is inspected by swapping to it, and
-/// the alternate screen is then rebuilt from its own dump, so `term` ends up as it started.
-pub fn capture<L: EventListener>(
-    term: &mut Term<L>,
-    processor: &mut Processor,
-    max_len: usize,
-) -> Vec<u8> {
+/// While the alternate screen is active the primary screen is inspected by swapping to it.
+/// Swapping back clears the alternate screen, so its grid is put back from a copy and `term`
+/// ends up as it started.
+pub fn capture<L: EventListener>(term: &mut Term<L>, max_len: usize) -> Vec<u8> {
     let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
     let mut out = String::from("\x1bc");
 
     if alt_screen {
         let alt_body = body(term, 0);
+        let alt_grid = term.grid().clone();
         term.swap_alt();
         let budget = max_len.saturating_sub(alt_body.len() + 1024);
         out.push_str(&fit_body(term, budget));
-        // Entering the alternate screen clears it and remembers the primary cursor.
         term.swap_alt();
-        processor.advance(term, alt_body.as_bytes());
+        *term.grid_mut() = alt_grid;
         out.push_str("\x1b[?1049h");
         out.push_str(&alt_body);
     } else {
@@ -264,7 +261,7 @@ fn color(color: Color, foreground: bool, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::{event::VoidListener, term::Config};
+    use alacritty_terminal::{event::VoidListener, term::Config, vte::ansi::Processor};
 
     use super::*;
 
@@ -308,10 +305,10 @@ mod tests {
 
     #[test]
     fn an_oversized_snapshot_drops_old_scrollback_but_keeps_the_screen() {
-        let (mut term, mut processor) = filled_term(5_000);
-        let full = capture(&mut term, &mut processor, usize::MAX);
+        let (mut term, _) = filled_term(5_000);
+        let full = capture(&mut term, usize::MAX);
         let limit = full.len() / 4;
-        let small = capture(&mut term, &mut processor, limit);
+        let small = capture(&mut term, limit);
         assert!(small.len() <= limit, "{} > {limit}", small.len());
 
         let mut copy = Term::new(Config::default(), &Size(40, 5), VoidListener);
@@ -332,10 +329,35 @@ mod tests {
         processor.advance(&mut term, b"\x1b[?1049h\x1b[2J\x1b[2;3Halt-text");
         let before = text_of(&term);
         let cursor = term.grid().cursor.point;
-        let _ = capture(&mut term, &mut processor, usize::MAX);
+        let _ = capture(&mut term, usize::MAX);
         assert!(term.mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(text_of(&term), before);
         assert_eq!(term.grid().cursor.point, cursor);
+    }
+
+    #[test]
+    fn capturing_is_invisible_to_a_full_screen_program() {
+        // A fixed footer (scroll region), a colour in use and an escape sequence cut in half.
+        let start = b"\x1b[?1049h\x1b[2J\x1b[1;1Hone\r\ntwo\r\nthree\r\nfour\r\nfooter\
+            \x1b[1;4r\x1b[2;1H\x1b[31mred\x1b[3";
+        let rest = b";1Hstill-red";
+        let (mut watched, mut processor) = filled_term(20);
+        let (mut untouched, mut other) = filled_term(20);
+        processor.advance(&mut watched, start);
+        other.advance(&mut untouched, start);
+        let _ = capture(&mut watched, usize::MAX);
+        let _ = capture(&mut watched, usize::MAX);
+        assert_eq!(text_of(&watched), text_of(&untouched));
+        processor.advance(&mut watched, rest);
+        other.advance(&mut untouched, rest);
+        assert_eq!(text_of(&watched), text_of(&untouched));
+        let cell = |term: &Term<VoidListener>| term.grid()[Line(2)][Column(0)].clone();
+        assert_eq!(cell(&watched), cell(&untouched));
+        // The primary screen comes back intact as well.
+        for (term, parser) in [(&mut watched, &mut processor), (&mut untouched, &mut other)] {
+            parser.advance(term, b"\x1b[?1049l");
+        }
+        assert_eq!(text_of(&watched), text_of(&untouched));
     }
 
     #[test]
@@ -345,12 +367,12 @@ mod tests {
             ..Config::default()
         };
         let mut term = Term::new(config.clone(), &Size(40, 5), VoidListener);
-        let mut processor = Processor::default();
+        let mut processor: Processor = Processor::default();
         processor.advance(&mut term, b"\x1b[>5u");
         assert!(term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
         assert!(term.mode().contains(TermMode::REPORT_ALTERNATE_KEYS));
 
-        let data = capture(&mut term, &mut processor, usize::MAX);
+        let data = capture(&mut term, usize::MAX);
         let mut copy = Term::new(config, &Size(40, 5), VoidListener);
         Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::default()
             .advance(&mut copy, &data);

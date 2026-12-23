@@ -6,6 +6,9 @@
 //! it: a client whose queue is full is marked lagging, gets no further output, and is sent a
 //! fresh `Snapshot` as soon as its queue has room. Daemon memory therefore stays bounded and a
 //! stalled client cannot slow the shell, the emulator or any other client.
+//!
+//! Input flows `(clients, emulator replies) -> bounded queue -> input thread -> PTY master`.
+//! Writing to a PTY blocks while its program is not reading, so only that thread ever does it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +22,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, TrySendError},
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -34,10 +37,11 @@ use alacritty_terminal::{
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
     termios::{Winsize, tcgetpgrp, tcsetwinsize},
 };
 use trm_proto::{
-    AgentKind, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
+    AgentKind, AgentStatus, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
     PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError,
     ServerMessage, SessionId, TabId, TabInfo,
 };
@@ -75,6 +79,10 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 /// How often a busy pane is checked for agent state changes; a quiet one is checked on every
 /// idle tick.
 const AGENT_POLL: Duration = Duration::from_millis(250);
+
+/// Messages (of at most `MAX_PTY_CHUNK` bytes) that may wait for a program that is not reading
+/// its input. Further ones are refused with `InputBlocked`.
+const INPUT_QUEUE: usize = 256;
 
 /// Scrollback kept by the daemon's emulator, and therefore restored on reattach.
 const SCROLLBACK_LINES: usize = 10_000;
@@ -120,6 +128,62 @@ impl Dimensions for TermSize {
     }
 }
 
+/// The way into a pane's PTY. Sending never blocks, and messages are never interleaved.
+#[derive(Clone)]
+struct PtyInput {
+    queue: SyncSender<Vec<u8>>,
+}
+
+impl PtyInput {
+    /// Starts the thread that writes to `master`. It ends with the shell or with the last
+    /// `PtyInput`.
+    fn start(master: File) -> io::Result<Self> {
+        // The kernel does not wake a write blocked on a PTY whose program ends, but it does
+        // wake `poll`.
+        let flags = fcntl_getfl(&master)?;
+        fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
+        let (queue, pending) = sync_channel::<Vec<u8>>(INPUT_QUEUE);
+        thread::spawn(move || {
+            for data in pending {
+                // It only fails once the shell is gone, which closes the queue.
+                if write_when_ready(&master, &data).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Self { queue })
+    }
+
+    fn send(&self, data: &[u8]) -> Result<(), TrySendError<()>> {
+        self.queue.try_send(data.to_vec()).map_err(|e| match e {
+            TrySendError::Full(_) => TrySendError::Full(()),
+            TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+        })
+    }
+}
+
+/// Writes all of `data`, waiting while the program does not read. Fails if it is gone.
+fn write_when_ready(mut master: &File, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match master.write(data) {
+            Ok(written) => data = &data[written..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = [PollFd::new(&master, PollFlags::OUT)];
+                match poll(&mut fds, None) {
+                    Ok(_) if fds[0].revents().contains(PollFlags::HUP) => {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Answers the terminal queries the emulator receives (cursor position, device attributes, ...)
 /// by writing the reply to the PTY. The daemon is the only place that answers them; clients
 /// must discard the replies of their own parsers or the shell would see every reply twice.
@@ -128,15 +192,15 @@ impl Dimensions for TermSize {
 /// here. OSC color queries and pixel-size queries are not answered yet.
 #[derive(Clone)]
 struct PtyReplies {
-    writer: Arc<Mutex<File>>,
+    input: PtyInput,
 }
 
 impl EventListener for PtyReplies {
     fn send_event(&self, event: Event) {
         if let Event::PtyWrite(reply) = event
-            && let Err(e) = lock(&self.writer).write_all(reply.as_bytes())
+            && let Err(e) = self.input.send(reply.as_bytes())
         {
-            eprintln!("trm-daemon: cannot write a terminal reply to the PTY: {e}");
+            eprintln!("trm-daemon: cannot send a terminal reply to the PTY: {e}");
         }
     }
 }
@@ -153,7 +217,9 @@ pub struct Session {
     launched_at: Option<Instant>,
     /// Set when the user explicitly closed or killed the session.
     terminated_by_user: AtomicBool,
-    writer: Arc<Mutex<File>>,
+    /// For the size and the foreground process group only; input goes through `input`.
+    master: File,
+    input: PtyInput,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// The agent (`claude`, `agy`, `opencode`) running in the foreground of this pane, if any.
@@ -176,7 +242,7 @@ impl Session {
     /// Resolves the live working directory of this pane via `/proc/<pid>/cwd` (preferring the
     /// PTY foreground process group leader, falling back to the shell leader, then initial root).
     pub fn live_cwd(&self) -> PathBuf {
-        if let Ok(group) = tcgetpgrp(&*lock(&self.writer)) {
+        if let Ok(group) = tcgetpgrp(&self.master) {
             let fg_pid = group.as_raw_nonzero();
             if let Ok(path) = std::fs::read_link(format!("/proc/{fg_pid}/cwd"))
                 && path.is_dir()
@@ -222,9 +288,10 @@ impl Session {
                 len: data.len() as u64,
             });
         }
-        lock(&self.writer)
-            .write_all(data)
-            .map_err(|_| ProtocolError::SessionClosed { session: self.id })
+        self.input.send(data).map_err(|e| match e {
+            TrySendError::Full(()) => ProtocolError::InputBlocked { session: self.id },
+            TrySendError::Disconnected(()) => ProtocolError::SessionClosed { session: self.id },
+        })
     }
 
     /// The pane's screen as text, with up to `history` lines of scrollback before it.
@@ -256,7 +323,7 @@ impl Session {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), ProtocolError> {
         let winsize = winsize(cols, rows)?;
-        tcsetwinsize(&*lock(&self.writer), winsize)
+        tcsetwinsize(&self.master, winsize)
             .map_err(|_| ProtocolError::SessionClosed { session: self.id })?;
         lock(&self.emulator).term.resize(TermSize {
             cols: usize::from(cols),
@@ -300,11 +367,7 @@ impl Session {
             seq: emulator.seq,
             cols: u16::try_from(cols).unwrap_or(u16::MAX),
             rows: u16::try_from(rows).unwrap_or(u16::MAX),
-            data: snapshot::capture(
-                &mut emulator.term,
-                &mut emulator.processor,
-                MAX_SNAPSHOT_LEN,
-            ),
+            data: snapshot::capture(&mut emulator.term, MAX_SNAPSHOT_LEN),
         };
         let current_agent = lock(&self.agent).current();
         let current_status_line = lock(&self.status_line).clone();
@@ -430,7 +493,7 @@ impl Session {
 
     /// The agent owning the PTY's foreground process group, along with its PID and raw cmdline.
     fn foreground_agent(&self) -> Option<(AgentKind, i32, Vec<u8>)> {
-        let group = tcgetpgrp(&*lock(&self.writer)).ok()?;
+        let group = tcgetpgrp(&self.master).ok()?;
         let pid = group.as_raw_nonzero().get();
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let kind = agents::detect(&cmdline)?;
@@ -439,7 +502,7 @@ impl Session {
 
     /// Short description of the foreground process group for the process panel.
     fn foreground_cmd(&self) -> Option<String> {
-        let group = tcgetpgrp(&*lock(&self.writer)).ok()?;
+        let group = tcgetpgrp(&self.master).ok()?;
         let pid = group.as_raw_nonzero();
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let parts: Vec<String> = cmdline
@@ -1060,31 +1123,47 @@ impl Sessions {
         Ok(())
     }
 
-    /// How many shells run in `tab`, and the names of the other processes started from them.
+    /// How many terminals run in `tab`, and the names of the programs in them other than the
+    /// shells the user types into.
     pub fn tab_activity(&self, tab: TabId) -> Result<(u32, Vec<String>), ProtocolError> {
         let panes = self.store.panes_of_tab(tab)?;
-        let markers: Vec<Marker> = {
+        let sessions: Vec<Arc<Session>> = {
             let map = lock(&self.map);
-            panes
-                .iter()
-                .filter_map(|id| Some(map.get(id)?.marker.clone()))
-                .collect()
+            panes.iter().filter_map(|id| map.get(id).cloned()).collect()
         };
         Ok((
-            u32::try_from(markers.len()).unwrap_or(u32::MAX),
-            besides_shells(&markers)?
+            u32::try_from(sessions.len()).unwrap_or(u32::MAX),
+            besides_shells(&sessions)?
                 .into_iter()
                 .map(|process| process.name)
                 .collect(),
         ))
     }
 
-    /// Whether nothing but the shell itself runs in the pane.
+    /// The names of the programs in a pane other than the shell the user types into.
+    pub fn pane_activity(&self, id: SessionId) -> Result<Vec<String>, ProtocolError> {
+        let session = lock(&self.map)
+            .get(&id)
+            .cloned()
+            .ok_or(ProtocolError::UnknownSession { session: id })?;
+        Ok(besides_shells(&[session])?
+            .into_iter()
+            .map(|process| process.name)
+            .collect())
+    }
+
+    /// Whether nothing but the shell itself runs in the pane. A launched agent is idle while
+    /// it waits at its prompt, whatever helpers it keeps running (MCP servers, for instance).
     pub fn is_idle(&self, id: SessionId) -> Result<bool, ProtocolError> {
-        let marker = lock(&self.map).get(&id).map(|s| s.marker.clone());
-        match marker {
-            Some(marker) => Ok(besides_shells(&[marker])?.is_empty()),
-            None => Ok(true),
+        let Some(session) = lock(&self.map).get(&id).cloned() else {
+            return Ok(true);
+        };
+        let agent = lock(&session.agent).current();
+        match agent {
+            Some((_, status)) if session.launched_at.is_some() => {
+                Ok(matches!(status, AgentStatus::Idle | AgentStatus::Done))
+            }
+            _ => Ok(besides_shells(&[session])?.is_empty()),
         }
     }
 
@@ -1115,7 +1194,10 @@ impl Sessions {
         let (child, master) = spawn_shell(winsize, record, &pane_env).map_err(start_failed)?;
         let reader = master.try_clone().map_err(start_failed)?;
 
-        let writer = Arc::new(Mutex::new(master));
+        let input = master
+            .try_clone()
+            .and_then(PtyInput::start)
+            .map_err(start_failed)?;
         let term = Term::new(
             Config {
                 scrolling_history: SCROLLBACK_LINES,
@@ -1127,13 +1209,14 @@ impl Sessions {
                 rows: usize::from(rows),
             },
             PtyReplies {
-                writer: Arc::clone(&writer),
+                input: input.clone(),
             },
         );
         let session = Arc::new(Session {
             id: record.id,
             root: record.root.clone(),
-            writer,
+            master,
+            input,
             marker: Marker::new(&token, child.id()),
             token,
             started: unix_now(),
@@ -1247,12 +1330,18 @@ fn end_processes(
     });
 }
 
-/// The processes of `markers` other than the shells that lead them.
-fn besides_shells(markers: &[Marker]) -> Result<Vec<reaper::Process>, ProtocolError> {
-    let mut processes = reaper::find(markers).map_err(|e| ProtocolError::ProcessLookupFailed {
+/// The processes of `sessions` other than the shells that lead them. The leader of a pane
+/// launched with a command is that program, not a shell, so it counts.
+fn besides_shells(sessions: &[Arc<Session>]) -> Result<Vec<reaper::Process>, ProtocolError> {
+    let markers: Vec<Marker> = sessions.iter().map(|s| s.marker.clone()).collect();
+    let mut processes = reaper::find(&markers).map_err(|e| ProtocolError::ProcessLookupFailed {
         reason: e.to_string(),
     })?;
-    processes.retain(|process| markers.iter().all(|m| m.leader() != process.pid));
+    processes.retain(|process| {
+        sessions
+            .iter()
+            .all(|s| s.launched_at.is_some() || s.marker.leader() != process.pid)
+    });
     Ok(processes)
 }
 
@@ -1415,7 +1504,11 @@ impl Pump {
             match self.reader.read(&mut buf[filled..]) {
                 Ok(0) => return Ok(Batch::Closed(filled)),
                 Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
                 // Linux reports "all slave ends closed" (the shell exited) as EIO.
                 Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
                     return Ok(Batch::Closed(filled));

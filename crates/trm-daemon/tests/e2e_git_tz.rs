@@ -290,6 +290,50 @@ fn a_project_inside_a_repository_sees_paths_relative_to_itself() -> TestResult {
 }
 
 #[test]
+fn a_repository_cannot_run_its_own_program_through_fsmonitor() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (project, root) = fx.project("hostile")?;
+    git(&root, &["init", "-q"])?;
+    fs::write(root.join("f.txt"), "f\n")?;
+    let marker = root.with_file_name("fsmonitor-ran");
+    let hook = format!("touch '{}'; false", marker.display());
+    git(&root, &["config", "core.fsmonitor", &hook])?;
+
+    assert!(matches!(fx.status(project)?, ServerMessage::GitStatus { .. }));
+    fx.diff(project, "f.txt", false)?;
+    assert!(!marker.exists(), "git ran the repository's fsmonitor program");
+    Ok(())
+}
+
+#[test]
+fn a_diff_path_is_a_literal_name_and_not_a_git_pattern() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (_, outer) = fx.project("outer")?;
+    git(&outer, &["init", "-q"])?;
+    fs::create_dir(outer.join("app"))?;
+    fs::write(outer.join("app/x.txt"), "x\n")?;
+    fs::write(outer.join("secret.txt"), "old\n")?;
+    git(&outer, &["add", "."])?;
+    git(&outer, &["commit", "-q", "-m", "first"])?;
+    fs::write(outer.join("secret.txt"), "outside-the-project\n")?;
+    let inner = match fx.call(&ClientMessage::CreateProject {
+        name: "inner".to_owned(),
+        root: outer.join("app").to_string_lossy().into_owned(),
+    })? {
+        ServerMessage::ProjectCreated { project } => project.id,
+        other => return Err(format!("{other:?}").into()),
+    };
+    for staged in [false, true] {
+        let reply = fx.diff(inner, ":/", staged)?;
+        assert!(
+            !format!("{reply:?}").contains("secret.txt"),
+            "the diff left the project: {reply:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn non_repositories_and_escaping_paths_are_typed_errors() -> TestResult {
     let mut fx = Fixture::new()?;
     let (plain, _) = fx.project("plain")?;

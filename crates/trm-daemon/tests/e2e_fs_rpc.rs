@@ -337,3 +337,19 @@ fn a_connection_cannot_watch_more_than_the_limit() -> TestResult {
     assert!(matches!(fx.watch("d0")?, ServerMessage::FsWatching { .. }));
     Ok(())
 }
+
+#[test]
+fn a_named_pipe_is_refused_instead_of_blocking_the_connection() -> TestResult {
+    let mut fx = Fixture::new()?;
+    fx.client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let pipe = fx.root.join("pipe");
+    if !Command::new("mkfifo").arg(&pipe).status()?.success() {
+        return Err("mkfifo failed".into());
+    }
+    let reply = fx.read("pipe", 1024)?;
+    assert!(
+        matches!(reply, ServerMessage::Error(ProtocolError::FsFailed { .. })),
+        "{reply:?}"
+    );
+    Ok(())
+}

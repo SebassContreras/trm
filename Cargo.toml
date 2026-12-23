@@ -12,7 +12,7 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 thiserror = "2"
-rustix = { version = "1", features = ["process", "termios", "stdio", "pty", "event"] }
+rustix = { version = "1", features = ["fs", "process", "termios", "stdio", "pty", "event"] }
 rustix-openpty = "0.2"
 clap = { version = "4", features = ["derive"] }
 alacritty_terminal = "0.26"

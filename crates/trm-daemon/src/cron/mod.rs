@@ -26,7 +26,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
 use trm_proto::{
     CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE,
     MAX_FS_READ, Placement, ProjectId, ProtocolError, SessionId,
@@ -65,6 +64,10 @@ pub const ENV_ARTIFACTS_DIR: &str = "TRM_CRON_ARTIFACTS_DIR";
 
 /// A background run that takes longer than this is killed.
 const RUN_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// A run's `output.log` stops growing here: a job that never stops printing must not fill the
+/// disk that also holds the workspace.
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Tabs a `persistent_pane` job may have open at once. The oldest finished one is closed to
 /// make room; if all are still busy, the run is skipped.
@@ -496,6 +499,7 @@ impl Scheduler {
         let shell_line = job.command.to_shell_line(CronMode::Background);
         let result = execute(
             &shell_line,
+            RUN_TIMEOUT,
             root.as_deref(),
             Some((run, job.project, &self.registry)),
             workspace.as_ref().map(|ws| (job.id, run, ws)),
@@ -735,9 +739,11 @@ struct Finished {
     summary: String,
 }
 
-/// Runs `command` through the login shell with stderr merged into stdout, and waits for it.
+/// Runs `command` through the login shell with stderr merged into stdout, and waits for it at
+/// most `timeout`.
 fn execute(
     command: &str,
+    timeout: Duration,
     root: Option<&str>,
     tracked: Option<(CronRunId, Option<ProjectId>, &CronRegistry)>,
     workspace: Option<(CronJobId, CronRunId, &RunWorkspace)>,
@@ -751,7 +757,7 @@ fn execute(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // Its own process group, so a timeout can stop everything the job started.
+        // Its own process group: signals meant for the daemon's do not reach the job.
         .process_group(0);
     let log_file = if let Some((job_id, run_id, ws)) = workspace {
         shell
@@ -778,13 +784,14 @@ fn execute(
         }
     }
     let mut child = shell.spawn()?;
+    let marker = Marker::new(&token, child.id());
     let killed = Arc::new(AtomicBool::new(false));
     if let Some((run, project, registry)) = tracked {
         lock(&registry.runs).insert(
             run,
             RunningCron {
                 project,
-                marker: Marker::new(&token, child.id()),
+                marker: marker.clone(),
                 killed: Arc::clone(&killed),
             },
         );
@@ -792,7 +799,7 @@ fn execute(
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
     let reader = child.stdout.take().map(|stdout| {
         let tail = Arc::clone(&tail);
-        thread::spawn(move || keep_tail(stdout, &tail, log_file))
+        thread::spawn(move || keep_tail(stdout, &tail, log_file, MAX_LOG_BYTES))
     });
 
     let started = std::time::Instant::now();
@@ -821,12 +828,12 @@ fn execute(
             };
             break (status, exit, None);
         }
-        if started.elapsed() > RUN_TIMEOUT {
-            stop(&mut child);
+        if started.elapsed() > timeout {
+            stop(&mut child, marker);
             break (
                 CronRunStatus::Failed,
                 None,
-                Some("timed out after 1 hour; killed".to_owned()),
+                Some(format!("timed out after {} minutes; killed", timeout.as_secs() / 60)),
             );
         }
         thread::sleep(Duration::from_millis(100));
@@ -854,32 +861,47 @@ fn execute(
     })
 }
 
-/// Kills the job's whole process group and reaps the shell.
-fn stop(child: &mut Child) {
-    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw)
-        && let Err(e) = kill_process_group(group, Signal::KILL)
-        && e != rustix::io::Errno::SRCH
-    {
-        eprintln!("trm-daemon: cannot kill a timed-out cron job: {e}");
+/// Kills everything the job started, including what left its process group (agents run their
+/// tools in new sessions), and reaps the shell.
+fn stop(child: &mut Child, marker: Marker) {
+    match reaper::terminate_now(&[marker]) {
+        Ok(left) if left.is_empty() => {}
+        Ok(left) => eprintln!("trm-daemon: processes of a timed-out cron job survive: {left:?}"),
+        Err(e) => eprintln!("trm-daemon: cannot look up a timed-out cron job's processes: {e}"),
     }
+    // Already dead unless the lookup failed; without this, the wait could last forever.
+    let _ = child.kill();
     if let Err(e) = child.wait() {
         eprintln!("trm-daemon: cannot reap a timed-out cron job: {e}");
     }
 }
 
-/// Reads `source` to its end, streaming everything to `log` (if present) and keeping only
-/// the last [`SUMMARY_BYTES`] bytes in `tail`.
-fn keep_tail(mut source: impl Read, tail: &Mutex<Vec<u8>>, mut log: Option<File>) {
+/// Reads `source` to its end, streaming its first `log_limit` bytes to `log` (if present) and
+/// keeping only the last [`SUMMARY_BYTES`] bytes in `tail`.
+fn keep_tail(
+    mut source: impl Read,
+    tail: &Mutex<Vec<u8>>,
+    mut log: Option<File>,
+    log_limit: u64,
+) {
     let mut chunk = [0u8; 4096];
+    let mut room = log_limit;
     loop {
         match source.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if let Some(file) = log.as_mut()
-                    && let Err(e) = file.write_all(&chunk[..n])
-                {
-                    eprintln!("trm-daemon: writing a cron job's output log failed: {e}");
-                    log = None;
+                if let Some(file) = log.as_mut() {
+                    let fits = usize::try_from(room).unwrap_or(usize::MAX).min(n);
+                    room -= fits as u64;
+                    let mut written = file.write_all(&chunk[..fits]);
+                    if written.is_ok() && fits < n {
+                        written = file.write_all(b"\n[trm: the log is full; the rest is not kept]\n");
+                        log = None;
+                    }
+                    if let Err(e) = written {
+                        eprintln!("trm-daemon: writing a cron job's output log failed: {e}");
+                        log = None;
+                    }
                 }
                 let mut kept = lock(tail);
                 kept.extend_from_slice(&chunk[..n]);
@@ -903,11 +925,11 @@ mod tests {
 
     #[test]
     fn a_background_run_captures_both_streams_and_the_exit_code() -> std::io::Result<()> {
-        let done = execute("echo out; echo err >&2; exit 3", None, None, None)?;
+        let done = execute("echo out; echo err >&2; exit 3", RUN_TIMEOUT, None, None, None)?;
         assert_eq!(done.status, CronRunStatus::Failed);
         assert_eq!(done.exit_code, Some(3));
         assert!(done.summary.contains("out") && done.summary.contains("err"));
-        let ok = execute("true", None, None, None)?;
+        let ok = execute("true", RUN_TIMEOUT, None, None, None)?;
         assert_eq!(
             (ok.status, ok.exit_code),
             (CronRunStatus::Succeeded, Some(0))
@@ -917,9 +939,42 @@ mod tests {
 
     #[test]
     fn only_the_tail_of_long_output_is_kept() -> std::io::Result<()> {
-        let done = execute("seq 1 5000", None, None, None)?;
+        let done = execute("seq 1 5000", RUN_TIMEOUT, None, None, None)?;
         assert!(done.summary.len() <= SUMMARY_BYTES);
         assert!(done.summary.trim_end().ends_with("5000"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_log_stops_growing_while_the_tail_goes_on() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("output.log");
+        let tail = Mutex::new(Vec::new());
+        let mut output = vec![b'a'; 10_000];
+        output.extend_from_slice(b"the end");
+        keep_tail(output.as_slice(), &tail, Some(File::create(&path)?), 5_000);
+        let log = fs::read_to_string(&path)?;
+        assert!(log.starts_with(&"a".repeat(5_000)));
+        assert!(log.len() < 5_100 && log.contains("the log is full"), "{}", log.len());
+        assert!(lock(&tail).ends_with(b"the end"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_ends_what_left_the_process_group_too() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let command = format!(
+            "setsid sh -c 'echo $$ > \"{}\"; exec sleep 300' & wait",
+            pid_file.display()
+        );
+        let done = execute(&command, Duration::from_secs(1), None, None, None)?;
+        assert_eq!(done.status, CronRunStatus::Failed);
+        assert!(done.summary.contains("timed out"), "{}", done.summary);
+        let pid = fs::read_to_string(&pid_file)?;
+        // Gone, or dead and waiting for its new parent to collect it.
+        let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
+        assert!(stat.is_empty() || stat.contains(") Z "), "{stat}");
         Ok(())
     }
 
@@ -930,6 +985,7 @@ mod tests {
         let ws = prepare_run_workspace(tmp.path(), CronJobId(7), CronRunId(11))?;
         let done = execute(
             "seq 1 2000; echo '<h1>ok</h1>' > \"$TRM_CRON_ARTIFACTS_DIR/report.html\"; mkdir -p \"$TRM_CRON_ARTIFACTS_DIR/sub\"; echo data > \"$TRM_CRON_ARTIFACTS_DIR/sub/data.json\"; ln -s /etc/hosts \"$TRM_CRON_ARTIFACTS_DIR/escape\"",
+            RUN_TIMEOUT,
             None,
             None,
             Some((CronJobId(7), CronRunId(11), &ws)),

@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     sync::mpsc::{SyncSender, TrySendError, sync_channel},
     thread,
@@ -20,6 +21,7 @@ use std::{
 };
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use rustix::fs::OFlags;
 use trm_proto::{
     FsEntry, FsKind, MAX_FS_ENTRIES, MAX_FS_READ, MAX_FS_WATCHES, ProjectId, ProtocolError,
     ServerMessage,
@@ -173,7 +175,12 @@ pub fn read(root: &str, relative: &str, max_bytes: u32) -> Result<FileContent, P
     let canonical_root = Path::new(root)
         .canonicalize()
         .map_err(|e| failed(root, &e))?;
-    let file = File::open(&path).map_err(|e| failed(relative, &e))?;
+    // Without `O_NONBLOCK`, opening a named pipe waits for a writer that may never come.
+    let file = File::options()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(&path)
+        .map_err(|e| failed(relative, &e))?;
     // The path may have been swapped for a symlink since `resolve`; what matters is the file
     // that is actually open.
     let opened = fs::read_link(format!(

@@ -397,6 +397,12 @@ fn serve_requests(
                     }
                 }),
             )?,
+            ClientMessage::InspectPane { session } => reply(
+                queue,
+                sessions
+                    .pane_activity(session)
+                    .map(|processes| ServerMessage::PaneActivity { session, processes }),
+            )?,
             ClientMessage::CloseTab { tab } => {
                 let closed = sessions.close_tab(tab, report_survivors(queue));
                 if let Ok(panes) = &closed {

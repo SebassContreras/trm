@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 20;
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -1124,6 +1124,10 @@ pub enum ClientMessage {
     InspectTab {
         tab: TabId,
     },
+    /// The same for one pane.
+    InspectPane {
+        session: SessionId,
+    },
     /// Removes a tab with its panes and ends every process they started.
     CloseTab {
         tab: TabId,
@@ -1519,6 +1523,11 @@ pub enum ServerMessage {
         /// Names of the other processes started from those panes, background ones included.
         processes: Vec<String>,
     },
+    /// Answer to `InspectPane`: the names of the processes other than its shell.
+    PaneActivity {
+        session: SessionId,
+        processes: Vec<String>,
+    },
     /// The tab and its panes are gone. Their processes may take a few seconds to end.
     TabClosed {
         tab: TabId,
@@ -1665,6 +1674,8 @@ pub enum ProtocolError {
     SessionStartFailed { reason: String },
     #[error("session {session:?} is no longer running")]
     SessionClosed { session: SessionId },
+    #[error("the program in session {session:?} is not reading its input, so it was not sent")]
+    InputBlocked { session: SessionId },
     #[error("no such project: {project:?}")]
     UnknownProject { project: ProjectId },
     #[error("no such tab: {tab:?}")]

@@ -358,3 +358,110 @@ fn killing_a_fresh_command_session_does_not_emit_launch_failed() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_program_that_ignores_its_input_never_freezes_the_connection() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    client.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let project = client.create_project("proj", &root)?;
+    let tab = client.create_tab(project, "main")?;
+    let tasks = format!("/proc/{}/task", daemon.child.id());
+    let threads = || Ok::<_, std::io::Error>(fs::read_dir(&tasks)?.count());
+    let threads_before = threads()?;
+    let (pane, _) = client.create_pane(
+        tab,
+        Placement::ColumnsEqual,
+        Some(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "stty raw -echo; echo READY; sleep 300".to_owned(),
+        ]),
+    )?;
+    eventually("the program", || {
+        let screen = client.read_screen(pane.id)?;
+        Ok(screen.iter().any(|l| l.contains("READY")).then_some(()))
+    })?;
+
+    // Far more than the terminal's own input buffer holds.
+    for _ in 0..16 {
+        write_frame(
+            &mut client.stream,
+            &ClientMessage::PtyInput {
+                session: pane.id,
+                data: vec![b'x'; 32 * 1024],
+            },
+        )?;
+    }
+    // The rest of the connection, the pane's size and its screen are still served.
+    write_frame(
+        &mut client.stream,
+        &ClientMessage::Resize {
+            session: pane.id,
+            cols: 100,
+            rows: 30,
+        },
+    )?;
+    assert_eq!(
+        client.call(&ClientMessage::Ping { seq: 7 })?,
+        ServerMessage::Pong { seq: 7 }
+    );
+    assert_eq!(client.read_screen(pane.id)?.len(), 30);
+
+    // Waiting for the program costs no CPU: well under half of this window, in 10 ms ticks.
+    let ticks = || -> Result<u64, Box<dyn Error>> {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", daemon.child.id()))?;
+        let after_name = stat.rsplit(')').next().unwrap_or_default();
+        let mut fields = after_name.split_whitespace().skip(11);
+        let mut next = || fields.next().unwrap_or_default().parse::<u64>();
+        Ok(next()? + next()?)
+    };
+    let ticks_before = ticks()?;
+    thread::sleep(Duration::from_secs(1));
+    let used = ticks()? - ticks_before;
+    assert!(used < 50, "the daemon used {used} ticks of CPU in one second");
+
+    // Closing the pane releases the thread that was blocked writing to it.
+    client.call(&ClientMessage::ClosePane { session: pane.id })?;
+    eventually("the threads of the closed pane to end", || {
+        Ok((threads()? <= threads_before).then_some(()))
+    })
+}
+
+#[test]
+fn a_launched_program_counts_as_work_that_closing_would_end() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let project = client.create_project("proj", &root)?;
+    let tab = client.create_tab(project, "main")?;
+    let (pane, _) = client.create_pane(
+        tab,
+        Placement::ColumnsEqual,
+        Some(vec!["sleep".to_owned(), "300".to_owned()]),
+    )?;
+    let (shell, _) = client.create_pane(tab, Placement::ColumnsEqual, None)?;
+    let mut in_pane = |session| match client.call(&ClientMessage::InspectPane { session })? {
+        ServerMessage::PaneActivity { processes, .. } => Ok::<_, Box<dyn Error>>(processes),
+        other => Err(format!("expected PaneActivity, got {other:?}").into()),
+    };
+    eventually("the launched program in InspectPane", || {
+        Ok((in_pane(pane.id)? == ["sleep"]).then_some(()))
+    })?;
+    // Only an idle shell; its login files may run something for a moment.
+    eventually("an idle shell in InspectPane", || {
+        Ok(in_pane(shell.id)?.is_empty().then_some(()))
+    })?;
+    eventually("the launched program in InspectTab", || {
+        match client.call(&ClientMessage::InspectTab { tab })? {
+            ServerMessage::TabActivity { processes, .. } => {
+                Ok((processes == ["sleep"]).then_some(()))
+            }
+            other => Err(format!("expected TabActivity, got {other:?}").into()),
+        }
+    })
+}

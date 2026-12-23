@@ -104,8 +104,9 @@ trm-ui --stdio--> ssh.exe <host> trm-daemon connect  --> Unix socket (0600) --> 
   - **Ending them:** SIGHUP, 1.5 s of grace, then SIGKILL until a search finds none (3 s limit), through pidfds so a recycled pid is never hit. It runs in the background: `TabClosed`/`PaneClosed` answer at once, and what is still alive at the end is logged and reported with `ProcessesSurvived`.
   - **Limits:** a process that cleared its environment *and* left the session is not found; one of another user (`sudo`) is found only inside the session, and reported as a survivor. `cgroup.kill` would close both gaps but needs a systemd scope per pane; revisit if real leaks appear.
   - A daemon started from inside a pane drops the pane's variables, so closing that pane does not end it.
-  - `InspectTab` says what closing would end; `trm-ui` asks for confirmation only if that is more than idle shells. Closing the last tab leaves the project selected and empty.
+  - `InspectTab` and `InspectPane` say what closing would end; `trm-ui` asks for confirmation only if that is more than idle shells. Closing the last tab leaves the project selected and empty.
   - A tab ends with its last pane, however that pane ended (Ctrl+D, `exit`, `ClosePane`). No shell is restarted in its place.
   - Pane ids are never reused while the daemon runs, so late news about a closed pane cannot reach a new one.
   - **`persistent_pane` jobs** keep at most 5 tabs: the oldest finished one is closed to make room, and if all are busy the run is recorded as `skipped`. Tabs the user added panes to are not counted or closed.
+- **Decision (2026-12-23): input reaches a PTY through a bounded queue and one thread per pane.** Writing to a PTY blocks while its program does not read, and a blocked writer used to freeze the connection, the pane's output and the git monitor. A full queue refuses the input with `InputBlocked`.
 - **Development daemon:** `TRM_WSL_SOCKET` makes `trm-ui` use another daemon socket (with its own workspace beside it), so protocol changes can be tried without ending the shells of the daily daemon.

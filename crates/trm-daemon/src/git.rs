@@ -8,10 +8,16 @@
 
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
+    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{Receiver, sync_channel},
+    thread,
+    time::{Duration, Instant},
 };
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use trm_proto::{
     GitChange, GitChangeKind, MAX_GIT_CHANGES, MAX_GIT_DIFF, MAX_NAME_LEN, PaneGitInfo,
@@ -47,10 +53,13 @@ fn failed(reason: impl Into<String>) -> ProtocolError {
 }
 
 /// `git` in `root`, never prompting and never taking the index lock a user's own git may need.
+/// It runs on its own in any folder a pane visits, so a repository must not choose a program
+/// for it (`core.fsmonitor`), and paths from clients are names, never patterns such as `:/`.
 fn git(root: &str) -> Command {
     let mut command = Command::new("git");
     command
-        .arg("--no-optional-locks")
+        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(root)
         .stdin(Stdio::null())
@@ -60,13 +69,55 @@ fn git(root: &str) -> Command {
     command
 }
 
-/// Runs `command` and returns at most `limit` bytes of stdout, whether it was cut, and the
-/// exit status. A cut command is killed: nobody is reading it any more.
+/// How long a local git command may take. One hangs on a dead network mount, for instance.
+const LOCAL_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long git may take to talk to a remote or to check out a whole worktree.
+const SLOW_LIMIT: Duration = Duration::from_secs(120);
+
+/// Sends the first `limit` bytes of `source`, then reads the rest so its writer never waits.
+fn read_in_background(
+    mut source: impl Read + Send + 'static,
+    limit: u64,
+) -> Receiver<io::Result<Vec<u8>>> {
+    let (send, receive) = sync_channel(1);
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = source.by_ref().take(limit).read_to_end(&mut bytes);
+        // Nobody waits for it after a timeout.
+        let _ = send.send(read.map(|_| bytes));
+        let _ = io::copy(&mut source, &mut io::sink());
+    });
+    receive
+}
+
+/// Kills git and its helpers (`ssh`, filters), which share its process group.
+fn kill_group(child: &mut Child) {
+    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        // Already dead is fine.
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+}
+
+/// Runs `command` for at most [`LOCAL_LIMIT`]; see [`capture_within`].
 fn capture(
-    mut command: Command,
+    command: Command,
     limit: usize,
 ) -> Result<(Vec<u8>, bool, Option<i32>, String), ProtocolError> {
-    let mut child = command.stdout(Stdio::piped()).spawn().map_err(|e| {
+    capture_within(command, limit, LOCAL_LIMIT)
+}
+
+/// Runs `command` and returns at most `limit` bytes of stdout, whether it was cut, the exit
+/// status and the start of stderr. It is killed when it is cut, as nobody is reading it any
+/// more, and when it takes longer than `time`, which is an error.
+fn capture_within(
+    mut command: Command,
+    limit: usize,
+    time: Duration,
+) -> Result<(Vec<u8>, bool, Option<i32>, String), ProtocolError> {
+    let deadline = Instant::now() + time;
+    command.stdout(Stdio::piped()).process_group(0);
+    let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProtocolError::NotAGitRepository {
                 root: String::new(),
@@ -75,29 +126,56 @@ fn capture(
             failed(format!("cannot run git: {e}"))
         }
     })?;
-    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(failed("git has no output pipes"));
     };
-    let mut out = Vec::new();
-    stdout
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| failed(e.to_string()))?;
+    let stdout = read_in_background(stdout, limit as u64 + 1);
+    let stderr = read_in_background(stderr, 4096);
+    let finished = finish(&mut child, &stdout, &stderr, limit, deadline);
+    if finished.is_err() {
+        kill_group(&mut child);
+        // Reaps it. Killed, it ends at once unless the kernel holds it on a dead mount.
+        thread::spawn(move || child.wait());
+    }
+    finished
+}
+
+/// Collects the output and exit status of a running git until `deadline`.
+fn finish(
+    child: &mut Child,
+    stdout: &Receiver<io::Result<Vec<u8>>>,
+    stderr: &Receiver<io::Result<Vec<u8>>>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<(Vec<u8>, bool, Option<i32>, String), ProtocolError> {
+    let too_slow = || failed("git took too long and was stopped");
+    let next = |output: &Receiver<io::Result<Vec<u8>>>| {
+        output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| too_slow())?
+            .map_err(|e| failed(e.to_string()))
+    };
+    let mut out = next(stdout)?;
     let truncated = out.len() > limit;
     if truncated {
         out.truncate(limit);
-        // Already dying or dead is fine; the goal is only to stop it.
-        let _ = child.kill();
+        kill_group(child);
     }
-    let mut message = String::new();
-    // Capped: a cut git may have written a lot of noise.
-    let _ = stderr.by_ref().take(4096).read_to_string(&mut message);
-    let status = child.wait().map_err(|e| failed(e.to_string()))?;
+    let message = next(stderr)?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| failed(e.to_string()))? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(too_slow());
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
     Ok((
         out,
         truncated,
         if truncated { Some(0) } else { status.code() },
-        message.trim().to_owned(),
+        String::from_utf8_lossy(&message).trim().to_owned(),
     ))
 }
 
@@ -296,7 +374,7 @@ pub fn fetch(root: &str) -> Result<(), ProtocolError> {
     prefix(root)?;
     let mut command = git(root);
     command.args(["fetch", "--prune"]);
-    let (_, _, code, message) = capture(command, 64 * 1024)?;
+    let (_, _, code, message) = capture_within(command, 64 * 1024, SLOW_LIMIT)?;
     if code == Some(0) {
         Ok(())
     } else {
@@ -471,7 +549,7 @@ pub fn create_worktree(root: &str, raw_name: &str) -> Result<WorktreeInfo, Proto
     } else {
         add.args(["-b", &branch_name, "--", &target_str]);
     }
-    let (_, _, code, message) = capture(add, 64 * 1024)?;
+    let (_, _, code, message) = capture_within(add, 64 * 1024, SLOW_LIMIT)?;
     if code != Some(0) {
         return Err(ProtocolError::InvalidWorktree {
             reason: if message.is_empty() {
@@ -730,6 +808,38 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn a_git_that_hangs_is_stopped_with_its_helpers() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 300 & echo $! > '{}'; wait", pid_file.display());
+        let started = Instant::now();
+        let reply = capture_within(sh(&script), 1024, Duration::from_millis(500));
+        assert!(matches!(reply, Err(ProtocolError::GitFailed { .. })), "{reply:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let stat = format!("/proc/{}/stat", fs::read_to_string(&pid_file)?.trim());
+        while fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z ")) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the helper is alive");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_git_that_writes_a_lot_to_stderr_does_not_block() -> TestResult {
+        let script = "head -c 1000000 /dev/zero | tr '\\0' e >&2; echo done; exit 3";
+        let (out, cut, code, message) = capture_within(sh(script), 1024, Duration::from_secs(10))?;
+        assert_eq!((out.as_slice(), cut, code), (&b"done\n"[..], false, Some(3)));
+        assert_eq!(message.len(), 4096);
+        Ok(())
+    }
 
     #[test]
     fn parses_every_record_kind_and_headers() -> TestResult {

@@ -4,7 +4,7 @@
 use std::{
     error::Error,
     fs,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -14,7 +14,7 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronCommand, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo,
+    AgentCronCommand, AgentKind, ClientMessage, CronCommand, CronMode, CronRunInfo, CronRunStatus, PROTOCOL_VERSION, PaneInfo,
     ProjectId, ProtocolError, ServerMessage, SessionId, TabId, TabInfo, read_frame, write_frame,
 };
 
@@ -350,15 +350,23 @@ fn a_closed_pane_never_affects_the_one_opened_after_it() -> TestResult {
 
 /// Runs a `persistent_pane` job every second until it has been due more often than it may
 /// have tabs, and returns the open tabs and all runs.
-fn repeat_job(command: &str) -> Result<(usize, Vec<CronRunInfo>), Box<dyn Error>> {
+fn repeat_job(command: CronCommand) -> Result<(usize, Vec<CronRunInfo>), Box<dyn Error>> {
     let daemon = Daemon::start()?;
+    // An agent that shows its prompt on the screen and waits, without any child process.
+    let agent = daemon.dir.path().join("claude");
+    fs::write(&agent, "#!/bin/bash\necho \"${@: -1}\"\nread -r _\n")?;
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        daemon.dir.path().join(".bash_profile"),
+        format!("export PATH=\"{}:$PATH\"\n", daemon.dir.path().display()),
+    )?;
     let mut client = daemon.client()?;
     let project = client.project(daemon.dir.path())?;
     match client.call(&ClientMessage::CreateCronJob {
         project: Some(project),
         name: "often".to_owned(),
         schedule: "every 1s".to_owned(),
-        command: CronCommand::shell(command),
+        command,
         mode: CronMode::PersistentPane,
     })? {
         ServerMessage::CronJobCreated { .. } => {}
@@ -374,7 +382,7 @@ fn repeat_job(command: &str) -> Result<(usize, Vec<CronRunInfo>), Box<dyn Error>
 
 #[test]
 fn finished_job_tabs_make_room_for_new_ones() -> TestResult {
-    let (tabs, runs) = repeat_job("true")?;
+    let (tabs, runs) = repeat_job(CronCommand::shell("true"))?;
     assert!(tabs <= 5, "{tabs} tabs are open");
     assert!(
         runs.iter().all(|r| r.status == CronRunStatus::Succeeded),
@@ -385,10 +393,36 @@ fn finished_job_tabs_make_room_for_new_ones() -> TestResult {
 
 #[test]
 fn busy_job_tabs_are_kept_and_further_runs_skipped() -> TestResult {
-    let (tabs, runs) = repeat_job("sleep 300")?;
+    let (tabs, runs) = repeat_job(CronCommand::shell("sleep 300"))?;
     assert_eq!(tabs, 5);
     assert!(
         runs[0].status == CronRunStatus::Skipped && runs[0].summary.contains("still busy"),
+        "{runs:?}"
+    );
+    Ok(())
+}
+
+fn agent_job(screen: &str) -> CronCommand {
+    CronCommand::Agent(Box::new(AgentCronCommand::new(AgentKind::Claude, screen)))
+}
+
+#[test]
+fn tabs_of_working_agents_are_never_closed_to_make_room() -> TestResult {
+    let (tabs, runs) = repeat_job(agent_job("Thinking (esc to interrupt)"))?;
+    assert_eq!(tabs, 5);
+    assert!(
+        runs[0].status == CronRunStatus::Skipped && runs[0].summary.contains("still busy"),
+        "{runs:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tabs_of_agents_waiting_at_their_prompt_make_room() -> TestResult {
+    let (tabs, runs) = repeat_job(agent_job("ready"))?;
+    assert!(tabs <= 5, "{tabs} tabs are open");
+    assert!(
+        runs.iter().all(|r| r.status == CronRunStatus::Succeeded),
         "{runs:?}"
     );
     Ok(())
