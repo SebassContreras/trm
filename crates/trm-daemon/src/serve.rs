@@ -27,7 +27,7 @@ use crate::{
     files, git,
     paths::ensure_private_parent,
     reaper::Process,
-    session::{NewPane, Session, Sessions},
+    session::{NewPane, Sessions},
     storage::Store,
 };
 
@@ -156,7 +156,7 @@ fn handle_connection(
     let slow_queue = queue.clone();
     let slow_worker = thread::spawn(move || slow_rpc_loop(&slow_sessions, &slow_queue, &slow_rx));
 
-    let mut attached: Vec<Arc<Session>> = Vec::new();
+    let mut attached: Vec<SessionId> = Vec::new();
     // Dropped with the connection, which stops every watcher it started.
     let mut watches = files::Watches::default();
     let served = serve_requests(
@@ -173,8 +173,10 @@ fn handle_connection(
     );
 
     // Sessions outlive their clients: just stop delivering to this connection.
-    for session in &attached {
-        session.detach(connection);
+    for &id in &attached {
+        if let Ok(session) = sessions.get(id) {
+            session.detach(connection);
+        }
     }
     drop(slow_tx);
     // Drop the request thread's outbound sender only after the slow worker finishes so any
@@ -297,7 +299,7 @@ struct ConnCtx<'a> {
     connection: u64,
     queue: &'a SyncSender<ServerMessage>,
     slow_tx: &'a SyncSender<SlowRpc>,
-    attached: &'a mut Vec<Arc<Session>>,
+    attached: &'a mut Vec<SessionId>,
     watches: &'a mut files::Watches,
 }
 
@@ -384,7 +386,7 @@ fn serve_requests(
                 let closed = sessions
                     .close_pane(session, report_survivors(queue))
                     .map(|tab| ServerMessage::PaneClosed { session, tab });
-                attached.retain(|s| s.id() != session);
+                attached.retain(|&id| id != session);
                 reply(queue, closed)?;
             }
             ClientMessage::InspectTab { tab } => reply(
@@ -406,7 +408,7 @@ fn serve_requests(
             ClientMessage::CloseTab { tab } => {
                 let closed = sessions.close_tab(tab, report_survivors(queue));
                 if let Ok(panes) = &closed {
-                    attached.retain(|s| !panes.contains(&s.id()));
+                    attached.retain(|id| !panes.contains(id));
                 }
                 reply(queue, closed.map(|_| ServerMessage::TabClosed { tab }))?;
             }
@@ -414,7 +416,7 @@ fn serve_requests(
                 let closed = sessions
                     .close_project(project, report_survivors(queue))
                     .and_then(|panes| {
-                        attached.retain(|s| !panes.contains(&s.id()));
+                        attached.retain(|id| !panes.contains(id));
                         cron.kill_project_runs(project)?;
                         Ok(ServerMessage::ProjectClosed { project })
                     });
@@ -424,7 +426,7 @@ fn serve_requests(
                 let removed = sessions
                     .remove_project(project, report_survivors(queue))
                     .and_then(|panes| {
-                        attached.retain(|s| !panes.contains(&s.id()));
+                        attached.retain(|id| !panes.contains(id));
                         cron.kill_project_runs(project)?;
                         Ok(ServerMessage::ProjectRemoved { project })
                     });
@@ -444,7 +446,7 @@ fn serve_requests(
                 },
             )?,
             ClientMessage::KillSession { session } => {
-                attached.retain(|s| s.id() != session);
+                attached.retain(|&id| id != session);
                 reply(
                     queue,
                     sessions
@@ -473,11 +475,10 @@ fn serve_requests(
                 session,
                 token,
                 status_line,
+                session_id,
             } => {
-                let res = sessions
-                    .get(session)
-                    .and_then(|s| s.apply_status_line(&token, status_line));
-                if let Err(e) = res {
+                if let Err(e) = sessions.apply_status_line(session, &token, status_line, session_id)
+                {
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
@@ -579,15 +580,18 @@ fn serve_requests(
                     // `Attached` goes first; the session then queues the `Snapshot` after it.
                     send(queue, ServerMessage::Attached { session })?;
                     found.attach(connection, queue.clone());
-                    attached.retain(|s| s.id() != session);
-                    attached.push(found);
+                    attached.retain(|&id| id != session);
+                    attached.push(session);
                     sessions.nudge_git_monitor();
                 }
                 Err(e) => reply_error(queue, "attach", e)?,
             },
             ClientMessage::Detach { session } => {
-                if let Some(index) = attached.iter().position(|s| s.id() == session) {
-                    attached.remove(index).detach(connection);
+                if let Some(index) = attached.iter().position(|&id| id == session) {
+                    attached.remove(index);
+                    if let Ok(found) = sessions.get(session) {
+                        found.detach(connection);
+                    }
                 } else {
                     reply_error(
                         queue,
@@ -906,7 +910,7 @@ fn start_pane(
     request: NewPane<'_>,
     connection: u64,
     queue: &SyncSender<ServerMessage>,
-    attached: &mut Vec<Arc<Session>>,
+    attached: &mut Vec<SessionId>,
     answer: impl FnOnce(PaneInfo, TabInfo) -> ServerMessage,
 ) -> Result<(), ConnectionError> {
     match sessions.create_pane(request, Some((connection, queue.clone()))) {
@@ -915,7 +919,7 @@ fn start_pane(
             // Start pumping even if the client just vanished: the session is daemon-owned
             // and stays alive for the next client to attach.
             pump.spawn();
-            attached.push(session);
+            attached.push(session.id());
             created
         }
         Err(e) => send(queue, ServerMessage::Error(e)),

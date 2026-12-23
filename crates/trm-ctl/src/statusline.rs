@@ -12,7 +12,7 @@ use std::{
 };
 
 use serde_json::Value;
-use trm_proto::{AgentStatusLine, ClientMessage, SessionId};
+use trm_proto::{AgentStatusLine, ClientMessage, SessionId, is_valid_agent_session_id};
 
 use crate::{Conn, socket_path};
 
@@ -20,9 +20,10 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
     let input = String::from_utf8_lossy(&raw);
+    let value: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
     if agent.as_deref() == Some("agy")
-        && let Some(event) = parse_agy_hook_event(&input)
+        && let Some(event) = parse_agy_hook_event_value(&value)
     {
         send_hook_event(socket_arg.clone(), event);
     }
@@ -33,8 +34,11 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
         _ => None,
     };
 
-    let info = parse_status_line(&input, agent.as_deref(), fallback_effort.as_deref());
-    send_status_line(socket_arg, info);
+    let info = parse_status_line_value(&value, agent.as_deref(), fallback_effort.as_deref());
+    let session_id = parse_session_id_value(&value);
+    if info.is_some() || session_id.is_some() {
+        send_status_line(socket_arg, info, session_id);
+    }
 
     if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         run_wrapped(cmd, &raw);
@@ -42,8 +46,7 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
 }
 
 /// Derives a lifecycle hook event for `agy` from the JSON state payload piped to `statusLine`.
-pub fn parse_agy_hook_event(input: &str) -> Option<&'static str> {
-    let value: Value = serde_json::from_str(input).ok()?;
+fn parse_agy_hook_event_value(value: &Value) -> Option<&'static str> {
     if value
         .get("tool_confirmation_pending")
         .and_then(Value::as_bool)
@@ -91,12 +94,18 @@ pub fn parse_agy_hook_event(input: &str) -> Option<&'static str> {
     }
 }
 
-pub fn parse_status_line(
-    input: &str,
+fn parse_status_line_value(
+    value: &Value,
     agent: Option<&str>,
     fallback_effort: Option<&str>,
-) -> AgentStatusLine {
-    let value: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+) -> Option<AgentStatusLine> {
+    let raw_model = str_at(value, &["model", "display_name"]);
+    let raw_effort = str_at(value, &["model", "effort"]).or_else(|| str_at(value, &["effort", "level"]));
+    let cycle_mode = str_at(value, &["cycle_mode"]).map(str::to_owned);
+    if raw_model.is_none() && raw_effort.is_none() && cycle_mode.is_none() {
+        return None;
+    }
+
     let default_model = match agent {
         Some("agy") => "AGY",
         Some("opencode") => "OpenCode",
@@ -104,12 +113,8 @@ pub fn parse_status_line(
         _ => "Agent",
     };
 
-    let mut model = str_at(&value, &["model", "display_name"])
-        .unwrap_or(default_model)
-        .to_owned();
-    let mut effort = str_at(&value, &["model", "effort"])
-        .or_else(|| str_at(&value, &["effort", "level"]))
-        .map(str::to_owned);
+    let mut model = raw_model.unwrap_or(default_model).to_owned();
+    let mut effort = raw_effort.map(str::to_owned);
 
     if let Some((stripped, suffix_effort)) = strip_effort_suffix(&model) {
         model = stripped.to_owned();
@@ -121,13 +126,20 @@ pub fn parse_status_line(
         effort = fallback_effort.map(str::to_owned);
     }
 
-    let cycle_mode = str_at(&value, &["cycle_mode"]).map(str::to_owned);
-
-    AgentStatusLine {
+    Some(AgentStatusLine {
         model: Some(model),
         effort,
         cycle_mode,
-    }
+    })
+}
+
+/// Extracts a validated agent conversation/session ID from status-line JSON.
+/// `claude`, `agy` and `opencode` send `session_id`; `agy` also sends `conversation_id`.
+fn parse_session_id_value(value: &Value) -> Option<String> {
+    str_at(value, &["session_id"])
+        .filter(|id| is_valid_agent_session_id(id))
+        .or_else(|| str_at(value, &["conversation_id"]).filter(|id| is_valid_agent_session_id(id)))
+        .map(str::to_owned)
 }
 
 fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -169,12 +181,17 @@ fn send_hook_event(socket_arg: Option<PathBuf>, event: &'static str) {
     });
 }
 
-fn send_status_line(socket_arg: Option<PathBuf>, status_line: AgentStatusLine) {
+fn send_status_line(
+    socket_arg: Option<PathBuf>,
+    status_line: Option<AgentStatusLine>,
+    session_id: Option<String>,
+) {
     send_daemon_message(socket_arg, move |session, token| {
         ClientMessage::AgentStatusLine {
             session,
             token,
             status_line,
+            session_id,
         }
     });
 }
@@ -229,6 +246,25 @@ fn run_wrapped(cmd: &str, raw_stdin: &[u8]) {
 mod tests {
     use super::*;
 
+    fn parse_status_line(
+        input: &str,
+        agent: Option<&str>,
+        fallback_effort: Option<&str>,
+    ) -> Option<AgentStatusLine> {
+        let value: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+        parse_status_line_value(&value, agent, fallback_effort)
+    }
+
+    fn parse_agy_hook_event(input: &str) -> Option<&'static str> {
+        let value: Value = serde_json::from_str(input).ok()?;
+        parse_agy_hook_event_value(&value)
+    }
+
+    fn parse_session_id(input: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(input).ok()?;
+        parse_session_id_value(&value)
+    }
+
     #[test]
     fn parses_claude_status_line_fields() {
         let json = r#"{
@@ -236,8 +272,14 @@ mod tests {
             "effort": {"level": "high"}
         }"#;
         let info = parse_status_line(json, Some("claude"), Some("low"));
-        assert_eq!(info.model.as_deref(), Some("Opus 4.6"));
-        assert_eq!(info.effort.as_deref(), Some("high"));
+        assert_eq!(
+            info,
+            Some(AgentStatusLine {
+                model: Some("Opus 4.6".to_owned()),
+                effort: Some("high".to_owned()),
+                cycle_mode: None,
+            })
+        );
     }
 
     #[test]
@@ -247,9 +289,22 @@ mod tests {
             "cycle_mode": "accept-edits"
         }"#;
         let info = parse_status_line(json, Some("agy"), Some("low"));
-        assert_eq!(info.model.as_deref(), Some("Gemini Helium"));
-        assert_eq!(info.effort.as_deref(), Some("medium"));
-        assert_eq!(info.cycle_mode.as_deref(), Some("accept-edits"));
+        assert_eq!(
+            info,
+            Some(AgentStatusLine {
+                model: Some("Gemini Helium".to_owned()),
+                effort: Some("medium".to_owned()),
+                cycle_mode: Some("accept-edits".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn session_id_only_payload_does_not_fabricate_status_line() {
+        assert_eq!(
+            parse_status_line(r#"{"session_id":"ses_123"}"#, Some("opencode"), None),
+            None
+        );
     }
 
     #[test]
@@ -303,5 +358,30 @@ mod tests {
             Some("agy:idle")
         );
         assert_eq!(parse_agy_hook_event(r#"{}"#), None);
+    }
+
+    #[test]
+    fn parses_and_validates_session_id_from_status_line_json() {
+        assert_eq!(
+            parse_session_id(r#"{"session_id":"123e4567-e89b-12d3-a456-426614174000"}"#).as_deref(),
+            Some("123e4567-e89b-12d3-a456-426614174000")
+        );
+        assert_eq!(
+            parse_session_id(r#"{"conversation_id":"conv-abc-123"}"#).as_deref(),
+            Some("conv-abc-123")
+        );
+        // Invalid session_id still falls back to a valid conversation_id.
+        assert_eq!(
+            parse_session_id(r#"{"session_id":"--bad","conversation_id":"conv-ok"}"#).as_deref(),
+            Some("conv-ok")
+        );
+        assert_eq!(parse_session_id(r#"{"session_id":"--evil-flag"}"#), None);
+        assert_eq!(parse_session_id(r#"{"session_id":"../escape"}"#), None);
+        assert_eq!(parse_session_id(r#"{"session_id":"a/b"}"#), None);
+        assert_eq!(parse_session_id(r#"{"session_id":"a\\b"}"#), None);
+        assert_eq!(parse_session_id(r#"{"session_id":"bad id"}"#), None);
+        assert_eq!(parse_session_id(r#"{"session_id":""}"#), None);
+        let too_long = format!(r#"{{"session_id":"{}"}}"#, "a".repeat(200));
+        assert_eq!(parse_session_id(&too_long), None);
     }
 }

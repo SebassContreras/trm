@@ -9,7 +9,22 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 20;
+pub const PROTOCOL_VERSION: u16 = 21;
+
+/// Maximum byte length accepted for a persisted agent conversation/session ID.
+pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
+
+/// Returns whether `id` is a safe agent session identifier suitable for storing and passing
+/// as a CLI resume flag value (non-empty, bounded, no whitespace/control/path-separator chars,
+/// and not starting with `-`).
+pub fn is_valid_agent_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_AGENT_SESSION_ID_LEN
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && c != '/' && c != '\\')
+}
 
 /// Most bytes `FsRead` returns.
 pub const MAX_FS_READ: u32 = 256 * 1024;
@@ -1199,7 +1214,10 @@ pub enum ClientMessage {
     AgentStatusLine {
         session: SessionId,
         token: String,
-        status_line: AgentStatusLine,
+        /// Structured model/effort/mode telemetry, if the payload carried any.
+        status_line: Option<AgentStatusLine>,
+        /// Active agent conversation/session ID reported by the agent (`claude`, `agy`, `opencode`).
+        session_id: Option<String>,
     },
     /// Runs `git fetch --prune` in the project (or `session`'s worktree) to update ahead/behind.
     GitFetch {
@@ -1864,6 +1882,22 @@ mod tests {
                 session,
                 cols: 80,
                 rows: 24,
+            },
+            ClientMessage::AgentStatusLine {
+                session,
+                token: "tok-1".to_owned(),
+                status_line: Some(AgentStatusLine {
+                    model: Some("Opus".to_owned()),
+                    effort: Some("high".to_owned()),
+                    cycle_mode: None,
+                }),
+                session_id: Some("sess-123".to_owned()),
+            },
+            ClientMessage::AgentStatusLine {
+                session,
+                token: "tok-1".to_owned(),
+                status_line: None,
+                session_id: Some("ses_abc".to_owned()),
             },
         ];
         let mut wire = Vec::new();

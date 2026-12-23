@@ -232,6 +232,11 @@ pub struct Session {
     status_line_cache: Mutex<agents::NativeMetaCache>,
     /// Latest daemon-computed git/worktree summary for this pane's live CWD.
     pane_git: Mutex<Option<PaneGitInfo>>,
+    /// Last validated agent conversation/session ID persisted to SQLite for this pane.
+    agent_session_id: Mutex<Option<String>>,
+    /// True when this process was launched by `ensure_running` with a persisted resume flag,
+    /// so a fast non-zero exit falls back to a fresh conversation instead of deleting the pane.
+    resumed_agent: bool,
 }
 
 impl Session {
@@ -447,9 +452,10 @@ impl Session {
         self.resync_lagging(&mut emulator, &mut subscribers);
     }
 
-    /// Looks at the pane's foreground process and screen, and announces a change of agent
-    /// state to the attached clients.
-    fn refresh_agent(&self) {
+    /// Looks at the pane's foreground process and screen, persists any newly visible Claude
+    /// disk session ID via `on_session_id` before broadcasting telemetry, and announces a
+    /// change of agent state to the attached clients.
+    fn refresh_agent(&self, on_session_id: impl FnOnce(String)) {
         let screen = self.screen_lines();
         let fg = self.foreground_agent();
         let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::screen_status(*kind, &screen)));
@@ -468,9 +474,17 @@ impl Session {
             lock(&self.status_line_cache).reset();
             return;
         };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if kind == trm_proto::AgentKind::Claude
+            && self.launched_at.is_some()
+            && let Some(session_id) = home
+                .as_deref()
+                .and_then(|h| agents::read_claude_live_session_id(h, pid))
+        {
+            on_session_id(session_id);
+        }
         if !*lock(&self.status_line_from_hook) {
             let screen_meta = agents::parse_native_screen(kind, &screen);
-            let home = std::env::var_os("HOME").map(PathBuf::from);
             let disk_meta = {
                 let mut cache = lock(&self.status_line_cache);
                 agents::read_native_meta(kind, pid, &cmdline, home.as_deref(), &mut cache)
@@ -556,17 +570,17 @@ impl Session {
         Ok(())
     }
 
-    /// Broadcasts updated status-line telemetry from an agent running in this session.
-    pub fn apply_status_line(
-        &self,
-        token: &str,
-        status_line: trm_proto::AgentStatusLine,
-    ) -> Result<(), ProtocolError> {
+    fn check_token(&self, token: &str) -> Result<(), ProtocolError> {
         if token != self.token {
             return Err(ProtocolError::InvalidCommand {
                 reason: "invalid session token".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    /// Broadcasts updated status-line telemetry from an agent running in this session.
+    fn set_hook_status_line(&self, status_line: trm_proto::AgentStatusLine) {
         *lock(&self.status_line_from_hook) = true;
         *lock(&self.status_line) = Some(status_line.clone());
         let message = ServerMessage::AgentStatusLineChanged {
@@ -574,7 +588,21 @@ impl Session {
             status_line,
         };
         Self::broadcast(&mut lock(&self.subscribers), &message);
-        Ok(())
+    }
+
+    fn current_size(&self) -> (u16, u16) {
+        let emulator = lock(&self.emulator);
+        let cols = u16::try_from(emulator.term.columns())
+            .unwrap_or(DEFAULT_COLS)
+            .clamp(1, MAX_TERMINAL_DIMENSION);
+        let rows = u16::try_from(emulator.term.screen_lines())
+            .unwrap_or(DEFAULT_ROWS)
+            .clamp(1, MAX_TERMINAL_DIMENSION);
+        (cols, rows)
+    }
+
+    fn take_subscribers(&self) -> Vec<Subscriber> {
+        std::mem::take(&mut *lock(&self.subscribers))
     }
 
     fn announce_launch_failed(&self, exit_code: Option<i32>) {
@@ -692,6 +720,45 @@ impl Sessions {
             .ok_or(ProtocolError::UnknownSession { session: id })
     }
 
+    /// Persists a validated agent conversation ID to SQLite before updating the in-memory
+    /// cache, so transient DB errors retry on the next report or poll.
+    fn persist_agent_session_id(&self, id: SessionId, session: &Session, new_id: String) {
+        if !trm_proto::is_valid_agent_session_id(&new_id) {
+            return;
+        }
+        let needs_save = lock(&session.agent_session_id).as_deref() != Some(new_id.as_str());
+        if needs_save {
+            match self.store.set_pane_agent_session_id(id, Some(&new_id)) {
+                Ok(()) => *lock(&session.agent_session_id) = Some(new_id),
+                Err(e) => eprintln!(
+                    "trm-daemon: failed to persist agent session id for pane {}: {e}",
+                    id.0
+                ),
+            }
+        }
+    }
+
+    /// Validates the session token, persists any new agent conversation ID to SQLite before
+    /// updating the in-memory cache (so transient DB errors retry on the next report), and
+    /// broadcasts structured status-line telemetry when present.
+    pub fn apply_status_line(
+        &self,
+        id: SessionId,
+        token: &str,
+        status_line: Option<trm_proto::AgentStatusLine>,
+        session_id: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        let session = self.get(id)?;
+        session.check_token(token)?;
+        if let Some(new_id) = session_id {
+            self.persist_agent_session_id(id, &session, new_id);
+        }
+        if let Some(status_line) = status_line {
+            session.set_hook_status_line(status_line);
+        }
+        Ok(())
+    }
+
     /// Like [`Self::get`], but a pane that exists in the workspace without a running shell
     /// (the daemon restarted since) gets its shell started now, at the default size.
     pub fn ensure_running(self: &Arc<Self>, id: SessionId) -> Result<Arc<Session>, ProtocolError> {
@@ -703,8 +770,11 @@ impl Sessions {
             .store
             .pane(id)?
             .ok_or(ProtocolError::UnknownSession { session: id })?;
-        record.command = restart_command(record.command);
-        let (session, pump) = self.start(&record, DEFAULT_COLS, DEFAULT_ROWS, None)?;
+        let (command, resumed_agent) =
+            restart_command(record.command, record.agent_session_id.as_deref());
+        record.command = command;
+        let (session, pump) =
+            self.start(&record, DEFAULT_COLS, DEFAULT_ROWS, None, resumed_agent)?;
         map.insert(id, Arc::clone(&session));
         pump.spawn();
         Ok(session)
@@ -763,7 +833,7 @@ impl Sessions {
             request.command,
             validated_cwd.as_deref(),
         )?;
-        let started = self.start(&record, request.cols, request.rows, subscriber);
+        let started = self.start(&record, request.cols, request.rows, subscriber, false);
         let (session, pump) = match started {
             Ok(started) => started,
             Err(e) => {
@@ -1173,6 +1243,7 @@ impl Sessions {
         cols: u16,
         rows: u16,
         subscriber: Option<(u64, SyncSender<ServerMessage>)>,
+        resumed_agent: bool,
     ) -> Result<(Arc<Session>, Pump), ProtocolError> {
         let start_failed = |e: io::Error| ProtocolError::SessionStartFailed {
             reason: e.to_string(),
@@ -1232,6 +1303,8 @@ impl Sessions {
             status_line_from_hook: Mutex::new(false),
             status_line_cache: Mutex::new(agents::NativeMetaCache::default()),
             pane_git: Mutex::new(None),
+            agent_session_id: Mutex::new(record.agent_session_id.clone()),
+            resumed_agent,
             subscribers: Mutex::new(
                 subscriber
                     .map(|(connection, queue)| Subscriber {
@@ -1263,7 +1336,7 @@ impl Sessions {
         subscriber: Option<(u64, SyncSender<ServerMessage>)>,
     ) -> Result<PaneInfo, ProtocolError> {
         let mut map = lock(&self.map);
-        let (session, pump) = self.start(record, cols, rows, subscriber)?;
+        let (session, pump) = self.start(record, cols, rows, subscriber, false)?;
         map.insert(record.id, Arc::clone(&session));
         pump.spawn();
         Ok(PaneInfo {
@@ -1273,6 +1346,36 @@ impl Sessions {
             running: true,
             pinned_cells: record.pinned_cells,
         })
+    }
+
+    /// Replaces a resumed agent that exited immediately with a fresh conversation, clearing
+    /// the stale `agent_session_id` in SQLite and transferring attached subscribers to the
+    /// replacement session so the pane survives.
+    fn retry_without_resume(self: &Arc<Self>, id: SessionId, failed: &Arc<Session>) -> Option<Pump> {
+        let (cols, rows) = failed.current_size();
+        let (new_session, pump) = {
+            let mut map = lock(&self.map);
+            if !map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, failed)) {
+                return None;
+            }
+            let mut record = self.store.pane(id).ok()??;
+            if let Err(e) = self.store.set_pane_agent_session_id(id, None) {
+                eprintln!(
+                    "trm-daemon: failed to clear stale agent session id for pane {}: {e}",
+                    id.0
+                );
+            }
+            record.agent_session_id = None;
+            let (command, _) = restart_command(record.command, None);
+            record.command = command;
+            let (new_session, pump) = self.start(&record, cols, rows, None, false).ok()?;
+            map.insert(id, Arc::clone(&new_session));
+            (new_session, pump)
+        };
+        for subscriber in failed.take_subscribers() {
+            new_session.attach(subscriber.connection, subscriber.queue);
+        }
+        Some(pump)
     }
 
     /// The shell ended by itself or was closed: the pane is gone unless `CloseProject`
@@ -1430,6 +1533,13 @@ impl Pump {
         thread::spawn(move || self.run());
     }
 
+    fn refresh_agent(&self) {
+        self.session.refresh_agent(|session_id| {
+            self.sessions
+                .persist_agent_session_id(self.session.id, &self.session, session_id);
+        });
+    }
+
     fn run(mut self) {
         let id = self.session.id;
         let mut buf = vec![0u8; MAX_PTY_CHUNK];
@@ -1439,13 +1549,13 @@ impl Pump {
                 Ok(Batch::Data(len)) => {
                     self.session.apply_output(&buf[..len]);
                     if last_agent_check.elapsed() >= AGENT_POLL {
-                        self.session.refresh_agent();
+                        self.refresh_agent();
                         last_agent_check = Instant::now();
                     }
                 }
                 Ok(Batch::Idle) => {
                     self.session.retry_lagging();
-                    self.session.refresh_agent();
+                    self.refresh_agent();
                     last_agent_check = Instant::now();
                 }
                 Ok(Batch::Closed(len)) => {
@@ -1468,13 +1578,20 @@ impl Pump {
                 None
             }
         };
-        if !self.session.terminated_by_user.load(Ordering::Relaxed)
+        let failed_fast = !self.session.terminated_by_user.load(Ordering::Relaxed)
             && self
                 .session
                 .launched_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            && exit_code != Some(0)
+            && exit_code != Some(0);
+        if failed_fast
+            && self.session.resumed_agent
+            && let Some(pump) = self.sessions.retry_without_resume(id, &self.session)
         {
+            pump.spawn();
+            return;
+        }
+        if failed_fast {
             self.session.announce_launch_failed(exit_code);
         }
         self.sessions.finished(id);
@@ -1607,15 +1724,66 @@ pub(crate) fn leave_pane(command: &mut Command) {
     }
 }
 
-/// After a daemon restart, only `claude`, `agy` and `opencode` are started again (fresh conversation);
-/// any other stored command opens a plain shell so side effects are never repeated.
-fn restart_command(command: Option<Vec<String>>) -> Option<Vec<String>> {
-    let argv = command?;
-    let program = argv.first()?.rsplit('/').next().unwrap_or(&argv[0]);
-    if matches!(program, "claude" | "agy" | "opencode") {
-        Some(vec![argv[0].clone()])
+/// After a daemon restart, only `claude`, `agy` and `opencode` are started again, preserving
+/// safe interactive mode/model flags while dropping one-shot prompts and previous resume flags.
+/// When a validated `agent_session_id` was persisted, the agent is launched with its resume flag.
+/// Returns `(command, resumed_agent)`. Any other stored command opens a plain shell so side
+/// effects are never repeated.
+fn restart_command(
+    command: Option<Vec<String>>,
+    agent_session_id: Option<&str>,
+) -> (Option<Vec<String>>, bool) {
+    let Some(argv) = command else {
+        return (None, false);
+    };
+    let Some(first) = argv.first() else {
+        return (None, false);
+    };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let (resume_flag, value_flags, bool_flags): (&str, &[&str], &[&str]) = match program {
+        "claude" => (
+            "--resume",
+            &["--permission-mode", "--model", "--effort", "--agent"],
+            &["--dangerously-skip-permissions"],
+        ),
+        "agy" => (
+            "--resume",
+            &["--mode", "--model", "--effort", "--agent"],
+            &["--dangerously-skip-permissions", "--sandbox"],
+        ),
+        "opencode" => ("--session", &[], &["--auto", "--standalone"]),
+        _ => return (None, false),
+    };
+    let mut restarted = vec![first.clone()];
+    let rest = &argv[1..];
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--" {
+            break;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            if let Some(val) = rest.get(i + 1) {
+                restarted.push(arg.clone());
+                restarted.push(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if value_flags
+            .iter()
+            .any(|flag| arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
+            || bool_flags.contains(&arg.as_str())
+        {
+            restarted.push(arg.clone());
+        }
+        i += 1;
+    }
+    if let Some(id) = agent_session_id.filter(|id| trm_proto::is_valid_agent_session_id(id)) {
+        restarted.push(resume_flag.to_owned());
+        restarted.push(id.to_owned());
+        (Some(restarted), true)
     } else {
-        None
+        (Some(restarted), false)
     }
 }
 
@@ -1760,5 +1928,77 @@ mod tests {
         assert_eq!(passwd_shell(PASSWD, "4242"), None);
         assert_eq!(passwd_shell(PASSWD, "2000"), None);
         assert_eq!(passwd_shell(PASSWD, "3000"), None);
+    }
+
+    #[test]
+    fn restart_command_resumes_all_three_agents_and_validates_id() {
+        use super::restart_command;
+
+        assert_eq!(
+            restart_command(Some(vec!["claude".to_owned()]), Some("sess-1")),
+            (
+                Some(vec![
+                    "claude".to_owned(),
+                    "--resume".to_owned(),
+                    "sess-1".to_owned(),
+                ]),
+                true,
+            )
+        );
+        assert_eq!(
+            restart_command(
+                Some(vec![
+                    "/usr/bin/agy".to_owned(),
+                    "--mode".to_owned(),
+                    "auto".to_owned(),
+                    "-i".to_owned(),
+                    "do not repeat".to_owned(),
+                ]),
+                Some("conv-2"),
+            ),
+            (
+                Some(vec![
+                    "/usr/bin/agy".to_owned(),
+                    "--mode".to_owned(),
+                    "auto".to_owned(),
+                    "--resume".to_owned(),
+                    "conv-2".to_owned(),
+                ]),
+                true,
+            )
+        );
+        assert_eq!(
+            restart_command(
+                Some(vec!["opencode".to_owned(), "--auto".to_owned()]),
+                Some("oc-3"),
+            ),
+            (
+                Some(vec![
+                    "opencode".to_owned(),
+                    "--auto".to_owned(),
+                    "--session".to_owned(),
+                    "oc-3".to_owned(),
+                ]),
+                true,
+            )
+        );
+        // Invalid IDs fall back to starting fresh.
+        assert_eq!(
+            restart_command(Some(vec!["claude".to_owned()]), Some("--flag")),
+            (Some(vec!["claude".to_owned()]), false)
+        );
+        assert_eq!(
+            restart_command(Some(vec!["claude".to_owned()]), Some("../escape")),
+            (Some(vec!["claude".to_owned()]), false)
+        );
+        assert_eq!(
+            restart_command(Some(vec!["agy".to_owned()]), None),
+            (Some(vec!["agy".to_owned()]), false)
+        );
+        // Non-agent commands still open a plain shell.
+        assert_eq!(
+            restart_command(Some(vec!["rm".to_owned(), "-rf".to_owned()]), Some("x")),
+            (None, false)
+        );
     }
 }

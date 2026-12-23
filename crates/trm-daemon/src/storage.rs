@@ -20,7 +20,7 @@ use trm_proto::{
 
 use crate::error::StoreError;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = "
     CREATE TABLE projects (
@@ -36,12 +36,13 @@ const SCHEMA: &str = "
         layout     BLOB
     );
     CREATE TABLE panes (
-        id           INTEGER PRIMARY KEY,
-        tab_id       INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
-        name         TEXT NOT NULL,
-        command      BLOB,
-        pinned_cells INTEGER,
-        cwd          TEXT
+        id               INTEGER PRIMARY KEY,
+        tab_id           INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
+        name             TEXT NOT NULL,
+        command          BLOB,
+        pinned_cells     INTEGER,
+        cwd              TEXT,
+        agent_session_id TEXT
     );
     CREATE TABLE cron_jobs (
         id         INTEGER PRIMARY KEY,
@@ -93,6 +94,8 @@ pub struct PaneRecord {
     pub command: Option<Vec<String>>,
     /// Fixed size in cells along the parent split's axis, if pinned.
     pub pinned_cells: Option<u16>,
+    /// Last reported conversation/session ID of the agent running in this pane.
+    pub agent_session_id: Option<String>,
 }
 
 pub struct Store {
@@ -431,7 +434,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<PaneRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells
+            "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells, panes.agent_session_id
              FROM panes
              JOIN tabs ON tabs.id = panes.tab_id
              JOIN projects ON projects.id = tabs.project_id
@@ -446,7 +449,7 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells
+                "SELECT panes.id, panes.tab_id, panes.name, COALESCE(panes.cwd, projects.root), panes.command, panes.pinned_cells, panes.agent_session_id
                  FROM panes
                  JOIN tabs ON tabs.id = panes.tab_id
                  JOIN projects ON projects.id = tabs.project_id
@@ -455,6 +458,19 @@ impl Store {
                 pane_record,
             )
             .optional()?)
+    }
+
+    /// Persists the active agent conversation/session ID for a pane so a daemon restart can resume it.
+    pub fn set_pane_agent_session_id(
+        &self,
+        id: SessionId,
+        agent_session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE panes SET agent_session_id = ?1 WHERE id = ?2",
+            params![agent_session_id, sql(id.0)],
+        )?;
+        Ok(())
     }
 
     /// Adds a pane to `tab` and to its layout, atomically.
@@ -580,6 +596,7 @@ impl Store {
                         root: root.to_owned(),
                         command: tp.command.clone(),
                         pinned_cells: None,
+                        agent_session_id: None,
                     });
                     Ok(Layout::Pane(id))
                 }
@@ -687,6 +704,7 @@ impl Store {
                 root,
                 command: command.map(<[String]>::to_vec),
                 pinned_cells: None,
+                agent_session_id: None,
             },
             TabInfo {
                 layout: Some(layout),
@@ -875,6 +893,7 @@ fn pane_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaneRecord> {
         root: row.get(3)?,
         command,
         pinned_cells,
+        agent_session_id: row.get(6)?,
     })
 }
 
@@ -1225,6 +1244,37 @@ mod tests {
         // Closing down to 1 pane leaves a single leaf (100%).
         let after_del_p4_last = store.delete_pane(p4.id)?.ok_or("tab missing")?;
         assert_eq!(after_del_p4_last.layout, Some(Layout::Pane(p3.id)));
+        Ok(())
+    }
+
+    #[test]
+    fn persists_and_updates_pane_agent_session_id() -> TestResult {
+        let store = Store::in_memory()?;
+        let project = store.create_project("demo", "/tmp")?;
+        let tab = store.create_tab(project.id, "main")?.id;
+        let (pane, _) = store.create_pane(
+            tab,
+            Some("claude"),
+            Placement::ColumnsEqual,
+            Some(&["claude".to_owned()]),
+            None,
+        )?;
+        assert_eq!(
+            store.pane(pane.id)?.and_then(|p| p.agent_session_id),
+            None
+        );
+
+        store.set_pane_agent_session_id(pane.id, Some("sess-a"))?;
+        assert_eq!(
+            store.pane(pane.id)?.and_then(|p| p.agent_session_id),
+            Some("sess-a".to_owned())
+        );
+
+        store.set_pane_agent_session_id(pane.id, Some("sess-b"))?;
+        assert_eq!(
+            store.pane(pane.id)?.and_then(|p| p.agent_session_id),
+            Some("sess-b".to_owned())
+        );
         Ok(())
     }
 }

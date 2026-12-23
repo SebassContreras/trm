@@ -611,11 +611,16 @@ fn read_claude_native_meta(
     })
 }
 
-fn read_claude_session_jsonl(
-    home: &Path,
-    pid: i32,
-    cache: &mut NativeMetaCache,
-) -> Option<(Option<String>, Option<String>)> {
+/// Reads a live Claude Code session ID from `~/.claude/sessions/{pid}.json`, returning it
+/// only when its transcript JSONL exists on disk (so unsaved empty sessions are not stored)
+/// and the ID passes [`trm_proto::is_valid_agent_session_id`].
+pub fn read_claude_live_session_id(home: &Path, pid: i32) -> Option<String> {
+    let (session_id, jsonl_path) = claude_session_jsonl_path(home, pid)?;
+    trm_proto::is_valid_agent_session_id(&session_id).then_some(())?;
+    jsonl_path.is_file().then_some(session_id)
+}
+
+fn claude_session_jsonl_path(home: &Path, pid: i32) -> Option<(String, PathBuf)> {
     let session_file = home.join(format!(".claude/sessions/{pid}.json"));
     let raw = std::fs::read_to_string(&session_file).ok()?;
     let session_val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -630,6 +635,15 @@ fn read_claude_session_jsonl(
         .join(".claude/projects")
         .join(encoded)
         .join(format!("{session_id}.jsonl"));
+    Some((session_id.to_owned(), jsonl_path))
+}
+
+fn read_claude_session_jsonl(
+    home: &Path,
+    pid: i32,
+    cache: &mut NativeMetaCache,
+) -> Option<(Option<String>, Option<String>)> {
+    let (_, jsonl_path) = claude_session_jsonl_path(home, pid)?;
     let meta = std::fs::metadata(&jsonl_path).ok()?;
     let len = meta.len();
     let modified = meta.modified().ok();
@@ -1651,11 +1665,18 @@ mod tests {
 
         let proj_dir = home.path().join(".claude/projects/-home-user-code-trm");
         std::fs::create_dir_all(&proj_dir)?;
+        // Before the transcript JSONL exists on disk, live session ID is not reported yet.
+        assert_eq!(read_claude_live_session_id(home.path(), pid), None);
+
         let jsonl = proj_dir.join(format!("{session_id}.jsonl"));
         std::fs::write(
             &jsonl,
             r#"{"type":"assistant","effort":"medium","message":{"model":"claude-opus-5-6"}}"#,
         )?;
+        assert_eq!(
+            read_claude_live_session_id(home.path(), pid).as_deref(),
+            Some(session_id)
+        );
 
         let mut cache = NativeMetaCache::default();
         let first = read_native_meta(

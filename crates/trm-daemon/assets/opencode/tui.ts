@@ -48,15 +48,25 @@ export default {
       }
 
       const model = context.ui.model.current()
-      if (!model) return
-      const location = context.location ?? context.data.location.default()
-      const known = context.data.location.model
-        .list(location)
-        ?.find((m: any) => m.id === model.modelID && m.providerID === model.providerID)
+      if (!model && !id) return
+      const location = model ? (context.location ?? context.data.location.default()) : undefined
+      const known = model
+        ? context.data.location.model
+            .list(location)
+            ?.find((m: any) => m.id === model.modelID && m.providerID === model.providerID)
+        : undefined
       const agent = id ? session.get(id)?.agent : undefined
       const line = JSON.stringify({
-        model: { display_name: known?.name ?? model.modelID, effort: context.ui.model.variant.current?.() },
-        cycle_mode: agent && agent !== "build" ? agent : auto ? "auto" : undefined,
+        ...(model
+          ? {
+              model: {
+                display_name: known?.name ?? model.modelID,
+                effort: context.ui.model.variant.current?.(),
+              },
+              cycle_mode: agent && agent !== "build" ? agent : auto ? "auto" : undefined,
+            }
+          : {}),
+        ...(id ? { session_id: id } : {}),
       })
       if (line !== sentLine) {
         sentLine = line

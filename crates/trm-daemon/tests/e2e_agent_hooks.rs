@@ -61,6 +61,24 @@ impl Daemon {
         Ok(daemon)
     }
 
+    fn restart(&mut self, bin_dir: &Path) -> TestResult {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.socket);
+        self.child = Command::new(DAEMON_BIN)
+            .args(["serve", "--socket"])
+            .arg(&self.socket)
+            .env("HOME", self.dir.path())
+            .env("SHELL", "/bin/bash")
+            .stdin(Stdio::null())
+            .spawn()?;
+        let _ = bin_dir;
+        eventually("the restarted daemon socket", || {
+            Ok(UnixStream::connect(&self.socket).ok())
+        })?;
+        Ok(())
+    }
+
     fn client(&self) -> Result<Client, Box<dyn Error>> {
         let stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
@@ -89,6 +107,7 @@ impl Client {
                 ServerMessage::PtyOutput { .. }
                 | ServerMessage::Snapshot { .. }
                 | ServerMessage::AgentStatus { .. }
+                | ServerMessage::AgentStatusLineChanged { .. }
                 | ServerMessage::SessionExited { .. } => continue,
                 other => return Ok(other),
             }
@@ -133,6 +152,16 @@ impl Client {
         })? {
             ServerMessage::TabCreated { tab } => Ok(tab.id),
             other => Err(format!("expected TabCreated, got {other:?}").into()),
+        }
+    }
+
+    fn read_screen(&mut self, session: SessionId) -> Result<Vec<String>, Box<dyn Error>> {
+        match self.call(&ClientMessage::ReadScreen {
+            session,
+            history: 0,
+        })? {
+            ServerMessage::ScreenText { lines, .. } => Ok(lines),
+            other => Err(format!("expected ScreenText, got {other:?}").into()),
         }
     }
 }
@@ -444,5 +473,378 @@ for status in ["working", "waiting_approval", "working", "idle"]:
         );
     }
     assert_eq!(fs::read_to_string(&user_config)?, user_json);
+    Ok(())
+}
+
+fn write_executable(path: &Path, script: &str) -> TestResult {
+    fs::write(path, script)?;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[test]
+fn all_three_agents_persist_session_id_and_resume_after_daemon_restart() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    write_executable(
+        &bin_dir.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+args = sys.argv[1:]
+settings = None
+resume = None
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+    elif a == "--resume" and i + 1 < len(args):
+        resume = args[i + 1]
+
+if resume:
+    print(f"CLAUDE_RESUMED={resume}", flush=True)
+else:
+    sl_cmd = settings["statusLine"]["command"]
+    payload = {"session_id": "claude-sess-1", "model": {"display_name": "Opus 4.6"}}
+    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+    print("CLAUDE_REPORTED", flush=True)
+time.sleep(60)
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("agy"),
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+args = sys.argv[1:]
+settings = None
+resume = None
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+    elif a == "--resume" and i + 1 < len(args):
+        resume = args[i + 1]
+
+if resume:
+    print(f"AGY_RESUMED={resume}", flush=True)
+else:
+    sl_cmd = settings["statusLine"]["command"]
+    payload = {"conversation_id": "agy-conv-2", "agent_state": "idle", "model": {"display_name": "Gemini Neon (High)"}}
+    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+    print("AGY_REPORTED", flush=True)
+time.sleep(60)
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("opencode"),
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+args = sys.argv[1:]
+assert "--standalone" in args, args
+session = None
+for i, a in enumerate(args):
+    if a == "--session" and i + 1 < len(args):
+        session = args[i + 1]
+
+if session:
+    print(f"OPENCODE_RESUMED={session}", flush=True)
+else:
+    plugins = json.loads(os.environ["OPENCODE_CLI_CONFIG_CONTENT"])["plugins"]
+    trm = plugins[-1]["options"]["trm"]
+    # Report session_id without a model field to verify it still persists cleanly.
+    subprocess.run(
+        [trm, "statusline", "--agent", "opencode"],
+        input=json.dumps({"session_id": "oc-sess-3"}).encode(),
+        check=True,
+    )
+    print("OPENCODE_REPORTED", flush=True)
+time.sleep(60)
+"#,
+    )?;
+
+    let mut daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "agents")?;
+
+    let mut create = |cmd: &str| -> Result<SessionId, Box<dyn Error>> {
+        match client.call(&ClientMessage::CreatePane {
+            tab,
+            name: Some(cmd.to_owned()),
+            cols: 100,
+            rows: 30,
+            placement: Placement::ColumnsEqual,
+            command: Some(vec![cmd.to_owned()]),
+            cwd: None,
+        })? {
+            ServerMessage::PaneCreated { pane, .. } => Ok(pane.id),
+            other => Err(format!("expected PaneCreated, got {other:?}").into()),
+        }
+    };
+
+    let p_claude = create("claude")?;
+    let p_agy = create("agy")?;
+    let p_opencode = create("opencode")?;
+
+    for (pane, marker) in [
+        (p_claude, "CLAUDE_REPORTED"),
+        (p_agy, "AGY_REPORTED"),
+        (p_opencode, "OPENCODE_REPORTED"),
+    ] {
+        eventually(marker, || {
+            let lines = client.read_screen(pane)?;
+            Ok(lines.iter().any(|l| l.contains(marker)).then_some(()))
+        })?;
+    }
+    // Give the daemon a brief moment to commit the async statusline writes before killing it.
+    drop(client);
+    daemon.restart(&bin_dir)?;
+
+    let mut client = daemon.client()?;
+    for pane in [p_claude, p_agy, p_opencode] {
+        match client.call(&ClientMessage::Attach { session: pane })? {
+            ServerMessage::Attached { session } if session == pane => {}
+            other => return Err(format!("expected Attached, got {other:?}").into()),
+        }
+    }
+
+    for (pane, marker) in [
+        (p_claude, "CLAUDE_RESUMED=claude-sess-1"),
+        (p_agy, "AGY_RESUMED=agy-conv-2"),
+        (p_opencode, "OPENCODE_RESUMED=oc-sess-3"),
+    ] {
+        eventually(marker, || {
+            let lines = client.read_screen(pane)?;
+            Ok(lines.iter().any(|l| l.contains(marker)).then_some(()))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_agent_resume_falls_back_to_fresh_session_without_deleting_pane() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let log_file = dir.path().join("claude_calls.log");
+
+    write_executable(
+        &bin_dir.join("claude"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+args = sys.argv[1:]
+settings = None
+resume = None
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+    elif a == "--resume" and i + 1 < len(args):
+        resume = args[i + 1]
+
+with open({log_path:?}, "a") as f:
+    f.write(f"resume={{resume}}\n")
+
+if resume == "deleted-sess":
+    print("No conversation found with session ID: deleted-sess", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+if not open({log_path:?}).read().count("resume=None") > 1:
+    sl_cmd = settings["statusLine"]["command"]
+    payload = {{"session_id": "deleted-sess", "model": {{"display_name": "Opus 4.6"}}}}
+    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+    print("INITIAL_OK", flush=True)
+else:
+    print("FALLBACK_FRESH_OK", flush=True)
+time.sleep(60)
+"#,
+            log_path = log_file.to_string_lossy()
+        ),
+    )?;
+
+    let mut daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: Some("claude".to_owned()),
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["claude".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane.id,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    eventually("initial report", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines.iter().any(|l| l.contains("INITIAL_OK")).then_some(()))
+    })?;
+
+    drop(client);
+    daemon.restart(&bin_dir)?;
+
+    let mut client = daemon.client()?;
+    match client.call(&ClientMessage::Attach { session: pane })? {
+        ServerMessage::Attached { session } if session == pane => {}
+        other => return Err(format!("expected Attached, got {other:?}").into()),
+    }
+
+    // The failed `--resume deleted-sess` must fall back to a fresh `claude` in the same pane.
+    eventually("fallback fresh claude", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("FALLBACK_FRESH_OK"))
+            .then_some(()))
+    })?;
+
+    // Pane is still alive in the workspace.
+    match client.call(&ClientMessage::ListPanes)? {
+        ServerMessage::Panes { panes } => {
+            assert!(
+                panes.iter().any(|p| p.id == pane && p.running),
+                "expected pane {pane:?} to stay running after resume fallback, got {panes:?}"
+            );
+        }
+        other => return Err(format!("expected Panes, got {other:?}").into()),
+    }
+
+    // A second restart must NOT retry the cleared `deleted-sess` id.
+    drop(client);
+    daemon.restart(&bin_dir)?;
+    let mut client = daemon.client()?;
+    match client.call(&ClientMessage::Attach { session: pane })? {
+        ServerMessage::Attached { session } if session == pane => {}
+        other => return Err(format!("expected Attached on 2nd restart, got {other:?}").into()),
+    }
+    eventually("second restart fresh claude", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("FALLBACK_FRESH_OK"))
+            .then_some(()))
+    })?;
+    let log = fs::read_to_string(&log_file)?;
+    assert_eq!(
+        log.matches("resume=deleted-sess").count(),
+        1,
+        "stale session id must be cleared after fallback; calls:\n{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_session_from_disk_persists_without_statusline_and_resumes_after_restart() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    write_executable(
+        &bin_dir.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+args = sys.argv[1:]
+resume = None
+for i, a in enumerate(args):
+    if a == "--resume" and i + 1 < len(args):
+        resume = args[i + 1]
+
+if resume:
+    print(f"CLAUDE_DISK_RESUMED={resume}", flush=True)
+else:
+    home = os.environ["HOME"]
+    cwd = os.getcwd()
+    pid = os.getpid()
+    sid = "disk-only-sess-42"
+    sess_dir = os.path.join(home, ".claude", "sessions")
+    os.makedirs(sess_dir, exist_ok=True)
+    with open(os.path.join(sess_dir, f"{pid}.json"), "w") as f:
+        json.dump({"pid": pid, "sessionId": sid, "cwd": cwd}, f)
+
+    encoded = "".join(c if (c.is_ascii_alphanumeric() if hasattr(c, "is_ascii_alphanumeric") else (c.isalnum() and ord(c) < 128)) else "-" for c in cwd)
+    proj_dir = os.path.join(home, ".claude", "projects", encoded)
+    os.makedirs(proj_dir, exist_ok=True)
+    with open(os.path.join(proj_dir, f"{sid}.jsonl"), "w") as f:
+        f.write('{"type":"assistant","message":{"model":"claude-opus-4-6"}}\n')
+    print("CLAUDE_DISK_WRITTEN", flush=True)
+time.sleep(60)
+"#,
+    )?;
+
+    let mut daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "claude")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: Some("claude".to_owned()),
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["claude".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane.id,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    eventually("claude wrote session files", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("CLAUDE_DISK_WRITTEN"))
+            .then_some(()))
+    })?;
+
+    // Wait until daemon's native agent poll observes the disk session (announced via AgentStatusLineChanged).
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for disk-derived AgentStatusLineChanged".into());
+        }
+        let Some(msg) = read_frame::<ServerMessage, _>(&mut client.stream)? else {
+            return Err("daemon closed connection".into());
+        };
+        if matches!(
+            msg,
+            ServerMessage::AgentStatusLineChanged { session, .. } if session == pane
+        ) {
+            break;
+        }
+    }
+
+    drop(client);
+    daemon.restart(&bin_dir)?;
+
+    let mut client = daemon.client()?;
+    match client.call(&ClientMessage::Attach { session: pane })? {
+        ServerMessage::Attached { session } if session == pane => {}
+        other => return Err(format!("expected Attached, got {other:?}").into()),
+    }
+    eventually("claude resumed from disk session id", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("CLAUDE_DISK_RESUMED=disk-only-sess-42"))
+            .then_some(()))
+    })?;
     Ok(())
 }
