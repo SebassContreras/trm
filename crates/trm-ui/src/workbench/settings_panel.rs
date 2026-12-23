@@ -3,20 +3,26 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    MouseDownEvent, Render, Window,
-    component::dock::{BasePanel, Panel, PanelEvent},
-    div,
-    prelude::{
-        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon,
+        dock::{BasePanel, Panel, PanelEvent},
+        kbd::Kbd,
+        scroll::ScrollableElement as _,
     },
-    px, rgb,
+    div,
+    prelude::{ParentElement as _, Styled as _},
+    px,
 };
 use trm_proto::WorkbenchScope;
 
-use super::{catalogue::SETTINGS_PANEL_NAME, small_button, tool_panel::ToolPanel};
+use super::{
+    catalogue::SETTINGS_PANEL_NAME,
+    controls::{panel_root, section_heading, text_button},
+    tool_panel::ToolPanel,
+};
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
     keymap::{Action, Keymap},
 };
@@ -84,157 +90,97 @@ impl Focusable for SettingsPanel {
     }
 }
 
+/// A setting with its control beside it, or under it in a narrow dock.
+fn setting(text: String) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(div().max_w_full().child(text))
+}
+
 impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (active_project, timezone, global_template_tabs) = self.handle.read(|m| {
-            let proj = m.active_project();
-            let tmpl_tabs = m.global_template.as_ref().map(|t| t.tabs.len());
-            (proj, m.timezone.clone(), tmpl_tabs)
+            (
+                m.active_project(),
+                m.timezone.clone(),
+                m.global_template.as_ref().map(|t| t.tabs.len()),
+            )
         });
-
-        let heading = |text: &'static str| {
-            div()
-                .flex_none()
-                .pt(px(12.0))
-                .pb(px(4.0))
-                .text_size(px(11.0))
-                .text_color(rgb(FOCUS_COLOR))
-                .child(text)
-        };
-
-        let action_btn = |label: &'static str, action: SettingsAction| {
-            div()
-                .flex_none()
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(rgb(BORDER_COLOR))
-                .bg(rgb(BAR_COLOR))
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(rgb(TEXT_PRIMARY))
-                .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        this.pending_action.set(Some(action));
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        };
-
-        let shortcut_rows: Vec<Div> = Action::ALL
-            .into_iter()
-            .map(|action| {
-                let chord = self
-                    .keymap
-                    .chord_of(action)
-                    .map(|c| c.describe())
-                    .unwrap_or_else(|| "—".to_owned());
-                div()
-                    .flex_none()
-                    .h(px(22.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .child(div().text_color(rgb(TEXT_PRIMARY)).child(action.label()))
-                    .child(div().text_color(rgb(TEXT_COLOR)).child(chord))
+        let request = |action: SettingsAction| {
+            cx.listener(move |this, _, _, cx| {
+                this.pending_action.set(Some(action));
+                cx.notify();
             })
-            .collect();
-
-        div()
-            .id("settings-panel")
-            .track_focus(&self.focus)
-            .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(SIDEBAR_COLOR))
-            .px(px(12.0))
-            .py(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(heading("WORKBENCH LAYOUT"))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child("Global layout (saved automatically across all projects)"),
-            )
-            .child(
-                div()
-                    .pt(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(action_btn(
-                        "Reset to default",
-                        SettingsAction::ResetToDefault,
-                    )),
-            )
-            .child(heading("PREFERENCES"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .py(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!(
-                                "Schedule time zone: {}",
-                                timezone.as_deref().unwrap_or("…")
-                            )),
-                    )
-                    .child(small_button("Change…").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                            this.pending_action.set(Some(SettingsAction::ChangeTimezone));
+        };
+        let layout = setting("Saved automatically and shared by all projects".to_owned()).child(
+            text_button("settings-reset-layout", "Reset to default")
+                .icon(Icon::new(IconName::RotateCw))
+                .on_click(request(SettingsAction::ResetToDefault)),
+        );
+        let time_zone = setting(format!(
+            "Schedule time zone: {}",
+            timezone.as_deref().unwrap_or("…")
+        ))
+        .child(
+            text_button("settings-timezone", "Change…")
+                .on_click(request(SettingsAction::ChangeTimezone)),
+        );
+        let template = setting(match global_template_tabs {
+            Some(n) => format!("Global template: {n} tab(s)"),
+            None => "Global template: none saved".to_owned(),
+        })
+        .children(
+            active_project
+                .filter(|_| global_template_tabs.is_some())
+                .map(|project| {
+                    text_button("settings-apply-template", "Apply to active project").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.handle.apply_template(project, WorkbenchScope::Global);
                             cx.notify();
                         }),
-                    )),
-            )
-            .child(heading("WORKSPACE TEMPLATES"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .py(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(match global_template_tabs {
-                                Some(n) => format!("Global template: {n} tab(s)"),
-                                None => "Global template: none saved".to_owned(),
-                            }),
                     )
-                    .children(
-                        active_project
-                            .filter(|_| global_template_tabs.is_some())
-                            .map(|project| {
-                                small_button("Apply to active project").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                        this.handle.apply_template(project, WorkbenchScope::Global);
-                                        cx.notify();
-                                    }),
-                                )
-                            }),
-                    ),
-            )
-            .child(heading("KEYBOARD SHORTCUTS (READ-ONLY)"))
-            .children(shortcut_rows)
+                }),
+        );
+        let shortcuts = Action::ALL.into_iter().map(|action| {
+            let chord = self.keymap.chord_of(action).map(|c| c.describe());
+            div()
+                .flex_none()
+                .min_h(px(24.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w(px(0.0)).child(action.label()))
+                .child(match chord {
+                    Some(chord) => Kbd::label(chord).flex_none().into_any_element(),
+                    None => div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Not set")
+                        .into_any_element(),
+                })
+        });
+
+        panel_root("settings-panel", &self.focus, cx).child(
+            div()
+                .size_full()
+                .px(px(12.0))
+                .pb(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .text_xs()
+                .child(section_heading("Workbench layout", cx))
+                .child(layout)
+                .child(section_heading("Preferences", cx))
+                .child(time_zone)
+                .child(section_heading("Workspace templates", cx))
+                .child(template)
+                .child(section_heading("Keyboard shortcuts (read-only)", cx))
+                .children(shortcuts)
+                .overflow_y_scrollbar(),
+        )
     }
 }

@@ -4,6 +4,7 @@ pub mod agents_panel;
 pub mod cards;
 pub mod catalogue;
 pub mod centre;
+pub mod controls;
 pub mod cron_form;
 pub mod cron_panel;
 pub mod daemons_panel;
@@ -18,6 +19,7 @@ pub mod processes_panel_view;
 pub mod projects_panel;
 pub mod settings_panel;
 pub mod tool_panel;
+pub mod worktree_form;
 
 use std::{
     cell::{Cell, RefCell},
@@ -26,13 +28,11 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Div, Entity, Focusable as _, Subscription, Window,
+    App, AppContext as _, Entity, Focusable as _, Subscription, Window,
     component::dock::{
         BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, panel_handle, register_panel,
     },
-    div,
-    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
-    px, rgb,
+    px,
 };
 
 use self::{
@@ -52,33 +52,12 @@ use self::{
     settings_panel::{SettingsAction, SettingsPanel},
     tool_panel::ToolPanelView,
 };
-use crate::{
-    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
-    daemons::DaemonManager, keymap::Keymap,
-};
+use crate::{client::Handle, daemons::DaemonManager, keymap::Keymap};
 
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-pub(crate) fn small_button(label: &'static str) -> Div {
-    div()
-        .flex_none()
-        .px(px(8.0))
-        .h(px(20.0))
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(rgb(BORDER_COLOR))
-        .flex()
-        .items_center()
-        .text_size(px(11.0))
-        .text_color(rgb(TEXT_COLOR))
-        .bg(rgb(BAR_COLOR))
-        .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-        .cursor_pointer()
-        .child(label)
 }
 
 pub struct Workbench {
@@ -477,7 +456,9 @@ mod gpui_tests {
     use gpui_kit::{
         Context, IntoElement, Render, TestAppContext, Window,
         component::dock::{DockPlacement, DockToggleEvent},
-        div, px,
+        div,
+        prelude::{ParentElement as _, Styled as _},
+        px,
     };
 
     use super::{

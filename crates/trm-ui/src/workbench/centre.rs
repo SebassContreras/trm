@@ -5,15 +5,21 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use alacritty_terminal::selection::SelectionType;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, Size, Window,
+    App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size, Subscription, Window,
+    assets::IconName,
     component::{
-        ElementExt as _,
+        ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
+        button::{ButtonCustomVariant, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        separator::Separator,
+        tab::{Tab, TabBar},
     },
     div,
-    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
+    prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
     px, rgb,
 };
 use trm_proto::{
@@ -22,19 +28,27 @@ use trm_proto::{
 };
 
 use super::{
-    catalogue::CENTRE_PANEL_NAME, git_strip::render_git_strip, layout_math::centre_pane_area,
+    catalogue::CENTRE_PANEL_NAME,
+    controls::{icon_button, keep_control_keys, notice, text_button},
+    git_strip::render_git_strip,
+    layout_math::centre_pane_area,
+    worktree_form,
 };
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, Drag, FOCUS_COLOR, FONT_FAMILY,
-    LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT, PANE_PADDING, SIDEBAR_COLOR,
-    TAB_ACTIVE_COLOR, TAB_BAR_HEIGHT, TEXT_COLOR, TEXT_MUTED, TEXT_PRIMARY, absolute_box,
+    Drag, FONT_FAMILY, LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT,
+    PANE_PADDING, TAB_BAR_HEIGHT, absolute_box,
     client::{Handle, ScrollModifiers, Status},
     geometry::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
         neighbor, ratio_for, with_ratio,
     },
     palette, pane_box,
+    theme::{BRANCH_FG, WORKTREE_BG, WORKTREE_BORDER, WORKTREE_FG, WORKTREE_HOVER},
 };
+
+/// Height of the controls in the header of a pane, which is lower than a panel's rows.
+const HEADER_CONTROL_HEIGHT: f32 = 18.0;
+const TAB_MAX_WIDTH: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneMenuAction {
@@ -46,11 +60,6 @@ pub enum PaneMenuAction {
 pub struct PaneMenuItem {
     pub label: &'static str,
     pub action: PaneMenuAction,
-}
-
-struct PaneMenuState {
-    pane: SessionId,
-    selected: usize,
 }
 
 /// Builds the non-destructive swap/move menu items for `pane`.
@@ -113,14 +122,11 @@ fn sibling_is_pinned(layout: &Layout, target: SessionId, pinned: &HashMap<Sessio
     }
 }
 
-struct TabRenameState {
+/// The tab whose title is being edited.
+struct TabRename {
     tab: TabId,
-    text: String,
-}
-
-struct WorktreeCreateState {
-    project: ProjectId,
-    text: String,
+    title: Entity<InputState>,
+    _title_events: Subscription,
 }
 
 pub struct CentrePanel {
@@ -129,10 +135,7 @@ pub struct CentrePanel {
     cell_width: Pixels,
     drag: Option<Drag>,
     selecting: Option<SessionId>,
-    pane_menu: Option<PaneMenuState>,
-    renaming_tab: Option<TabRenameState>,
-    worktree_menu_open: bool,
-    creating_worktree: Option<WorktreeCreateState>,
+    renaming_tab: Option<TabRename>,
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
     pane_area_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -144,10 +147,7 @@ impl CentrePanel {
         self.handle = handle;
         self.drag = None;
         self.selecting = None;
-        self.pane_menu = None;
         self.renaming_tab = None;
-        self.worktree_menu_open = false;
-        self.creating_worktree = None;
         self.placed_panes.clear();
         self.placed_dividers.clear();
     }
@@ -160,10 +160,7 @@ impl CentrePanel {
             cell_width,
             drag: None,
             selecting: None,
-            pane_menu: None,
             renaming_tab: None,
-            worktree_menu_open: false,
-            creating_worktree: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
             pane_area_bounds: Rc::new(Cell::new(Bounds::new(
@@ -176,13 +173,6 @@ impl CentrePanel {
 
     pub fn placed_panes(&self) -> &[PanePlace] {
         &self.placed_panes
-    }
-
-    pub fn has_menu_open(&self) -> bool {
-        self.pane_menu.is_some()
-            || self.renaming_tab.is_some()
-            || self.worktree_menu_open
-            || self.creating_worktree.is_some()
     }
 
     /// Grid size that fits a pane of this pixel size (accounting for the pane header).
@@ -225,134 +215,54 @@ impl CentrePanel {
         };
         self.handle.preview_layout(tab, next);
         self.handle.commit_layout(tab);
-        self.pane_menu = None;
     }
 
-    pub fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if let Some(creating) = &mut self.creating_worktree {
-            let keystroke = &event.keystroke;
-            match keystroke.key.as_str() {
-                "escape" => {
-                    self.creating_worktree = None;
-                    self.worktree_menu_open = false;
-                }
-                "enter" => {
-                    let project = creating.project;
-                    let name = creating.text.trim().to_owned();
-                    self.creating_worktree = None;
-                    self.worktree_menu_open = false;
-                    if !name.is_empty() {
-                        self.handle.create_worktree(project, name);
+    /// Edits the title of a tab in place: Enter saves it, Escape or leaving the field does not.
+    fn rename_tab(&mut self, tab: TabId, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title.to_owned()));
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let title = input.read(cx).value().trim().to_owned();
+                    if let Some(rename) = this.renaming_tab.take()
+                        && !title.is_empty()
+                    {
+                        this.handle.rename_tab(rename.tab, title);
                     }
+                    this.focus.focus(window, cx);
+                    cx.notify();
                 }
-                "backspace" => {
-                    creating.text.pop();
+                InputEvent::Blur => {
+                    this.renaming_tab = None;
+                    cx.notify();
                 }
-                _ => {
-                    let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
-                    if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
-                        for ch in text.chars() {
-                            if !ch.is_control() {
-                                creating.text.push(ch);
-                            }
-                        }
-                    }
-                }
-            }
-            cx.notify();
-            return true;
-        }
-        if self.worktree_menu_open && event.keystroke.key.as_str() == "escape" {
-            self.worktree_menu_open = false;
-            cx.notify();
-            return true;
-        }
-        if let Some(rename) = &mut self.renaming_tab {
-            let keystroke = &event.keystroke;
-            match keystroke.key.as_str() {
-                "escape" => {
-                    self.renaming_tab = None;
-                }
-                "enter" => {
-                    let tab = rename.tab;
-                    let text = rename.text.trim().to_owned();
-                    self.renaming_tab = None;
-                    if !text.is_empty() {
-                        self.handle.rename_tab(tab, text);
-                    }
-                }
-                "backspace" => {
-                    rename.text.pop();
-                }
-                _ => {
-                    let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
-                    if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
-                        for ch in text.chars() {
-                            if !ch.is_control() {
-                                rename.text.push(ch);
-                            }
-                        }
-                    }
-                }
-            }
-            cx.notify();
-            return true;
-        }
-        let Some(menu) = &mut self.pane_menu else {
-            return false;
-        };
-        let pinned = self.handle.read(|m| {
-            m.panes
-                .iter()
-                .filter_map(|(id, p)| p.info.pinned_cells.map(|c| (*id, c)))
-                .collect::<HashMap<_, _>>()
+                InputEvent::Change | InputEvent::Focus => {}
+            },
+        );
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.renaming_tab = Some(TabRename {
+            tab,
+            title: input,
+            _title_events: events,
         });
-        let items = pane_menu_items_with_pins(menu.pane, &self.placed_panes, &pinned);
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.pane_menu = None;
-                cx.notify();
-                true
-            }
-            "up" => {
-                if !items.is_empty() {
-                    menu.selected = if menu.selected == 0 {
-                        items.len() - 1
-                    } else {
-                        menu.selected - 1
-                    };
-                    cx.notify();
-                }
-                true
-            }
-            "down" => {
-                if !items.is_empty() {
-                    menu.selected = (menu.selected + 1) % items.len();
-                    cx.notify();
-                }
-                true
-            }
-            "enter" => {
-                let pane = menu.pane;
-                if let Some(item) = items.get(menu.selected) {
-                    let action = item.action;
-                    self.apply_menu_action(pane, action);
-                } else {
-                    self.pane_menu = None;
-                }
-                cx.notify();
-                true
-            }
-            _ => false,
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab.is_some() && event.keystroke.key == "escape" {
+            self.renaming_tab = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
         }
+        keep_control_keys(&self.focus, window, cx);
     }
 
     /// A click starts a selection: by character, by word (double) or by line (triple).
     fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
-        self.pane_menu = None;
-        self.renaming_tab = None;
-        self.worktree_menu_open = false;
-        self.creating_worktree = None;
         self.handle.focus(pane);
         if let Some(spot) = self.spot(pane, event.position) {
             let kind = match event.click_count {
@@ -447,291 +357,359 @@ impl CentrePanel {
         }
     }
 
-    fn footer_launchers(
-        &self,
-        can_launch: bool,
-        active_project: Option<ProjectId>,
-        worktrees: &[WorktreeInfo],
-        selected_wt_path: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let launcher = |label: &'static str, cmd: Option<Vec<String>>| {
-            let mut btn = div()
-                .flex_none()
-                .h(px(24.0))
-                .px(px(10.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(rgb(BORDER_COLOR))
-                .bg(rgb(if can_launch { BAR_COLOR } else { SIDEBAR_COLOR }))
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(rgb(if can_launch {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                }))
-                .child(format!("+ {label}"));
-            if can_launch {
-                let focus_handle = self.focus.clone();
-                btn = btn
-                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            this.worktree_menu_open = false;
-                            this.creating_worktree = None;
-                            focus_handle.focus(window, cx);
-                            this.handle.launch_bottom(cmd.clone());
-                            cx.notify();
-                        }),
-                    );
-            }
-            btn
-        };
-
-        let selected_wt = selected_wt_path
-            .and_then(|path| worktrees.iter().find(|wt| wt.path == path))
-            .or_else(|| worktrees.first());
-        let show_picker = active_project.is_some() && !worktrees.is_empty();
-        let wt_picker = show_picker.then(|| {
-            let project = active_project.unwrap_or(ProjectId(0));
-            let is_secondary = selected_wt.is_some_and(|wt| !wt.is_main);
-            let label = selected_wt.map_or("principal", |wt| wt.name.as_str());
-            let focus_handle = self.focus.clone();
-            div()
-                .flex_none()
-                .h(px(24.0))
-                .px(px(9.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(rgb(if is_secondary { 0x6b5635 } else { BORDER_COLOR }))
-                .bg(rgb(if is_secondary { 0x2b251b } else { BAR_COLOR }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .font_family(FONT_FAMILY)
-                .text_size(px(11.0))
-                .text_color(rgb(if is_secondary { 0xf0c987 } else { TEXT_PRIMARY }))
-                .hover(|d| d.bg(rgb(if is_secondary { 0x383022 } else { DIVIDER_COLOR })))
-                .cursor_pointer()
-                .child(format!("wt: {label}"))
-                .child(div().text_color(rgb(TEXT_MUTED)).child("▾"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        focus_handle.focus(window, cx);
-                        this.pane_menu = None;
-                        this.worktree_menu_open = !this.worktree_menu_open;
-                        if this.worktree_menu_open {
-                            this.handle.list_worktrees(project);
-                        } else {
-                            this.creating_worktree = None;
-                        }
-                        cx.notify();
-                    }),
-                )
+    /// The buttons that open a pane, and the worktree it opens in.
+    fn render_footer(&self, has_tab: bool, cx: &mut Context<Self>) -> Div {
+        let (can_launch, project, worktrees, selected) = self.handle.read(|m| {
+            let project = m.active_project();
+            let worktrees = project
+                .and_then(|id| m.worktrees.get(&id).cloned())
+                .unwrap_or_default();
+            let selected = project.and_then(|id| m.launch_worktree.get(&id).cloned());
+            let can_launch = has_tab || !m.projects.is_empty();
+            (can_launch, project, worktrees, selected)
         });
-
-        let sep = show_picker.then(|| div().flex_none().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER_COLOR)));
-
+        let launcher = |name: &'static str, command: Option<Vec<String>>| {
+            text_button(name, name)
+                .icon(Icon::new(IconName::Plus))
+                .disabled(!can_launch)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.handle.launch_bottom(command.clone());
+                    cx.notify();
+                }))
+        };
+        let launchers = [
+            launcher("claude", Some(vec!["claude".to_owned()])),
+            launcher(
+                "agy",
+                Some(vec![
+                    "agy".to_owned(),
+                    "--mode".to_owned(),
+                    "auto".to_owned(),
+                ]),
+            ),
+            launcher("opencode", Some(vec!["opencode".to_owned()])),
+            launcher("shell", None),
+        ];
+        let picker = project
+            .filter(|_| !worktrees.is_empty())
+            .map(|project| self.render_worktree_picker(project, worktrees, selected, cx));
+        let theme = cx.theme();
         div()
             .flex_none()
             .h(px(32.0))
             .px(px(12.0))
-            .bg(rgb(SIDEBAR_COLOR))
+            .bg(theme.background)
             .border_t_1()
-            .border_color(rgb(BORDER_COLOR))
+            .border_color(theme.border)
             .flex()
-            .flex_row()
             .items_center()
             .gap(px(8.0))
-            .children(wt_picker)
-            .children(sep)
-            .child(launcher("claude", Some(vec!["claude".to_owned()])))
-            .child(launcher(
-                "agy",
-                Some(vec!["agy".to_owned(), "--mode".to_owned(), "auto".to_owned()]),
-            ))
-            .child(launcher("opencode", Some(vec!["opencode".to_owned()])))
-            .child(launcher("shell", None))
+            .children(picker)
+            .children(launchers)
     }
 
-    fn worktree_menu_overlay(
+    /// Chooses the git worktree in which the next pane opens.
+    fn render_worktree_picker(
         &self,
-        active_project: Option<ProjectId>,
-        worktrees: &[WorktreeInfo],
-        selected_wt_path: Option<&str>,
+        project: ProjectId,
+        worktrees: Vec<WorktreeInfo>,
+        selected: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.worktree_menu_open && self.creating_worktree.is_none() {
-            return None;
-        }
-        let project = active_project?;
-        let focus_handle = self.focus.clone();
+    ) -> Div {
+        let current = selected
+            .and_then(|path| worktrees.iter().find(|wt| wt.path == path))
+            .or_else(|| worktrees.first());
+        let label = current.map_or("principal", |wt| wt.name.as_str());
+        let button = text_button("worktree-picker", format!("wt: {label}"))
+            .dropdown_caret(true)
+            .tooltip("Worktree of the next pane");
+        let button = if current.is_some_and(|wt| !wt.is_main) {
+            let tint = ButtonCustomVariant::new(cx)
+                .foreground(rgb(WORKTREE_FG).into())
+                .hover(rgb(WORKTREE_HOVER).into())
+                .active(rgb(WORKTREE_BORDER).into());
+            button
+                .custom(tint)
+                .bg(rgb(WORKTREE_BG))
+                .border_1()
+                .border_color(rgb(WORKTREE_BORDER))
+        } else {
+            button
+        };
+        let handle = self.handle.clone();
+        let refreshed = self.handle.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                button
+                    .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, {
+                        let centre = cx.entity();
+                        move |menu, window, cx| {
+                            // The daemon answers with the current list once the menu is open.
+                            let mut shown = worktrees_of(&handle, project);
+                            let handle = handle.clone();
+                            let live = handle.clone();
+                            cx.observe_in(&centre, window, move |menu, _, window, cx| {
+                                let now = worktrees_of(&live, project);
+                                if now != shown {
+                                    shown = now;
+                                    menu.rebuild(window, cx, |menu, _, _| {
+                                        worktree_menu(menu, &live, project)
+                                    });
+                                }
+                            })
+                            .detach();
+                            worktree_menu(menu, &handle, project)
+                        }
+                    })
+                    .on_open_change(move |open, _, _| {
+                        if *open {
+                            refreshed.list_worktrees(project);
+                        }
+                    }),
+            )
+            .child(Separator::vertical().h(px(16.0)))
+    }
 
-        let rows: Vec<Div> = worktrees
-            .iter()
-            .map(|wt| {
-                let is_selected = match selected_wt_path {
-                    Some(p) => p == wt.path,
-                    None => wt.is_main,
-                };
-                let target_path = if wt.is_main {
-                    None
-                } else {
-                    Some(wt.path.clone())
-                };
-                let name_color = if wt.is_main { TEXT_PRIMARY } else { 0xf0c987 };
-                let branch_label = wt.branch.as_deref().unwrap_or("(detached)").to_owned();
-                let branch_color = if matches!(wt.branch.as_deref(), Some("main" | "master")) {
-                    TEXT_MUTED
-                } else {
-                    0x93c5fd
-                };
+    /// The name of the pane's branch, and what can be done with the pane.
+    fn render_pane_header(&self, header: PaneHeader<'_>, cx: &mut Context<Self>) -> Div {
+        let id = header.pane;
+        let theme = cx.theme();
+        let (bar, border) = if header.focused {
+            (theme.muted, theme.border)
+        } else {
+            (theme.background, theme.border)
+        };
+        let scrolled = (header.scrolled > 0).then(|| {
+            text_button(("pane-bottom", id.0), header.scrolled.to_string())
+                .icon(Icon::new(IconName::ArrowDown))
+                .h(px(HEADER_CONTROL_HEIGHT))
+                .tooltip("Back to the latest output")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.handle.scroll_to_bottom(id);
+                    cx.notify();
+                }))
+        });
+        let pin = header.pin.map(|pin| {
+            let (label, tooltip) = match pin.pinned {
+                Some(cells) => (format!("Pinned ({cells})"), "Let the pane change its size"),
+                None => ("Pin".to_owned(), "Keep the size of the pane"),
+            };
+            let next = if pin.pinned.is_some() {
+                None
+            } else {
+                Some(pin.size)
+            };
+            text_button(("pane-pin", id.0), label)
+                .ghost()
+                .selected(pin.pinned.is_some())
+                .h(px(HEADER_CONTROL_HEIGHT))
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.handle.set_pane_pinned(id, next);
+                    cx.notify();
+                }))
+        });
+        let centre = cx.weak_entity();
+        let items = header.menu;
+        let menu = icon_button(("pane-menu", id.0), IconName::Ellipsis, "Pane actions")
+            .h(px(HEADER_CONTROL_HEIGHT))
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                if items.is_empty() {
+                    return menu.item(PopupMenuItem::new("No split neighbours").disabled(true));
+                }
+                items.iter().fold(menu, |menu, item| {
+                    let (centre, action) = (centre.clone(), item.action);
+                    menu.item(PopupMenuItem::new(item.label).on_click(move |_, _, cx| {
+                        _ = centre.update(cx, |centre, cx| {
+                            centre.apply_menu_action(id, action);
+                            cx.notify();
+                        });
+                    }))
+                })
+            });
+        div()
+            .flex_none()
+            .h(px(PANE_HEADER_HEIGHT))
+            .px(px(8.0))
+            .bg(bar)
+            .border_b_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .children(header.git.map(render_git_strip)),
+            )
+            .child(
                 div()
                     .flex_none()
-                    .h(px(26.0))
-                    .px(px(10.0))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .bg(rgb(if is_selected {
-                        TAB_ACTIVE_COLOR
-                    } else {
-                        BAR_COLOR
-                    }))
-                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                    .cursor_pointer()
-                    .font_family(FONT_FAMILY)
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(rgb(name_color))
-                            .child(wt.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.0))
-                            .text_color(rgb(branch_color))
-                            .child(branch_label),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.handle
-                                .set_launch_worktree(project, target_path.clone());
-                            this.worktree_menu_open = false;
-                            this.creating_worktree = None;
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect();
-
-        let create_row = if let Some(creating) = &self.creating_worktree {
-            div()
-                .flex_none()
-                .px(px(10.0))
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(rgb(BORDER_COLOR))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("New branch / worktree name (Enter to create, Esc to cancel):"),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(SIDEBAR_COLOR))
-                        .border_1()
-                        .border_color(rgb(FOCUS_COLOR))
-                        .font_family(FONT_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(if creating.text.is_empty() {
-                            "feat/my-task".to_owned()
-                        } else {
-                            creating.text.clone()
-                        })
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(FOCUS_COLOR))),
-                )
-        } else {
-            div()
-                .flex_none()
-                .h(px(26.0))
-                .px(px(10.0))
-                .border_t_1()
-                .border_color(rgb(BORDER_COLOR))
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(rgb(0x93c5fd))
-                .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                .cursor_pointer()
-                .child("+ New worktree…")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        focus_handle.focus(window, cx);
-                        this.creating_worktree = Some(WorktreeCreateState {
-                            project,
-                            text: String::new(),
-                        });
-                        cx.notify();
-                    }),
-                )
-        };
-
-        Some(
-            div()
-                .absolute()
-                .bottom(px(36.0))
-                .left(px(12.0))
-                .w(px(276.0))
-                .py(px(4.0))
-                .bg(rgb(BAR_COLOR))
-                .border_1()
-                .border_color(rgb(BORDER_COLOR))
-                .rounded(px(5.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_none()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .border_b_1()
-                        .border_color(rgb(BORDER_COLOR))
-                        .text_size(px(10.0))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("LAUNCH NEXT PANE IN WORKTREE"),
-                )
-                .children(rows)
-                .child(create_row),
-        )
+                    .gap(px(4.0))
+                    // A press here is not one on the pane, which starts a selection.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(scrolled)
+                    .children(pin)
+                    .child(menu),
+            )
     }
+
+    fn render_tab(&self, id: TabId, title: String, cx: &mut Context<Self>) -> Tab {
+        let close = icon_button(("tab-close", id.0), IconName::Close, "Close tab")
+            .size(px(20.0))
+            .mr(px(4.0))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.focus.focus(window, cx);
+                this.handle.close_tab(id);
+                cx.notify();
+            }));
+        let tab = Tab::new().h_full().aria_label(title.clone()).suffix(close);
+        if let Some(rename) = self.renaming_tab.as_ref().filter(|r| r.tab == id) {
+            return tab.child(
+                div()
+                    .w(px(140.0))
+                    .child(Input::new(&rename.title).xsmall().aria_label("Tab title")),
+            );
+        }
+        tab.label(title.clone()).on_click(cx.listener(
+            move |this, event: &ClickEvent, window, cx| {
+                this.handle.select_tab(id);
+                if event.click_count() >= 2 {
+                    this.rename_tab(id, &title, window, cx);
+                } else {
+                    this.focus.focus(window, cx);
+                }
+                cx.notify();
+            },
+        ))
+    }
+
+    fn render_tab_bar(
+        &self,
+        tabs: Vec<(TabId, String)>,
+        active: Option<TabId>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let selected = tabs.iter().position(|(id, _)| active == Some(*id));
+        let tabs: Vec<Tab> = tabs
+            .into_iter()
+            .map(|(id, title)| self.render_tab(id, title, cx))
+            .collect();
+        div()
+            .flex_none()
+            .h(px(TAB_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .bg(cx.theme().tab_bar)
+            .child(
+                TabBar::new("terminal-tabs")
+                    .flex_initial()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .max_width(px(TAB_MAX_WIDTH))
+                    .when_some(selected, |bar, index| bar.selected_index(index))
+                    .children(tabs),
+            )
+            .child(
+                icon_button("tab-new", IconName::Plus, "New tab")
+                    .mx(px(4.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.handle.new_tab();
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+/// What the header of a pane shows.
+struct PaneHeader<'a> {
+    pane: SessionId,
+    focused: bool,
+    git: Option<&'a PaneGitInfo>,
+    /// Lines the pane is scrolled up from its latest output.
+    scrolled: usize,
+    /// `None` if the pane's size depends on nothing that could be pinned.
+    pin: Option<PinState>,
+    menu: Vec<PaneMenuItem>,
+}
+
+struct PinState {
+    pinned: Option<u16>,
+    /// The size to pin, in cells along the axis of the split.
+    size: u16,
+}
+
+fn worktrees_of(handle: &Handle, project: ProjectId) -> Vec<WorktreeInfo> {
+    handle.read(|m| m.worktrees.get(&project).cloned().unwrap_or_default())
+}
+
+fn worktree_menu(menu: PopupMenu, handle: &Handle, project: ProjectId) -> PopupMenu {
+    let selected = handle.read(|m| m.launch_worktree.get(&project).cloned());
+    let items = worktrees_of(handle, project).into_iter().map(|wt| {
+        let is_selected = match &selected {
+            Some(path) => *path == wt.path,
+            None => wt.is_main,
+        };
+        let path = (!wt.is_main).then(|| wt.path.clone());
+        let handle = handle.clone();
+        PopupMenuItem::element(move |_, cx| worktree_label(&wt, cx))
+            .checked(is_selected)
+            .on_click(move |_, _, _| handle.set_launch_worktree(project, path.clone()))
+    });
+    let created = handle.clone();
+    let menu = menu.label("Open the next pane in");
+    items.fold(menu, PopupMenu::item).separator().item(
+        PopupMenuItem::new("New worktree…")
+            .icon(Icon::new(IconName::Plus))
+            .on_click(move |_, window, cx| {
+                worktree_form::open(created.clone(), project, window, cx);
+            }),
+    )
+}
+
+/// A worktree and the branch checked out in it.
+fn worktree_label(worktree: &WorktreeInfo, cx: &App) -> Div {
+    let theme = cx.theme();
+    let name = if worktree.is_main {
+        theme.foreground
+    } else {
+        rgb(WORKTREE_FG).into()
+    };
+    let branch = if matches!(worktree.branch.as_deref(), Some("main" | "master")) {
+        theme.muted_foreground
+    } else {
+        rgb(BRANCH_FG).into()
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .font_family(FONT_FAMILY)
+        .text_xs()
+        .child(div().text_color(name).child(worktree.name.clone()))
+        .child(
+            div().text_color(branch).child(
+                worktree
+                    .branch
+                    .as_deref()
+                    .unwrap_or("(detached)")
+                    .to_owned(),
+            ),
+        )
 }
 
 impl BasePanel for CentrePanel {
@@ -814,8 +792,7 @@ impl Render for CentrePanel {
             .map(|place| {
                 let is_focused = focused == Some(place.id);
                 let id = place.id;
-                let pane_git: Option<&PaneGitInfo> = pane_git_map.get(&id);
-                let (rows_data, display_offset) = self.handle.read(|m| {
+                let (rows_data, scrolled) = self.handle.read(|m| {
                     m.panes
                         .get(&id)
                         .map(|pane| {
@@ -826,227 +803,36 @@ impl Render for CentrePanel {
                         })
                         .unwrap_or_default()
                 });
-                let menu_open = self.pane_menu.as_ref().is_some_and(|m| m.pane == id);
-                let menu_selected = self.pane_menu.as_ref().map_or(0, |m| m.selected);
 
-                let pinned_cells = pinned_map.get(&id).copied();
+                let pinned = pinned_map.get(&id).copied();
                 let parent_axis = layout
                     .as_ref()
                     .and_then(|l| l.parent_slot(id))
                     .map(|(axis, _)| axis);
-                let can_pin = pinned_cells.is_none()
+                let can_pin = pinned.is_none()
                     && parent_axis.is_some()
                     && layout
                         .as_ref()
                         .is_some_and(|l| !sibling_is_pinned(l, id, &pinned_map));
                 let (fit_cols, fit_rows) = self.fit(place.rect);
-                let pin_button = (pinned_cells.is_some() || can_pin).then(|| {
-                    let is_pinned = pinned_cells.is_some();
-                    let label = match pinned_cells {
-                        Some(cells) => format!("Pinned ({cells})"),
-                        None => "Pin".to_owned(),
-                    };
-                    let next_cells = if is_pinned {
-                        None
-                    } else {
-                        Some(match parent_axis {
-                            Some(SplitAxis::Vertical) => fit_rows,
-                            _ => fit_cols,
-                        })
-                    };
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .h(px(18.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(rgb(if is_pinned {
-                            FOCUS_COLOR
-                        } else {
-                            BORDER_COLOR
-                        }))
-                        .bg(rgb(if is_pinned {
-                            TAB_ACTIVE_COLOR
-                        } else {
-                            SIDEBAR_COLOR
-                        }))
-                        .flex()
-                        .items_center()
-                        .text_size(px(10.0))
-                        .text_color(rgb(if is_pinned {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_COLOR
-                        }))
-                        .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                        .cursor_pointer()
-                        .child(label)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.handle.set_pane_pinned(id, next_cells);
-                                cx.notify();
-                            }),
-                        )
+                let pin = (pinned.is_some() || can_pin).then_some(PinState {
+                    pinned,
+                    size: match parent_axis {
+                        Some(SplitAxis::Vertical) => fit_rows,
+                        _ => fit_cols,
+                    },
                 });
-
-                let git_left = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .children(pane_git.map(render_git_strip));
-
-                let scroll_badge = (display_offset > 0).then(|| {
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .h(px(18.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(rgb(BORDER_COLOR))
-                        .bg(rgb(SIDEBAR_COLOR))
-                        .flex()
-                        .items_center()
-                        .text_size(px(10.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                        .cursor_pointer()
-                        .child(format!("↑ {display_offset}"))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.handle.scroll_to_bottom(id);
-                                cx.notify();
-                            }),
-                        )
-                });
-
-                let header = div()
-                    .flex_none()
-                    .h(px(PANE_HEADER_HEIGHT))
-                    .px(px(8.0))
-                    .bg(rgb(if is_focused {
-                        TAB_ACTIVE_COLOR
-                    } else {
-                        SIDEBAR_COLOR
-                    }))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_COLOR))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(git_left)
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(scroll_badge)
-                            .children(pin_button)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .h(px(18.0))
-                                    .rounded(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                                    .cursor_pointer()
-                                    .child("⋯")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.pane_menu = if this
-                                                .pane_menu
-                                                .as_ref()
-                                                .is_some_and(|m| m.pane == id)
-                                            {
-                                                None
-                                            } else {
-                                                Some(PaneMenuState {
-                                                    pane: id,
-                                                    selected: 0,
-                                                })
-                                            };
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
-                    );
-
-                let menu_overlay = menu_open.then(|| {
-                    let items = pane_menu_items_with_pins(id, &panes, &pinned_map);
-                    let rows: Vec<Div> = if items.is_empty() {
-                        vec![
-                            div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .child("No split neighbours"),
-                        ]
-                    } else {
-                        items
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, item)| {
-                                let action = item.action;
-                                let selected = ix == menu_selected;
-                                div()
-                                    .flex_none()
-                                    .h(px(24.0))
-                                    .px(px(10.0))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .bg(rgb(if selected {
-                                        FOCUS_COLOR
-                                    } else {
-                                        BAR_COLOR
-                                    }))
-                                    .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
-                                    .cursor_pointer()
-                                    .child(item.label)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.apply_menu_action(id, action);
-                                            cx.notify();
-                                        }),
-                                    )
-                            })
-                            .collect()
-                    };
-                    div()
-                        .absolute()
-                        .top(px(PANE_HEADER_HEIGHT + 2.0))
-                        .right(px(6.0))
-                        .w(px(176.0))
-                        .py(px(4.0))
-                        .bg(rgb(BAR_COLOR))
-                        .border_1()
-                        .border_color(rgb(BORDER_COLOR))
-                        .rounded(px(4.0))
-                        .flex()
-                        .flex_col()
-                        .children(rows)
-                });
+                let header = self.render_pane_header(
+                    PaneHeader {
+                        pane: id,
+                        focused: is_focused,
+                        git: pane_git_map.get(&id),
+                        scrolled,
+                        pin,
+                        menu: pane_menu_items_with_pins(id, &panes, &pinned_map),
+                    },
+                    cx,
+                );
 
                 let focus_handle = focus.clone();
                 pane_box(place.rect, is_focused)
@@ -1069,15 +855,15 @@ impl Render for CentrePanel {
                             .overflow_hidden()
                             .child(crate::grid_canvas(rows_data, self.cell_width)),
                     )
-                    .children(menu_overlay)
             })
             .collect();
 
+        let divider_color = cx.theme().accent;
         let divider_elements: Vec<Div> = dividers
             .iter()
             .enumerate()
             .map(|(index, place)| {
-                let element = absolute_box(place.rect).bg(rgb(DIVIDER_COLOR));
+                let element = absolute_box(place.rect).bg(divider_color);
                 if place.locked {
                     return element.cursor_default();
                 }
@@ -1103,112 +889,7 @@ impl Render for CentrePanel {
             (tabs, m.active_tab, m.status.clone())
         });
 
-        let tab_buttons: Vec<Div> = tabs
-            .into_iter()
-            .map(|(id, title)| {
-                let active = active_tab == Some(id);
-                let focus_select = self.focus.clone();
-                let focus_close = self.focus.clone();
-                div()
-                    .flex_none()
-                    .px(px(12.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(if active { 0xffffff } else { TEXT_COLOR }))
-                    .bg(rgb(if active { TAB_ACTIVE_COLOR } else { BAR_COLOR }))
-                    .cursor_pointer()
-                    .gap(px(6.0))
-                    .child(if let Some(rename) = self.renaming_tab.as_ref().filter(|r| r.tab == id) {
-                        div()
-                            .min_w(px(48.0))
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(SIDEBAR_COLOR))
-                            .border_1()
-                            .border_color(rgb(FOCUS_COLOR))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .child(rename.text.clone())
-                            .child(div().w(px(1.0)).h(px(13.0)).bg(rgb(FOCUS_COLOR)))
-                    } else {
-                        div().child(title.clone())
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(0xffffff)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.renaming_tab = None;
-                                    focus_close.focus(window, cx);
-                                    this.handle.close_tab(id);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            focus_select.focus(window, cx);
-                            if event.click_count >= 2 {
-                                this.renaming_tab = Some(TabRenameState {
-                                    tab: id,
-                                    text: title.clone(),
-                                });
-                            } else if this.renaming_tab.as_ref().is_some_and(|r| r.tab != id) {
-                                this.renaming_tab = None;
-                            }
-                            this.handle.select_tab(id);
-                            cx.notify();
-                        }),
-                    )
-            })
-            .collect();
-
-        let focus_new_tab = self.focus.clone();
-        let tab_bar = div()
-            .flex_none()
-            .h(px(TAB_BAR_HEIGHT))
-            .flex()
-            .flex_row()
-            .items_center()
-            .bg(rgb(BAR_COLOR))
-            .children(tab_buttons)
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(12.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(px(16.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .cursor_pointer()
-                    .child("+")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            this.renaming_tab = None;
-                            focus_new_tab.focus(window, cx);
-                            this.handle.new_tab();
-                            cx.notify();
-                        }),
-                    ),
-            );
+        let tab_bar = self.render_tab_bar(tabs, active_tab, cx);
 
         let empty_message = if status != Status::Connected {
             None
@@ -1225,9 +906,7 @@ impl Render for CentrePanel {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(13.0))
-                .text_color(rgb(TEXT_COLOR))
-                .child(message)
+                .child(notice(message, cx).text_sm())
         });
 
         let bounds_cell = self.pane_area_bounds.clone();
@@ -1263,31 +942,12 @@ impl Render for CentrePanel {
             .children(pane_elements)
             .children(divider_elements);
 
-        let (can_launch, active_project, worktrees, selected_wt) = self.handle.read(|m| {
-            let proj = m.active_project();
-            let wts = proj
-                .and_then(|id| m.worktrees.get(&id).cloned())
-                .unwrap_or_default();
-            let sel = proj.and_then(|id| m.launch_worktree.get(&id).cloned());
-            (active_tab.is_some() || !m.projects.is_empty(), proj, wts, sel)
-        });
-        let footer = self.footer_launchers(
-            can_launch,
-            active_project,
-            &worktrees,
-            selected_wt.as_deref(),
-            cx,
-        );
-        let worktree_overlay = self.worktree_menu_overlay(
-            active_project,
-            &worktrees,
-            selected_wt.as_deref(),
-            cx,
-        );
+        let footer = self.render_footer(active_tab.is_some(), cx);
 
         div()
             .id("trm-centre")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .size_full()
             .flex()
@@ -1296,7 +956,6 @@ impl Render for CentrePanel {
             .child(tab_bar)
             .child(pane_area)
             .child(footer)
-            .children(worktree_overlay)
     }
 }
 

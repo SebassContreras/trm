@@ -1,22 +1,32 @@
 //! Dockable Files panel for the workbench.
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    MouseDownEvent, Render, Window,
-    component::dock::{BasePanel, Panel, PanelEvent},
+    AnyElement, App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
+    SharedString, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _,
+        dock::{BasePanel, Panel, PanelEvent},
+        scroll::ScrollableElement as _,
+    },
     div,
     prelude::{
-        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+        FluentBuilder as _, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _,
     },
-    px, rgb,
+    px, relative,
 };
-use trm_proto::FsKind;
+use trm_proto::{FsKind, ProjectId};
 
-use super::{catalogue::FILES_PANEL_NAME, small_button, tool_panel::ToolPanel};
+use super::{
+    catalogue::FILES_PANEL_NAME,
+    controls::{disclosure_icon, icon_button, notice, panel_root, row_button, viewer_header},
+    tool_panel::ToolPanel,
+};
 use crate::{
-    BAR_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TEXT_COLOR, TEXT_MUTED,
+    FONT_FAMILY,
     client::Handle,
-    files::{self, human_size, preview_lines},
+    files::{self, Preview, Row, human_size, preview_lines},
 };
 
 pub struct FilesPanel {
@@ -67,21 +77,126 @@ impl Focusable for FilesPanel {
     }
 }
 
+impl FilesPanel {
+    fn render_row(&self, project: ProjectId, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let is_dir = row.kind == FsKind::Dir;
+        let icon = match (row.kind, row.expanded) {
+            (FsKind::Dir, true) => IconName::FolderOpen,
+            (FsKind::Dir, false) => IconName::Folder,
+            (FsKind::Symlink, _) => IconName::FileSymlink,
+            _ => IconName::File,
+        };
+        let theme = cx.theme();
+        let indent = px(14.0 * row.depth as f32);
+        if row.truncated {
+            return notice(row.name.clone(), cx)
+                .py(px(4.0))
+                .pl(px(26.0) + indent)
+                .into_any_element();
+        }
+        let content = div()
+            .w_full()
+            .min_w(px(0.0))
+            .pl(indent)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(12.0))
+                    .when(is_dir, |this| this.child(disclosure_icon(row.expanded))),
+            )
+            .child(Icon::new(icon).xsmall())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(theme.foreground)
+                    .child(row.name.clone()),
+            )
+            .when(!is_dir, |this| {
+                this.child(div().flex_none().child(human_size(row.size)))
+            });
+        let path = row.path.clone();
+        row_button(SharedString::from(format!("file-{path}")))
+            .when(is_dir, |this| this.aria_expanded(row.expanded))
+            .accessibility_label(row.name.clone())
+            .tooltip(path.clone())
+            .child(content)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if is_dir {
+                    this.handle.fs_toggle(project, path.clone());
+                } else {
+                    this.handle.fs_preview(project, path.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_preview(&self, preview: &Preview, cx: &mut Context<Self>) -> Div {
+        let size = human_size(preview.size);
+        let cut = if preview.truncated {
+            " · first part only"
+        } else {
+            ""
+        };
+        let lines: Vec<Div> = if preview.binary {
+            vec![div().child(format!("binary file, {size}"))]
+        } else {
+            preview_lines(&preview.text, 400, 160)
+                .into_iter()
+                .map(|line| {
+                    div()
+                        .flex_none()
+                        .h(px(16.0))
+                        .whitespace_nowrap()
+                        .child(line)
+                })
+                .collect()
+        };
+        let close = icon_button("files-close-preview", IconName::Close, "Close preview").on_click(
+            cx.listener(|this, _, _, cx| {
+                this.handle.fs_close_preview();
+                cx.notify();
+            }),
+        );
+        div()
+            .flex_none()
+            .h(px(280.0))
+            .max_h(relative(0.6))
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(viewer_header(
+                format!("{} · {size}{cut}", preview.path),
+                close,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("files-preview")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_scroll()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .font_family(FONT_FAMILY)
+                    .text_size(px(11.0))
+                    .children(lines),
+            )
+    }
+}
+
 impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let message = |text: &'static str| {
-            div()
-                .track_focus(&self.focus)
-                .size_full()
-                .bg(rgb(SIDEBAR_COLOR))
-                .px(px(12.0))
-                .py(px(8.0))
-                .text_size(px(12.0))
-                .text_color(rgb(TEXT_COLOR))
-                .child(text)
-        };
+        let panel = panel_root("files-panel", &self.focus, cx);
         let Some(project) = self.handle.read(|m| m.active_tab_info().map(|t| t.project)) else {
-            return message("Open a project to see its files.");
+            return panel.child(notice("Open a project to see its files.", cx));
         };
         // Asks the daemon once per project; later calls do nothing.
         self.handle.fs_open(project);
@@ -92,145 +207,22 @@ impl Render for FilesPanel {
                 m.fs_preview.clone().filter(|p| p.project == project),
             )
         });
-
-        let tree_rows: Vec<Div> = rows
-            .into_iter()
-            .map(|row| {
-                let marker = match (row.kind, row.expanded) {
-                    (FsKind::Dir, true) => "v",
-                    (FsKind::Dir, false) => ">",
-                    (FsKind::Symlink, _) => "~",
-                    _ => " ",
-                };
-                let line = div()
-                    .flex_none()
-                    .h(px(22.0))
-                    .pl(px(8.0 + 14.0 * row.depth as f32))
-                    .pr(px(8.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(rgb(if row.kind == FsKind::Dir {
-                        0xe6e6e6
-                    } else {
-                        TEXT_COLOR
-                    }))
-                    .child(div().flex_none().w(px(8.0)).child(marker))
-                    .child(div().overflow_hidden().child(row.name.clone()));
-                if row.truncated {
-                    return line;
-                }
-                let path = row.path.clone();
-                let is_dir = row.kind == FsKind::Dir;
-                let line = if is_dir {
-                    line
-                } else {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(human_size(row.size)),
-                    )
-                };
-                line.cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        if is_dir {
-                            this.handle.fs_toggle(project, path.clone());
-                        } else {
-                            this.handle.fs_preview(project, path.clone());
-                        }
-                        cx.notify();
-                    }),
-                )
-            })
+        let rows: Vec<AnyElement> = rows
+            .iter()
+            .map(|row| self.render_row(project, row, cx))
             .collect();
-
-        let mut panel = div()
-            .track_focus(&self.focus)
-            .size_full()
-            .bg(rgb(SIDEBAR_COLOR))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("files-tree")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .children(tree_rows),
-            );
-        if let Some(preview) = preview {
-            let body: Vec<Div> = if preview.binary {
-                vec![div().child(format!("binary file, {}", human_size(preview.size)))]
-            } else {
-                preview_lines(&preview.text, 400, 160)
-                    .into_iter()
-                    .map(|line| {
-                        div()
-                            .flex_none()
-                            .h(px(16.0))
-                            .whitespace_nowrap()
-                            .child(line)
-                    })
-                    .collect()
-            };
-            let note = if preview.truncated {
-                format!("{} · first part only", human_size(preview.size))
-            } else {
-                human_size(preview.size)
-            };
-            panel = panel.child(
-                div()
-                    .flex_none()
-                    .h(px(280.0))
-                    .flex()
-                    .flex_col()
-                    .border_t(px(1.0))
-                    .border_color(rgb(BAR_COLOR))
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .bg(rgb(BAR_COLOR))
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(format!("{} · {note}", preview.path)),
-                            )
-                            .child(small_button("close").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                                    this.handle.fs_close_preview();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("files-preview")
-                            .flex_1()
-                            .overflow_scroll()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .font_family(FONT_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xcccccc))
-                            .children(body),
-                    ),
-            );
-        }
         panel
+            .child(
+                div().flex_1().min_h(px(0.0)).child(
+                    div()
+                        .size_full()
+                        .p(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(rows)
+                        .overflow_y_scrollbar(),
+                ),
+            )
+            .children(preview.map(|preview| self.render_preview(&preview, cx)))
     }
 }

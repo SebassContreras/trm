@@ -10,14 +10,19 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Render, Window,
-    component::dock::{BasePanel, Panel, PanelEvent},
-    div,
-    prelude::{
-        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    AnyElement, App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    Render, SharedString, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, Selectable as _,
+        Sizable as _,
+        button::ButtonVariants as _,
+        dock::{BasePanel, Panel, PanelEvent},
+        scroll::ScrollableElement as _,
     },
-    px, rgb,
+    div,
+    prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _, Styled as _},
+    px,
 };
 use trm_proto::{
     CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, CronRunStatus,
@@ -26,13 +31,15 @@ use trm_proto::{
 
 use super::{
     catalogue::{CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME},
+    controls::{
+        self, button_row, confirm_card, disclosure_icon, icon_button, keep_control_keys,
+        row_button, text_button,
+    },
     cron_form::{self, JobForm},
-    small_button,
     tool_panel::ToolPanel,
 };
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR,
-    TEXT_COLOR, TEXT_PRIMARY,
+    FONT_FAMILY,
     client::Handle,
     cron::{format_datetime, run_line},
     schedule::describe_text,
@@ -51,35 +58,53 @@ pub enum CronFormRequest {
     SetTimezone,
 }
 
-fn option_chip(label: impl Into<String>, selected: bool) -> Div {
-    div()
-        .flex_none()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(rgb(if selected { FOCUS_COLOR } else { BORDER_COLOR }))
-        .bg(rgb(if selected { FOCUS_COLOR } else { SIDEBAR_COLOR }))
-        .text_size(px(10.0))
-        .text_color(rgb(if selected { 0xffffff } else { TEXT_COLOR }))
-        .hover(|d| {
-            if selected {
-                d
-            } else {
-                d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY))
-            }
-        })
-        .cursor_pointer()
-        .child(label.into())
+/// The result of a run, by shape and color. `run_line` has it in words.
+fn run_icon(status: CronRunStatus, cx: &App) -> Icon {
+    let theme = cx.theme();
+    let (icon, color) = match status {
+        CronRunStatus::Running => (IconName::CircleDot, theme.primary),
+        CronRunStatus::Succeeded => (IconName::CircleCheck, theme.success),
+        CronRunStatus::Failed => (IconName::CircleX, theme.danger),
+        CronRunStatus::Skipped => (IconName::Minus, theme.muted_foreground),
+    };
+    Icon::new(icon).xsmall().text_color(color)
 }
 
-fn run_color(status: CronRunStatus) -> u32 {
-    match status {
-        CronRunStatus::Running => 0x3b82f6,
-        CronRunStatus::Succeeded => 0x22c55e,
-        CronRunStatus::Failed => 0xef4444,
-        CronRunStatus::Skipped => 0x888888,
+/// Commands and their output.
+fn code_block(text: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .p(px(8.0))
+        .rounded(theme.radius)
+        .bg(theme.background)
+        .font_family(FONT_FAMILY)
+        .text_xs()
+        .text_color(theme.foreground)
+        .child(text.into())
+}
+
+/// What the log of a run says, or why there is nothing yet.
+fn log_text(log: Option<&(String, u64)>) -> String {
+    match log {
+        Some((content, size)) if content.is_empty() => {
+            format!("(empty log, {})", format_bytes(*size))
+        }
+        Some((content, size)) if *size > content.len() as u64 => format!(
+            "{content}\n… (showing {} of {})",
+            format_bytes(content.len() as u64),
+            format_bytes(*size)
+        ),
+        Some((content, _)) => content.clone(),
+        None => "Loading output.log…".to_owned(),
     }
+}
+
+/// The job the user is asked to delete.
+struct ConfirmDelete {
+    job: CronJobId,
+    name: String,
+    /// Holds Tab inside the question, so that it cannot wander into the terminal.
+    focus: FocusHandle,
 }
 
 struct CronSnapshot {
@@ -109,7 +134,7 @@ pub struct CronPanel {
     expanded: HashSet<CronJobId>,
     expanded_runs: HashSet<CronRunId>,
     full_log_runs: HashSet<CronRunId>,
-    confirm_delete: Option<(CronJobId, String)>,
+    confirm_delete: Option<ConfirmDelete>,
     form_request: Rc<Cell<Option<CronFormRequest>>>,
 }
 
@@ -227,663 +252,482 @@ impl Focusable for CronPanel {
     }
 }
 
-impl Render for CronPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = {
-            self.handle.read(|m| {
-                let project = m.active_project();
-                let jobs = m
-                    .cron_jobs
-                    .iter()
-                    .filter(|j| match self.scope {
-                        CronScope::Project => project.is_some() && j.project == project,
-                        CronScope::Global => j.project.is_none(),
-                    })
-                    .cloned()
-                    .collect();
-                CronSnapshot {
-                    active_project: project,
-                    jobs,
-                    runs: m.cron_runs.clone(),
-                    artifacts: m.cron_artifacts.clone(),
-                    logs: m.cron_logs.clone(),
-                    zone: m.timezone.clone().unwrap_or_else(|| "UTC".to_owned()),
-                }
-            })
-        };
-        let CronSnapshot {
-            active_project,
-            jobs,
-            runs,
-            artifacts: artifacts_map,
-            logs: logs_map,
-            zone,
-        } = snap;
+impl CronPanel {
+    fn ask_to_delete(
+        &mut self,
+        job: CronJobId,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.confirm_delete = Some(ConfirmDelete { job, name, focus });
+        cx.notify();
+    }
 
-        let can_create = self.scope == CronScope::Global || active_project.is_some();
-        let target_project = match self.scope {
-            CronScope::Project => active_project,
+    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_delete.is_some() && event.keystroke.key == "escape" {
+            self.close_question(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        keep_control_keys(&self.focus, window, cx);
+    }
+
+    fn render_toolbar(&self, snap: &CronSnapshot, cx: &mut Context<Self>) -> Div {
+        let target = match self.scope {
+            CronScope::Project => snap.active_project,
             CronScope::Global => None,
         };
-
-        let mut toolbar = div()
+        let can_create = self.scope == CronScope::Global || target.is_some();
+        div()
             .flex_none()
-            .px(px(12.0))
-            .py(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
             .flex()
-            .flex_row()
             .items_center()
             .justify_between()
             .gap(px(8.0))
             .border_b_1()
-            .border_color(rgb(BORDER_COLOR))
+            .border_color(cx.theme().border)
             .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                            this.form_request.set(Some(CronFormRequest::SetTimezone));
-                            cx.notify();
-                        }),
-                    )
-                    .child(zone.clone()),
-            );
+                text_button("cron-timezone", snap.zone.clone())
+                    .ghost()
+                    .tooltip("Change the time zone of the schedules")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.form_request.set(Some(CronFormRequest::SetTimezone));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button("cron-new", IconName::Plus, "New scheduled job")
+                    .disabled(!can_create)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_new_job_form(target, window, cx);
+                    })),
+            )
+    }
 
-        if can_create {
-            toolbar = toolbar.child(small_button("+").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    this.open_new_job_form(target_project, window, cx);
-                }),
-            ));
+    fn render_question(&self, confirm: &ConfirmDelete, cx: &mut Context<Self>) -> AnyElement {
+        let job = confirm.job;
+        confirm_card(
+            format!("Delete scheduled job “{}”?", confirm.name),
+            "Its schedule and the list of its runs are deleted.",
+            cx,
+        )
+        .child(
+            button_row()
+                .child(
+                    text_button("cron-delete-cancel", "Cancel").on_click(
+                        cx.listener(|this, _, window, cx| this.close_question(window, cx)),
+                    ),
+                )
+                .child(
+                    text_button("cron-delete-confirm", "Delete job")
+                        .danger()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.handle.cron_delete(job);
+                            this.close_question(window, cx);
+                        })),
+                ),
+        )
+        .focus_trap("cron-question", &confirm.focus)
+        .into_any_element()
+    }
+
+    /// What there is instead of jobs, if there are none to show.
+    fn notice(&self, snap: &CronSnapshot) -> Option<&'static str> {
+        if self.scope == CronScope::Project && snap.active_project.is_none() {
+            return Some("Select a project to view its scheduled jobs.");
         }
+        snap.jobs.is_empty().then_some(match self.scope {
+            CronScope::Global => "No global jobs yet. Use + to add one (runs in $HOME).",
+            CronScope::Project => "No jobs in this project yet. Use + to add one.",
+        })
+    }
 
-        let delete_confirm = self.confirm_delete.as_ref().map(|(id, name)| {
-            let id = *id;
-            div()
-                .mx(px(8.0))
-                .my(px(6.0))
-                .p(px(10.0))
-                .rounded(px(4.0))
-                .bg(rgb(BAR_COLOR))
-                .border_1()
-                .border_color(rgb(DANGER_COLOR))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(format!("Delete scheduled job “{name}”?")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(small_button("Cancel").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                                this.confirm_delete = None;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .h(px(22.0))
-                                .rounded(px(3.0))
-                                .bg(rgb(DANGER_COLOR))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xffffff))
-                                .cursor_pointer()
-                                .child("Delete job")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                        this.handle.cron_delete(id);
-                                        this.confirm_delete = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                        ),
-                )
-        });
-
-        let cards: Vec<Div> = if self.scope == CronScope::Project && active_project.is_none() {
-            vec![
-                div()
-                    .px(px(12.0))
-                    .py(px(16.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child("Select a project to view its scheduled jobs."),
-            ]
-        } else if jobs.is_empty() {
-            vec![
-                div()
-                    .px(px(12.0))
-                    .py(px(16.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child(if self.scope == CronScope::Global {
-                        "No global jobs yet. Use + to add one (runs in $HOME)."
-                    } else {
-                        "No jobs in this project yet."
-                    }),
-            ]
+    fn render_job(&self, job: &CronJobInfo, snap: &CronSnapshot, cx: &mut Context<Self>) -> Div {
+        let id = job.id;
+        let expanded = self.expanded.contains(&id);
+        let theme = cx.theme();
+        let (state_icon, state_color, state) = if job.enabled {
+            (IconName::CircleCheck, theme.success, "Enabled")
         } else {
-            jobs.into_iter()
-                .map(|job| {
-                    let id = job.id;
-                    let is_expanded = self.expanded.contains(&id);
-                    let chevron = if is_expanded { "▾" } else { "▸" };
-                    let state_label = if job.enabled { "Enabled" } else { "Disabled" };
-                    let state_color = if job.enabled { 0x22c55e } else { 0x888888 };
-
-                    let chevron_btn = div()
-                        .id(("cron-chevron", id.0))
-                        .flex_none()
-                        .size(px(22.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .hover(|d| d.bg(rgb(DIVIDER_COLOR)))
-                        .focus(|d| d.border_1().border_color(rgb(FOCUS_COLOR)))
-                        .cursor_pointer()
-                        .child(chevron)
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                cx.stop_propagation();
-                                this.toggle_card(id);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_card(id);
-                                cx.notify();
-                            }),
-                        );
-
-                    let job_for_edit = job.clone();
-                    let name_for_del = job.name.clone();
-                    let header = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(chevron_btn)
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(rgb(state_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(12.0))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(job.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(10.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .child(format!(
-                                    "{state_label} · {}",
-                                    describe_text(&job.schedule)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id(("cron-run-now", id.0))
-                                .flex_none()
-                                .px(px(5.0))
-                                .h(px(20.0))
-                                .rounded(px(3.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                                .cursor_pointer()
-                                .child("▶")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.handle.cron_run_now(id);
-                                        this.expanded.insert(id);
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(5.0))
-                                .h(px(20.0))
-                                .rounded(px(3.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                                .cursor_pointer()
-                                .child("✎")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_form(
-                                            JobForm::edit_job(&job_for_edit),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                        );
-
-                    let mut card = div()
-                        .flex_none()
-                        .mx(px(8.0))
-                        .my(px(4.0))
-                        .p(px(8.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(rgb(BORDER_COLOR))
-                        .bg(rgb(BAR_COLOR))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(header);
-
-                    if is_expanded {
-                        let schedule_words = describe_text(&job.schedule);
-                        let next_text = match (job.enabled, job.next_run) {
-                            (true, Some(next)) => {
-                                format!("Next run: {}", format_datetime(next, &zone))
-                            }
-                            _ => "Next run: paused".to_owned(),
-                        };
-                        let job_runs: Vec<&CronRunInfo> = runs
-                            .iter()
-                            .filter(|r| r.job == id)
-                            .take(RUNS_SHOWN)
-                            .collect();
-                        let last_text = job_runs
-                            .first()
-                            .map(|r| format!("Last run: {}", run_line(r, &zone)))
-                            .unwrap_or_else(|| "Last run: never".to_owned());
-                        let mode_text = match job.mode {
-                            CronMode::Background => "background",
-                            CronMode::PersistentPane => "persistent pane",
-                        };
-
-                        let run_rows: Vec<Div> = job_runs
-                            .into_iter()
-                            .map(|run| {
-                                let run_id = run.id;
-                                let pane = run.pane;
-                                let has_dir = run.run_dir.is_some();
-                                let is_running = run.status == CronRunStatus::Running;
-                                let has_details = pane.is_none()
-                                    && (has_dir
-                                        || is_running
-                                        || !run.summary.trim().is_empty());
-                                let is_run_expanded =
-                                    has_details && self.expanded_runs.contains(&run_id);
-                                let show_full_log =
-                                    is_run_expanded && self.full_log_runs.contains(&run_id);
-                                let mut label = run_line(run, &zone);
-                                if run.artifact_count > 0 {
-                                    let noun = if run.artifact_count == 1 {
-                                        "file"
-                                    } else {
-                                        "files"
-                                    };
-                                    label.push_str(&format!(" · {} {noun}", run.artifact_count));
-                                }
-                                let mut row = div()
-                                    .flex_none()
-                                    .py(px(2.0))
+            (IconName::Pause, theme.muted_foreground, "Disabled")
+        };
+        let summary = format!("{state} · {}", describe_text(&job.schedule));
+        let edited = job.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                row_button(("cron-job", id.0))
+                    .h_auto()
+                    .py(px(4.0))
+                    .aria_expanded(expanded)
+                    .accessibility_label(format!("{}, {summary}", job.name))
+                    .tooltip(format!("{}\n{summary}", job.name))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_COLOR))
                                     .child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(7.0))
-                                            .rounded_full()
-                                            .bg(rgb(run_color(run.status))),
+                                        disclosure_icon(expanded)
+                                            .text_color(theme.muted_foreground),
                                     )
-                                    .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(label));
-                                if is_running && pane.is_none() {
-                                    row = row.child(
-                                        div()
-                                            .id(("cron-stop-run", run_id.0))
-                                            .flex_none()
-                                            .px(px(6.0))
-                                            .h(px(18.0))
-                                            .rounded(px(3.0))
-                                            .bg(rgb(DANGER_COLOR))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(0xffffff))
-                                            .cursor_pointer()
-                                            .child("Stop")
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, _: &MouseDownEvent, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.handle.kill_cron_run(run_id);
-                                                        cx.notify();
-                                                    },
-                                                ),
-                                            ),
-                                    );
-                                }
-                                let header_row = match pane {
-                                    Some(pane) => row.cursor_pointer().on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                                            this.handle.show_pane(pane);
-                                            cx.notify();
-                                        }),
-                                    ),
-                                    None if has_details => row
-                                        .hover(|d| d.text_color(rgb(TEXT_PRIMARY)))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |this, _: &MouseDownEvent, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_run(run_id, has_dir);
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        ),
-                                    None => row,
-                                };
-                                let mut wrapper = div().flex_none().flex().flex_col().child(header_row);
-                                if is_run_expanded {
-                                    let mut details = div()
-                                        .mt(px(2.0))
-                                        .mb(px(4.0))
-                                        .p(px(6.0))
-                                        .rounded(px(3.0))
-                                        .bg(rgb(SIDEBAR_COLOR))
-                                        .border_1()
-                                        .border_color(rgb(BORDER_COLOR))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0));
-
-                                    if has_dir {
-                                        let mut actions = div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap(px(4.0))
-                                            .child(
-                                                option_chip(
-                                                    if show_full_log {
-                                                        "Hide full log"
-                                                    } else {
-                                                        "Full log"
-                                                    },
-                                                    show_full_log,
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        move |this, _: &MouseDownEvent, _window, cx| {
-                                                            cx.stop_propagation();
-                                                            if !this.full_log_runs.remove(&run_id) {
-                                                                this.full_log_runs.insert(run_id);
-                                                                this.handle.cron_read_log(
-                                                                    run_id,
-                                                                    0,
-                                                                    MAX_FS_READ,
-                                                                );
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    ),
-                                                ),
-                                            );
-                                        if show_full_log {
-                                            actions = actions.child(
-                                                option_chip("Refresh log", false).on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        move |this, _: &MouseDownEvent, _window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.handle.cron_read_log(
-                                                                run_id,
-                                                                0,
-                                                                MAX_FS_READ,
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    ),
-                                                ),
-                                            );
-                                        }
-                                        actions = actions.child(
-                                            option_chip("Open folder", false).on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, _: &MouseDownEvent, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.handle
-                                                            .cron_open_artifact(run_id, String::new());
-                                                        cx.notify();
-                                                    },
-                                                ),
-                                            ),
-                                        );
-                                        details = details.child(actions);
-                                    }
-
-                                    if show_full_log {
-                                        let log_text = match logs_map.get(&run_id) {
-                                            Some((content, total_size)) => {
-                                                if content.is_empty() {
-                                                    format!("(empty log, {})", format_bytes(*total_size))
-                                                } else if *total_size > content.len() as u64 {
-                                                    format!(
-                                                        "{content}\n… (showing {} of {})",
-                                                        format_bytes(content.len() as u64),
-                                                        format_bytes(*total_size)
-                                                    )
-                                                } else {
-                                                    content.clone()
-                                                }
-                                            }
-                                            None => "Loading output.log…".to_owned(),
-                                        };
-                                        details = details.child(
-                                            div()
-                                                .font_family(FONT_FAMILY)
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(0xcccccc))
-                                                .child(log_text),
-                                        );
-                                    } else if !run.summary.trim().is_empty() {
-                                        details = details.child(
-                                            div()
-                                                .font_family(FONT_FAMILY)
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(0xcccccc))
-                                                .child(run.summary.clone()),
-                                        );
-                                    }
-
-                                    if let Some(artifacts) =
-                                        artifacts_map.get(&run_id).filter(|list| !list.is_empty())
-                                    {
-                                        let mut list_div = div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
-                                            .pt(px(4.0))
-                                            .border_t_1()
-                                            .border_color(rgb(BORDER_COLOR))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .text_color(rgb(TEXT_COLOR))
-                                                    .child("Artifacts"),
-                                            );
-                                        for art in artifacts {
-                                            let path = art.path.clone();
-                                            let open_path = art.path.clone();
-                                            let size_text = format_bytes(art.size);
-                                            list_div = list_div.child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(6.0))
-                                                    .text_size(px(10.0))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .overflow_hidden()
-                                                            .font_family(FONT_FAMILY)
-                                                            .text_color(rgb(TEXT_PRIMARY))
-                                                            .child(format!("{path} · {size_text}")),
-                                                    )
-                                                    .child(
-                                                        option_chip("Open", false).on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |this, _: &MouseDownEvent, _window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.handle.cron_open_artifact(
-                                                                        run_id,
-                                                                        open_path.clone(),
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ),
-                                                        ),
-                                                    ),
-                                            );
-                                        }
-                                        details = details.child(list_div);
-                                    }
-
-                                    wrapper = wrapper.child(details);
-                                }
-                                wrapper
-                            })
-                            .collect();
-
-                        card = card
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child(format!("{schedule_words} · {mode_text}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child(next_text),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_COLOR))
-                                    .child(last_text),
-                            )
-                            .child(
-                                div()
-                                    .p(px(6.0))
-                                    .rounded(px(3.0))
-                                    .bg(rgb(SIDEBAR_COLOR))
-                                    .font_family(FONT_FAMILY)
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(0xcccccc))
-                                    .child(job.command.to_shell_line(job.mode)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_end()
-                                    .gap(px(6.0))
-                                    .child(
-                                        small_button(if job.enabled { "Disable" } else { "Enable" })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, _: &MouseDownEvent, _window, cx| {
-                                                        this.handle.cron_toggle(id);
-                                                        cx.notify();
-                                                    },
-                                                ),
-                                            ),
-                                    )
+                                    .child(Icon::new(state_icon).xsmall().text_color(state_color))
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .h(px(20.0))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(0xffffff))
-                                            .bg(rgb(DANGER_COLOR))
-                                            .cursor_pointer()
-                                            .child("Delete")
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, _: &MouseDownEvent, _window, cx| {
-                                                        this.confirm_delete =
-                                                            Some((id, name_for_del.clone()));
-                                                        cx.notify();
-                                                    },
-                                                ),
-                                            ),
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_color(theme.foreground)
+                                            .child(job.name.clone()),
                                     ),
                             )
-                            .children(run_rows);
-                    }
-                    card
-                })
-                .collect()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(summary),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_card(id);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button(("cron-run-now", id.0), IconName::Play, "Run now").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.handle.cron_run_now(id);
+                        this.expanded.insert(id);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(("cron-edit", id.0), IconName::Pencil, "Edit job").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_form(JobForm::edit_job(&edited), window, cx);
+                    }),
+                ),
+            );
+        div()
+            .flex_none()
+            .mx(px(8.0))
+            .p(px(4.0))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(header)
+            .when(expanded, |card| {
+                card.child(self.render_job_details(job, snap, cx))
+            })
+    }
+
+    fn render_job_details(
+        &self,
+        job: &CronJobInfo,
+        snap: &CronSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = job.id;
+        let zone = &snap.zone;
+        let next = match (job.enabled, job.next_run) {
+            (true, Some(next)) => format!("Next run: {}", format_datetime(next, zone)),
+            _ => "Next run: paused".to_owned(),
         };
+        let runs: Vec<&CronRunInfo> = snap
+            .runs
+            .iter()
+            .filter(|r| r.job == id)
+            .take(RUNS_SHOWN)
+            .collect();
+        let last = runs.first().map_or_else(
+            || "Last run: never".to_owned(),
+            |r| format!("Last run: {}", run_line(r, zone)),
+        );
+        let mode = match job.mode {
+            CronMode::Background => "background",
+            CronMode::PersistentPane => "persistent pane",
+        };
+        let name = job.name.clone();
+        let (toggle_icon, toggle) = if job.enabled {
+            (IconName::Pause, "Disable")
+        } else {
+            (IconName::Play, "Enable")
+        };
+        div()
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(format!("{} · {mode}", describe_text(&job.schedule)))
+                    .child(next)
+                    .child(last),
+            )
+            .child(code_block(job.command.to_shell_line(job.mode), cx))
+            .child(
+                button_row()
+                    .child(
+                        text_button(("cron-toggle", id.0), toggle)
+                            .icon(Icon::new(toggle_icon))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle.cron_toggle(id);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        text_button(("cron-delete", id.0), "Delete…")
+                            .icon(Icon::new(IconName::Trash))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.ask_to_delete(id, name.clone(), window, cx);
+                            })),
+                    ),
+            )
+            .children(
+                runs.into_iter()
+                    .map(|run| self.render_run(run, snap, cx))
+                    .collect::<Vec<_>>(),
+            )
+    }
+
+    fn render_run(&self, run: &CronRunInfo, snap: &CronSnapshot, cx: &mut Context<Self>) -> Div {
+        let id = run.id;
+        let pane = run.pane;
+        let has_dir = run.run_dir.is_some();
+        let running = run.status == CronRunStatus::Running;
+        let has_details = pane.is_none() && (has_dir || running || !run.summary.trim().is_empty());
+        let expanded = has_details && self.expanded_runs.contains(&id);
+        let mut text = run_line(run, &snap.zone);
+        match run.artifact_count {
+            0 => {}
+            1 => text.push_str(" · 1 file"),
+            files => text.push_str(&format!(" · {files} files")),
+        }
+        let content = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .items_start()
+            .gap(px(6.0))
+            .when(has_details, |this| this.child(disclosure_icon(expanded)))
+            .child(run_icon(run.status, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.clone()),
+            );
+        let row = if pane.is_some() || has_details {
+            row_button(("cron-run", id.0))
+                .h_auto()
+                .min_h(px(24.0))
+                .py(px(4.0))
+                .accessibility_label(text)
+                .when(has_details, |row| row.aria_expanded(expanded))
+                .when(pane.is_some(), |row| row.tooltip("Show its pane"))
+                .child(content)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match pane {
+                        Some(pane) => this.handle.show_pane(pane),
+                        None => this.toggle_run(id, has_dir),
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            content.px(px(6.0)).py(px(4.0)).into_any_element()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(div().flex().items_center().gap(px(4.0)).child(row).when(
+                running && pane.is_none(),
+                |this| {
+                    this.child(
+                        text_button(("cron-stop-run", id.0), "Stop")
+                            .danger()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle.kill_cron_run(id);
+                                cx.notify();
+                            })),
+                    )
+                },
+            ))
+            .when(expanded, |this| {
+                this.child(self.render_run_details(run, snap, cx))
+            })
+    }
+
+    fn render_run_details(
+        &self,
+        run: &CronRunInfo,
+        snap: &CronSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = run.id;
+        let full_log = self.full_log_runs.contains(&id);
+        let artifacts = snap.artifacts.get(&id).filter(|list| !list.is_empty());
+        let actions = run.run_dir.is_some().then(|| {
+            button_row()
+                .justify_start()
+                .child(
+                    text_button(("cron-full-log", id.0), "Full log")
+                        .selected(full_log)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.full_log_runs.remove(&id) {
+                                this.full_log_runs.insert(id);
+                                this.handle.cron_read_log(id, 0, MAX_FS_READ);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(full_log, |this| {
+                    this.child(
+                        icon_button(
+                            ("cron-refresh-log", id.0),
+                            IconName::RefreshCw,
+                            "Refresh log",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle.cron_read_log(id, 0, MAX_FS_READ);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    text_button(("cron-open-folder", id.0), "Open folder")
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle.cron_open_artifact(id, String::new());
+                            cx.notify();
+                        })),
+                )
+        });
+        let output = if full_log {
+            Some(log_text(snap.logs.get(&id)))
+        } else {
+            Some(run.summary.trim_end().to_owned()).filter(|summary| !summary.is_empty())
+        };
+        div()
+            .pl(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(actions)
+            .children(output.map(|text| code_block(text, cx)))
+            .when_some(artifacts, |this, artifacts| {
+                this.child(div().child("Artifacts")).children(
+                    artifacts
+                        .iter()
+                        .enumerate()
+                        .map(|(index, artifact)| render_artifact(id, index, artifact, cx))
+                        .collect::<Vec<_>>(),
+                )
+            })
+    }
+}
+
+fn render_artifact(
+    run: CronRunId,
+    index: usize,
+    artifact: &CronArtifactInfo,
+    cx: &mut Context<CronPanel>,
+) -> Div {
+    let path = artifact.path.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .font_family(FONT_FAMILY)
+                .text_color(cx.theme().foreground)
+                .child(format!("{path} · {}", format_bytes(artifact.size))),
+        )
+        .child(
+            icon_button(
+                SharedString::from(format!("cron-artifact-{}-{index}", run.0)),
+                IconName::ExternalLink,
+                "Open file",
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.handle.cron_open_artifact(run, path.clone());
+                cx.notify();
+            })),
+        )
+}
+
+impl Render for CronPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.handle.read(|m| {
+            let active_project = m.active_project();
+            CronSnapshot {
+                active_project,
+                jobs: m
+                    .cron_jobs
+                    .iter()
+                    .filter(|j| match self.scope {
+                        CronScope::Project => {
+                            active_project.is_some() && j.project == active_project
+                        }
+                        CronScope::Global => j.project.is_none(),
+                    })
+                    .cloned()
+                    .collect(),
+                runs: m.cron_runs.clone(),
+                artifacts: m.cron_artifacts.clone(),
+                logs: m.cron_logs.clone(),
+                zone: m.timezone.clone().unwrap_or_else(|| "UTC".to_owned()),
+            }
+        });
+        let toolbar = self.render_toolbar(&snap, cx);
+        let question = self
+            .confirm_delete
+            .as_ref()
+            .map(|confirm| self.render_question(confirm, cx));
+        let notice = self.notice(&snap);
+        let jobs: Vec<Div> = snap
+            .jobs
+            .iter()
+            .filter(|_| notice.is_none())
+            .map(|job| self.render_job(job, &snap, cx))
+            .collect();
+        let message = notice.map(|text| controls::notice(text, cx));
+        let theme = cx.theme();
 
         div()
             .id(match self.scope {
@@ -891,13 +735,111 @@ impl Render for CronPanel {
                 CronScope::Global => "cron-global-panel",
             })
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(SIDEBAR_COLOR))
             .flex()
             .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .child(toolbar)
-            .children(delete_confirm)
-            .children(cards)
+            .children(question)
+            .child(
+                div().flex_1().min_h(px(0.0)).child(
+                    div()
+                        .size_full()
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(message)
+                        .children(jobs)
+                        .overflow_y_scrollbar(),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use trm_proto::{ClientMessage, CronCommand, ServerMessage};
+
+    use super::*;
+    use crate::{
+        client::TestDaemon,
+        workbench::controls::test_support::{assert_fit, click, is_shown, open_narrow},
+    };
+
+    const JOB: CronJobId = CronJobId(3);
+    const RUN: CronRunId = CronRunId(9);
+
+    #[gpui_kit::test]
+    fn a_job_is_deleted_only_with_the_button_and_everything_fits(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        daemon.answer(ServerMessage::CronJobs {
+            jobs: vec![CronJobInfo {
+                id: JOB,
+                project: None,
+                name: "a-job-with-a-very-long-name-that-does-not-fit".to_owned(),
+                schedule: "daily 03:00".to_owned(),
+                command: CronCommand::shell("pg_dump --all-databases --no-owner"),
+                mode: CronMode::Background,
+                enabled: true,
+                next_run: None,
+            }],
+        });
+        daemon.answer(ServerMessage::CronRuns {
+            runs: vec![CronRunInfo {
+                id: RUN,
+                job: JOB,
+                started: 0,
+                finished: None,
+                status: CronRunStatus::Running,
+                exit_code: None,
+                summary: String::new(),
+                pane: None,
+                run_dir: Some("/run".to_owned()),
+                artifact_count: 2,
+            }],
+        });
+        let handle = daemon.handle();
+        let (_, cx) = open_narrow(&daemon, cx, |_, cx| {
+            CronPanel::new(CronScope::Global, handle, Rc::default(), cx)
+        });
+
+        click(cx, ("cron-job", JOB.0));
+        click(cx, ("cron-run", RUN.0));
+        assert_eq!(
+            daemon.next_request(),
+            Some(ClientMessage::ListCronRunArtifacts { run: RUN })
+        );
+        click(cx, ("cron-delete", JOB.0));
+        assert_fit(
+            cx,
+            [
+                "cron-new".into(),
+                ("cron-job", JOB.0).into(),
+                ("cron-run-now", JOB.0).into(),
+                ("cron-edit", JOB.0).into(),
+                ("cron-toggle", JOB.0).into(),
+                ("cron-delete", JOB.0).into(),
+                ("cron-stop-run", RUN.0).into(),
+                ("cron-full-log", RUN.0).into(),
+                ("cron-open-folder", RUN.0).into(),
+                "cron-delete-cancel".into(),
+                "cron-delete-confirm".into(),
+            ],
+        );
+
+        cx.simulate_keystrokes("enter escape");
+        assert!(!is_shown(cx, "cron-delete-confirm"));
+        assert_eq!(daemon.next_request(), None);
+
+        click(cx, ("cron-delete", JOB.0));
+        click(cx, "cron-delete-confirm");
+        assert_eq!(
+            daemon.next_request(),
+            Some(ClientMessage::DeleteCronJob { job: JOB })
+        );
     }
 }

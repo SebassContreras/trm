@@ -9,30 +9,22 @@
 //!   ahead (`↑N`, green), behind (`↓N`, coral), or `local` when the branch has no upstream.
 
 use gpui_kit::{
-    Div, div,
+    Div,
+    component::{Sizable as _, tag::Tag},
+    div,
     prelude::{ParentElement as _, Styled as _},
     px, rgb,
 };
 use trm_proto::PaneGitInfo;
 
-use crate::{BORDER_COLOR, FONT_FAMILY, TEXT_MUTED};
-
-const WT_FG: u32 = 0xf0c987;
-const WT_BG: u32 = 0x2b251b;
-const WT_BORDER: u32 = 0x6b5635;
-
-const BRANCH_FG: u32 = 0x93c5fd;
-const BRANCH_BG: u32 = 0x1a273b;
-const BRANCH_BORDER: u32 = 0x2f5387;
-
-const DETACHED_FG: u32 = 0xf0a090;
-const DETACHED_BG: u32 = 0x332220;
-const DETACHED_BORDER: u32 = 0x73443c;
-
-const DIRTY_COLOR: u32 = 0xe2c08d;
-const STASH_COLOR: u32 = 0xc4b5fd;
-const AHEAD_COLOR: u32 = 0x73c991;
-const BEHIND_COLOR: u32 = 0xf0a090;
+use crate::{
+    FONT_FAMILY,
+    theme::{
+        AHEAD_COLOR, BEHIND_COLOR, BORDER_COLOR, BRANCH_BG, BRANCH_BORDER, BRANCH_FG, DETACHED_BG,
+        DETACHED_BORDER, DETACHED_FG, DIRTY_COLOR, SIDEBAR_COLOR, STASH_COLOR, TEXT_MUTED,
+        WORKTREE_BG, WORKTREE_BORDER, WORKTREE_FG,
+    },
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchBadge {
@@ -87,6 +79,20 @@ pub fn render_git_strip_wrapped(info: &PaneGitInfo) -> Div {
     render_git_strip_inner(info, true)
 }
 
+/// A one-line label with a border, low enough for the header of a pane.
+pub fn pill(background: u32, text: u32, border: u32) -> Tag {
+    Tag::custom(rgb(background).into(), rgb(text).into(), rgb(border).into())
+        .xsmall()
+        .flex_none()
+        .max_w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .h(px(16.0))
+        .px(px(5.0))
+        .py(px(0.0))
+}
+
 fn render_git_strip_inner(info: &PaneGitInfo, wrap: bool) -> Div {
     let tokens = tokens_for(info);
 
@@ -106,78 +112,25 @@ fn render_git_strip_inner(info: &PaneGitInfo, wrap: bool) -> Div {
     };
 
     if let Some(wt) = tokens.worktree {
-        row = row.child(
-            div()
-                .flex_none()
-                .max_w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .h(px(16.0))
-                .px(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(WT_BG))
-                .border_1()
-                .border_color(rgb(WT_BORDER))
-                .flex()
-                .flex_row()
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(rgb(WT_FG))
-                .child(format!("wt:{wt}")),
-        );
+        let pill = pill(WORKTREE_BG, WORKTREE_FG, WORKTREE_BORDER);
+        row = row.child(pill.child(format!("wt:{wt}")));
     }
 
     row = match tokens.branch {
         BranchBadge::Default(name) => row.child(
             div()
-                .flex_none()
                 .max_w_full()
                 .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(11.0))
+                .truncate()
                 .text_color(rgb(TEXT_MUTED))
                 .child(name),
         ),
-        BranchBadge::Other(name) => row.child(
-            div()
-                .flex_none()
-                .max_w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .h(px(16.0))
-                .px(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(BRANCH_BG))
-                .border_1()
-                .border_color(rgb(BRANCH_BORDER))
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(rgb(BRANCH_FG))
-                .child(name),
-        ),
-        BranchBadge::Detached(label) => row.child(
-            div()
-                .flex_none()
-                .max_w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .h(px(16.0))
-                .px(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(DETACHED_BG))
-                .border_1()
-                .border_color(rgb(DETACHED_BORDER))
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(rgb(DETACHED_FG))
-                .child(label),
-        ),
+        BranchBadge::Other(name) => {
+            row.child(pill(BRANCH_BG, BRANCH_FG, BRANCH_BORDER).child(name))
+        }
+        BranchBadge::Detached(label) => {
+            row.child(pill(DETACHED_BG, DETACHED_FG, DETACHED_BORDER).child(label))
+        }
     };
 
     if let Some(count) = tokens.dirty {
@@ -210,20 +163,8 @@ fn render_git_strip_inner(info: &PaneGitInfo, wrap: bool) -> Div {
     }
 
     if tokens.local_only {
-        row = row.child(
-            div()
-                .flex_none()
-                .h(px(15.0))
-                .px(px(4.0))
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(rgb(BORDER_COLOR))
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(rgb(TEXT_MUTED))
-                .child("local"),
-        );
+        let pill = pill(SIDEBAR_COLOR, TEXT_MUTED, BORDER_COLOR);
+        row = row.child(pill.child("local"));
     }
 
     if let Some(ahead) = tokens.ahead {

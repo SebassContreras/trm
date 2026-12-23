@@ -10,6 +10,7 @@ mod cron;
 mod daemons;
 mod files;
 mod geometry;
+mod icons;
 mod keymap;
 mod keys;
 mod palette;
@@ -33,20 +34,37 @@ use alacritty_terminal::{
     vte::ansi::Rgb,
 };
 use client::{DirtyFlags, Handle, Model, PaneView, Status};
-use commands::{Entry, Mode, Palette, items, project_name};
+use commands::{Entry, Prompt, items, project_name};
 use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Div, FocusHandle, Focusable as _, FontStyle, FontWeight,
-    Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point as GpuiPoint, Render, SharedString, Size, StrikethroughStyle,
-    Task, TaskExt as _, TextAlign, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowOptions,
-    canvas, div, fill, font,
-    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
-    px, rgb,
+    Anchor, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _,
+    FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint, Render, SharedString,
+    Size, StrikethroughStyle, Subscription, Task, TaskExt as _, TextAlign, TextRun,
+    TitlebarOptions, UnderlineStyle, Window, WindowOptions,
+    assets::IconName,
+    canvas,
+    component::{
+        ActiveTheme as _, FocusTrapElement as _, Icon, Theme, WindowExt as _,
+        button::ButtonVariants as _,
+        command::{Command, CommandItem, CommandState},
+        input::{Input, InputEvent, InputState},
+        kbd::Kbd,
+        menu::{DropdownMenu as _, PopupMenuItem},
+        status_bar::StatusBar,
+    },
+    div, fill, font,
+    prelude::{ParentElement as _, Styled as _},
+    px, relative, rgb,
 };
 use keymap::{Action, Keymap};
 use keys::{Key, is_paste, key_bytes, paste_bytes};
-use trm_proto::{AgentStatus, ProjectId, SplitAxis, TabId};
+use theme::{FOCUS_COLOR, UNFOCUSED_BORDER};
+use trm_proto::{ProjectId, SplitAxis, TabId};
+use workbench::{
+    catalogue::{PANEL_CATALOGUE, panels_menu_entries},
+    controls::{button_row, keep_control_keys, notice, text_button},
+};
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
 /// A socket other than the default one, to run a development daemon beside the daily one.
@@ -62,8 +80,6 @@ pub(crate) const PANE_HEADER_HEIGHT: f32 = 22.0;
 const STATUS_HEIGHT: f32 = 24.0;
 pub(crate) const TAB_BAR_HEIGHT: f32 = 32.0;
 const PALETTE_WIDTH: f32 = 560.0;
-const PALETTE_ROW_HEIGHT: f32 = 28.0;
-const PALETTE_MAX_ROWS: usize = 10;
 const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
 pub(crate) const MIN_COLS: u16 = 10;
@@ -73,19 +89,6 @@ const SYNC_EVERY: Duration = Duration::from_secs(3);
 /// Debounce before persisting side-dock layout changes globally.
 const LAYOUT_AUTOSAVE_DELAY: Duration = Duration::from_millis(400);
 
-pub(crate) const BAR_COLOR: u32 = 0x202024;
-pub(crate) const SIDEBAR_COLOR: u32 = 0x161618;
-const PALETTE_COLOR: u32 = 0x26262b;
-pub(crate) const TAB_ACTIVE_COLOR: u32 = 0x1d1d21;
-pub(crate) const BORDER_COLOR: u32 = 0x2c2c32;
-const FOCUS_COLOR: u32 = 0x3b82f6;
-const UNFOCUSED_BORDER: u32 = 0x28282d;
-pub(crate) const DIVIDER_COLOR: u32 = 0x2a2a30;
-pub(crate) const TEXT_PRIMARY: u32 = 0xe4e4e7;
-pub(crate) const TEXT_COLOR: u32 = 0x9ca3af;
-/// Muted text meeting WCAG AA (>= 4.5:1) against dark zinc surfaces.
-pub(crate) const TEXT_MUTED: u32 = 0x8e95a2;
-pub(crate) const DANGER_COLOR: u32 = 0xdc2626;
 const SELECTION_COLOR: Rgb = Rgb {
     r: 0x26,
     g: 0x4f,
@@ -98,7 +101,7 @@ fn main() {
     let (keymap, problems) = load_keymap();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::install(cx);
@@ -164,6 +167,16 @@ pub(crate) struct Drag {
     pub(crate) divider: DividerPlace,
 }
 
+/// The box over the window that takes the keyboard until it is answered or closed.
+enum Palette {
+    Commands(Entity<CommandState>),
+    Prompt {
+        asks: Prompt,
+        answer: Entity<InputState>,
+        _answer_events: Subscription,
+    },
+}
+
 struct TerminalView {
     handle: Handle,
     daemons: daemons::DaemonManager,
@@ -174,8 +187,8 @@ struct TerminalView {
     keymap_problems: Vec<String>,
     /// The command palette, while it is open.
     palette: Option<Palette>,
-    /// Whether the Panels menu popover is open.
-    panels_menu_open: bool,
+    /// Has the keyboard while the user is asked before closing a tab.
+    question_focus: FocusHandle,
     /// Whether the initial global workbench layout has been applied from the daemon.
     applied_global_layout: bool,
     /// Last side-dock layout JSON queued for debounced auto-save.
@@ -343,7 +356,6 @@ impl TerminalView {
         let view = cx.entity();
         let tab_handle = handle.clone();
         let tab_focus = focus.clone();
-        let menu_centre = workbench.centre.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != own_window {
                 return;
@@ -365,11 +377,16 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
-            if !(tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
-                return;
-            }
             // While the palette is open it owns the keyboard; only its own shortcut works.
             let palette_open = view.read(cx).palette.is_some();
+            if palette_open && keystroke.key == "escape" {
+                view.update(cx, |this, cx| this.close_palette(window, cx));
+                cx.stop_propagation();
+                return;
+            }
+            if !(palette_open || tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
+                return;
+            }
             // So does the question before closing a tab, which no shortcut may skip.
             if tab_handle.read(asks_to_close) {
                 return;
@@ -379,7 +396,7 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
-            if palette_open || menu_centre.read(cx).has_menu_open() {
+            if palette_open {
                 return;
             }
             let forward = (keystroke.key == "tab" && !modifiers.control)
@@ -418,7 +435,7 @@ impl TerminalView {
             keymap,
             keymap_problems,
             palette: None,
-            panels_menu_open: false,
+            question_focus: cx.focus_handle(),
             applied_global_layout: false,
             pending_layout_save_json: None,
             layout_save_task: None,
@@ -504,67 +521,80 @@ impl TerminalView {
             ),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::Palette => {
-                self.palette = if self.palette.is_some() {
-                    None
+                if self.palette.is_some() {
+                    self.close_palette(window, cx);
                 } else {
-                    Some(Palette::new())
-                };
+                    let state = cx.new(|cx| CommandState::new(window, cx));
+                    state.update(cx, |state, cx| state.focus(window, cx));
+                    self.palette = Some(Palette::Commands(state));
+                }
             }
         }
         cx.notify();
     }
 
-    /// Opens the time-zone prompt, starting from the current zone.
-    fn open_timezone_form(&mut self) {
-        let current = self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
-        let mut palette = Palette::new();
-        palette.ask_for_timezone(&current);
-        self.palette = Some(palette);
-    }
-
-    /// The projects as the palette lists them.
-    fn project_choices(&self) -> Vec<(ProjectId, String)> {
-        self.handle
-            .read(|m| m.projects.iter().map(|p| (p.id, p.name.clone())).collect())
-    }
-
-    /// Handles a key while the palette is open. Returns `true` if the key was consumed.
-    fn on_palette_key(
+    /// Asks for a text, starting from `current`.
+    fn open_prompt(
         &mut self,
-        event: &KeyDownEvent,
+        asks: Prompt,
+        current: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(mut palette) = self.palette.take() else {
-            return false;
+    ) {
+        let placeholder = match asks {
+            Prompt::NewProject => "/home/you/code/app",
+            Prompt::SetTimezone => "Europe/Madrid",
         };
-        let keystroke = &event.keystroke;
-        let list = items(&self.keymap, &self.project_choices(), &palette.query);
-        let mut keep = true;
-        match (keystroke.key.as_str(), palette.mode) {
-            ("escape", _) => keep = false,
-            ("up", _) => palette.step(-1, list.len()),
-            ("down", _) => palette.step(1, list.len()),
-            ("backspace", _) => palette.backspace(),
-            ("enter", Mode::Commands) => {
-                if let Some(item) = list.get(palette.selected) {
-                    match item.entry {
-                        Entry::NewProject => palette.ask_for_project_folder(),
-                        Entry::SetTimezone => {
-                            let current =
-                                self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
-                            palette.ask_for_timezone(&current);
-                        }
-                        entry => {
-                            keep = false;
-                            self.run_entry(entry, window, cx);
-                        }
-                    }
+        let answer = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(current)
+        });
+        let events = cx.subscribe_in(
+            &answer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.answer_prompt(window, cx);
                 }
-            }
-            ("enter", Mode::SetTimezone) => {
-                keep = false;
-                self.handle.set_timezone(palette.query.trim().to_owned());
+            },
+        );
+        answer.update(cx, |answer, cx| answer.focus(window, cx));
+        self.palette = Some(Palette::Prompt {
+            asks,
+            answer,
+            _answer_events: events,
+        });
+        cx.notify();
+    }
+
+    fn open_timezone_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.handle.read(|m| m.timezone.clone()).unwrap_or_default();
+        self.open_prompt(Prompt::SetTimezone, current, window, cx);
+    }
+
+    /// Closes the palette and gives the keyboard back to the terminal.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.workbench.centre.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    }
+
+    fn answer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Palette::Prompt { asks, answer, .. }) = &self.palette else {
+            return;
+        };
+        let asks = *asks;
+        let answer = answer.read(cx).value().trim().to_owned();
+        self.close_palette(window, cx);
+        match asks {
+            Prompt::SetTimezone => {
+                self.handle.set_timezone(answer);
                 workbench::open_or_focus_panel(
                     &self.workbench,
                     workbench::catalogue::CRON_PROJECT_PANEL_NAME,
@@ -572,28 +602,19 @@ impl TerminalView {
                     cx,
                 );
             }
-            ("enter", Mode::NewProject) => {
-                keep = false;
-                let root = palette.query.trim().to_owned();
-                match project_name(&root) {
-                    Some(name) => self.handle.new_project(name, root),
-                    None => self
-                        .keymap_problems
-                        .push("a project needs a folder, like /home/you/code/app".to_owned()),
-                }
-            }
-            _ => {
-                let plain = !(keystroke.modifiers.control || keystroke.modifiers.alt);
-                if let (true, Some(text)) = (plain, keystroke.key_char.as_deref()) {
-                    palette.type_text(text);
-                }
-            }
+            Prompt::NewProject => match project_name(&answer) {
+                Some(name) => self.handle.new_project(name, answer),
+                None => self
+                    .keymap_problems
+                    .push("a project needs a folder, like /home/you/code/app".to_owned()),
+            },
         }
-        if keep {
-            self.palette = Some(palette);
-        }
-        cx.notify();
-        true
+    }
+
+    /// The projects as the palette lists them.
+    fn project_choices(&self) -> Vec<(ProjectId, String)> {
+        self.handle
+            .read(|m| m.projects.iter().map(|p| (p.id, p.name.clone())).collect())
     }
 
     fn run_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -627,7 +648,10 @@ impl TerminalView {
                         .update(cx, |panel, cx| panel.open_new_job_form(None, window, cx));
                 }
             }
-            Entry::NewProject | Entry::SetTimezone => {}
+            Entry::NewProject => {
+                self.open_prompt(Prompt::NewProject, String::new(), window, cx);
+            }
+            Entry::SetTimezone => self.open_timezone_prompt(window, cx),
         }
     }
 
@@ -690,16 +714,9 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if self.on_palette_key(event, window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-        if self
-            .workbench
-            .centre
-            .update(cx, |centre, cx| centre.on_menu_key(event, cx))
-        {
-            cx.stop_propagation();
+        // Keys bubble up from every docked panel. The ones typed in a text field are its own:
+        // left alone here, the platform inserts their text.
+        if window.has_focused_input(cx) {
             return;
         }
         // AltGr arrives as Ctrl+Alt on Windows; when the key produces text, that text wins.
@@ -738,7 +755,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.workbench.cron_form_request.take() {
             Some(workbench::cron_panel::CronFormRequest::SetTimezone) => {
-                self.open_timezone_form();
+                self.open_timezone_prompt(window, cx);
             }
             None => {}
         }
@@ -754,7 +771,7 @@ impl Render for TerminalView {
                         .set_notice("Reset workbench layout to default.".to_owned());
                 }
                 workbench::settings_panel::SettingsAction::ChangeTimezone => {
-                    self.open_timezone_form();
+                    self.open_timezone_prompt(window, cx);
                 }
             }
         }
@@ -824,7 +841,12 @@ impl Render for TerminalView {
                 self.layout_save_task = None;
             }
         }
-        let message = status_text(&status, notice.as_deref(), &self.keymap_problems);
+        let (message, message_color) = status_text(
+            &status,
+            notice.as_deref(),
+            &self.keymap_problems,
+            cx.theme(),
+        );
 
         let git_visible = workbench::is_panel_visible(
             &self.workbench.dock_area,
@@ -842,9 +864,8 @@ impl Render for TerminalView {
             cx,
         );
         self.handle.watch_processes(processes_visible);
-        let overlay = self.palette_overlay();
-        let question = self.closing_question(cx);
-        let panels_menu = self.panels_menu_overlay(cx);
+        let palette = self.render_palette(cx);
+        let question = self.render_closing_question(window, cx);
 
         div()
             .id("terminal")
@@ -897,294 +918,237 @@ impl Render for TerminalView {
                             .child(self.workbench.dock_area.clone()),
                     ),
             )
-            .child(self.status_bar(&message, cx))
-            .children(panels_menu)
-            .children(overlay)
+            .child(self.render_status_bar(message, message_color, cx))
+            .children(palette)
             .children(question)
     }
 }
 
 impl TerminalView {
-    fn panels_menu_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.panels_menu_open {
-            return None;
-        }
-        let entries = workbench::catalogue::panels_menu_entries(workbench::catalogue::PANEL_CATALOGUE);
-        let rows: Vec<Div> = entries
-            .into_iter()
-            .map(|entry| {
-                let open = workbench::is_panel_open(&self.workbench.dock_area, entry.panel_name, cx);
-                let name = entry.panel_name;
-                div()
-                    .flex_none()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .hover(|d| d.bg(rgb(TAB_ACTIVE_COLOR)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .cursor_pointer()
-                            .child(if open { "●" } else { "○" })
-                            .child(entry.title)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    workbench::open_or_focus_panel(&this.workbench, name, window, cx);
-                                    this.panels_menu_open = false;
-                                    cx.notify();
-                                }),
-                            ),
+    fn render_status_bar(&self, text: String, color: Hsla, cx: &mut Context<Self>) -> Div {
+        let view = cx.weak_entity();
+        let panels = text_button("panels-menu", "Panels")
+            .ghost()
+            .h(px(20.0))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+                let Some(opened) = view.upgrade() else {
+                    return menu;
+                };
+                let entries = panels_menu_entries(PANEL_CATALOGUE);
+                let dock = &opened.read(cx).workbench.dock_area;
+                let open: Vec<_> = entries
+                    .iter()
+                    .filter(|e| workbench::is_panel_open(dock, e.panel_name, cx))
+                    .map(|e| (e.panel_name, e.title))
+                    .collect();
+                let owner = view.clone();
+                let item = move |name: &'static str,
+                            title: &'static str,
+                            act: fn(&workbench::Workbench, &str, &mut Window, &mut App)| {
+                    let view = owner.clone();
+                    PopupMenuItem::new(title).on_click(move |_, window, cx| {
+                        _ = view.update(cx, |this, cx| {
+                            act(&this.workbench, name, window, cx);
+                            cx.notify();
+                        });
+                    })
+                };
+                let menu = entries.iter().fold(menu, |menu, e| {
+                    let is_open = open.iter().any(|(name, _)| *name == e.panel_name);
+                    menu.item(
+                        item(e.panel_name, e.title, workbench::open_or_focus_panel)
+                            .checked(is_open),
                     )
-                    .children(open.then(|| {
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(0xffffff)))
-                            .cursor_pointer()
-                            .child("Close")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    workbench::close_panel(&this.workbench, name, window, cx);
-                                    this.panels_menu_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                    }))
-            })
-            .collect();
-
-        Some(
-            div()
-                .absolute()
-                .bottom(px(STATUS_HEIGHT + 4.0))
-                .right(px(8.0))
-                .w(px(220.0))
-                .py(px(4.0))
-                .bg(rgb(PALETTE_COLOR))
-                .border_1()
-                .border_color(rgb(BORDER_COLOR))
-                .rounded(px(4.0))
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
-    }
-
-    fn status_bar(&self, (text, color): &(String, u32), cx: &mut Context<Self>) -> Div {
+                });
+                if open.is_empty() {
+                    return menu;
+                }
+                let closers: Vec<_> = open
+                    .into_iter()
+                    .map(|(name, title)| (name, title, item.clone()))
+                    .collect();
+                menu.separator()
+                    .submenu("Close panel", window, cx, move |menu, _, _| {
+                        closers.iter().fold(menu, |menu, (name, title, item)| {
+                            menu.item(item(name, title, workbench::close_panel))
+                        })
+                    })
+            });
+        let settings = text_button("open-settings", "Settings")
+            .icon(Icon::new(IconName::Settings))
+            .ghost()
+            .h(px(20.0))
+            .on_click(cx.listener(|this, _, window, cx| {
+                workbench::open_or_focus_panel(
+                    &this.workbench,
+                    workbench::catalogue::SETTINGS_PANEL_NAME,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }));
+        let own_focus = self.focus.clone();
         div()
             .flex_none()
-            .h(px(STATUS_HEIGHT))
-            .px(px(PANE_PADDING + 2.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .bg(rgb(BAR_COLOR))
-            .text_size(px(12.0))
-            .child(div().text_color(rgb(*color)).child(text.clone()))
+            .on_key_down(move |_, window, cx| keep_control_keys(&own_focus, window, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                            .cursor_pointer()
-                            .child("Panels")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                                    this.panels_menu_open = !this.panels_menu_open;
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .text_color(rgb(TEXT_COLOR))
-                            .hover(|d| d.bg(rgb(DIVIDER_COLOR)).text_color(rgb(TEXT_PRIMARY)))
-                            .cursor_pointer()
-                            .child("Settings")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                    workbench::open_or_focus_panel(
-                                        &this.workbench,
-                                        workbench::catalogue::SETTINGS_PANEL_NAME,
-                                        window,
-                                        cx,
-                                    );
-                                    this.panels_menu_open = false;
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
+                StatusBar::new()
+                    .h(px(STATUS_HEIGHT))
+                    .py(px(0.0))
+                    .left(div().truncate().text_color(color).child(text))
+                    .right(panels)
+                    .right(settings),
             )
     }
 
-    /// The question before closing a tab where something is running.
-    fn closing_question(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (title, losses) = self.handle.read(|m| {
+    /// The question before closing a tab where something is running. The model asks it, so it
+    /// is not a kit dialog, which the view would have to open and close in step with the model.
+    fn render_closing_question(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let asked = self.handle.read(|m| {
             let closing = m.closing.as_ref()?;
             let title = m.tabs.iter().find(|t| t.id == closing.tab)?.title.clone();
             Some((title, closing.losses.clone()?))
-        })?;
-        let button = |label: &'static str, color: u32, close: bool| {
-            div()
-                .flex_none()
-                .px(px(12.0))
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .rounded(px(4.0))
-                .bg(rgb(color))
-                .text_color(rgb(0xffffff))
-                .cursor_pointer()
-                .child(label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        this.handle.answer_closing(close);
-                        cx.notify();
-                    }),
-                )
+        });
+        let has_keyboard = self.question_focus.contains_focused(window, cx);
+        let Some((title, losses)) = asked else {
+            if has_keyboard {
+                self.focus_terminal(window, cx);
+            }
+            return None;
         };
-        let buttons = div()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .gap(px(8.0))
-            .child(button("Cancel (Esc)", DIVIDER_COLOR, false))
-            .child(button("Close tab (Enter)", DANGER_COLOR, true));
-        Some(
-            div()
-                .absolute()
-                .top(px(70.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(PALETTE_WIDTH))
-                        .p(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .bg(rgb(PALETTE_COLOR))
-                        .border(px(1.0))
-                        .border_color(rgb(FOCUS_COLOR))
-                        .text_size(px(13.0))
-                        .text_color(rgb(0xffffff))
-                        .child(format!("Close the tab \u{201c}{title}\u{201d}?"))
-                        .child(format!("This ends {losses}."))
-                        .child(buttons),
-                ),
-        )
+        if !has_keyboard {
+            self.question_focus.focus(window, cx);
+        }
+        let theme = cx.theme();
+        let button = |id: &'static str, label: &'static str, close: bool| {
+            text_button(id, label).on_click(cx.listener(move |this, _, _, cx| {
+                this.handle.answer_closing(close);
+                cx.notify();
+            }))
+        };
+        let card = overlay_card(cx)
+            .p(px(16.0))
+            .gap(px(12.0))
+            .text_sm()
+            .child(format!("Close the tab \u{201c}{title}\u{201d}?"))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("This ends {losses}.")),
+            )
+            .child(
+                button_row()
+                    .child(button("closing-cancel", "Cancel (Esc)", false))
+                    .child(button("closing-confirm", "Close tab (Enter)", true).danger()),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    // On a button, Enter presses that button.
+                    "enter" if this.question_focus.is_focused(window) => {
+                        this.handle.answer_closing(true);
+                    }
+                    "escape" => this.handle.answer_closing(false),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .focus_trap("closing-question", &self.question_focus);
+        Some(overlay().child(card))
     }
 
-    /// The palette box, when it is open.
-    fn palette_overlay(&self) -> Option<Div> {
-        let palette = self.palette.as_ref()?;
-        let (prompt, rows): (String, Vec<(String, Option<String>, bool)>) = match palette.mode {
-            Mode::NewProject => (
-                format!("Project folder (a WSL path): {}", palette.query),
-                Vec::new(),
-            ),
-            Mode::SetTimezone => (
-                format!("Time zone: {}", palette.query),
-                vec![(
-                    "an IANA name, like Europe/Madrid, America/New_York or UTC".to_owned(),
-                    None,
-                    false,
-                )],
-            ),
-            Mode::Commands => {
-                let list = items(&self.keymap, &self.project_choices(), &palette.query);
-                let rows = list
-                    .into_iter()
-                    .take(PALETTE_MAX_ROWS)
-                    .enumerate()
-                    .map(|(index, item)| (item.label, item.shortcut, index == palette.selected))
-                    .collect();
-                (format!("> {}", palette.query), rows)
+    /// The palette box, when it is open. A click outside closes it.
+    fn render_palette(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let card = match self.palette.as_ref()? {
+            Palette::Commands(state) => {
+                let list = items(&self.keymap, &self.project_choices());
+                let entries: Vec<Entry> = list.iter().map(|item| item.entry).collect();
+                let view = cx.weak_entity();
+                overlay_card(cx).child(
+                    Command::new(state)
+                        .bordered(false)
+                        .placeholder("Type a command")
+                        .empty(|_, _, cx| notice("No matching commands", cx))
+                        .items(list.into_iter().map(|item| {
+                            let label = SharedString::from(item.label);
+                            let shortcut = item.shortcut.map(SharedString::from);
+                            CommandItem::new().label(label.clone()).child(move |_, _| {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                                    .children(shortcut.clone().map(Kbd::label))
+                            })
+                        }))
+                        .on_confirm(move |index, window, cx| {
+                            let Some(entry) = entries.get(index.row).copied() else {
+                                return;
+                            };
+                            _ = view.update(cx, |this, cx| {
+                                this.close_palette(window, cx);
+                                this.run_entry(entry, window, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+            }
+            Palette::Prompt { asks, answer, .. } => {
+                let (title, hint, accept) = match asks {
+                    Prompt::NewProject => (
+                        "New project",
+                        "Its folder, as a WSL path.",
+                        "Create project",
+                    ),
+                    Prompt::SetTimezone => (
+                        "Schedule time zone",
+                        "An IANA name, like Europe/Madrid, America/New_York or UTC.",
+                        "Set time zone",
+                    ),
+                };
+                overlay_card(cx)
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .text_sm()
+                    .child(title)
+                    .child(Input::new(answer).aria_label(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint),
+                    )
+                    .child(
+                        button_row()
+                            .child(text_button("prompt-cancel", "Cancel").on_click(
+                                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                            ))
+                            .child(text_button("prompt-accept", accept).primary().on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.answer_prompt(window, cx);
+                                }),
+                            )),
+                    )
             }
         };
-        let row = |label: String, shortcut: Option<String>, selected: bool| {
-            div()
-                .flex_none()
-                .h(px(PALETTE_ROW_HEIGHT))
-                .px(px(12.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .text_size(px(13.0))
-                .text_color(rgb(if selected { 0xffffff } else { TEXT_COLOR }))
-                .bg(rgb(if selected { FOCUS_COLOR } else { PALETTE_COLOR }))
-                .child(label)
-                .child(shortcut.unwrap_or_default())
-        };
+        let own_focus = self.focus.clone();
         Some(
-            div()
-                .absolute()
-                .top(px(70.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(PALETTE_WIDTH))
-                        .flex()
-                        .flex_col()
-                        .bg(rgb(PALETTE_COLOR))
-                        .border(px(1.0))
-                        .border_color(rgb(FOCUS_COLOR))
-                        .child(
-                            div()
-                                .flex_none()
-                                .h(px(34.0))
-                                .px(px(12.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(14.0))
-                                .text_color(rgb(0xffffff))
-                                .child(prompt),
-                        )
-                        .children(
-                            rows.into_iter()
-                                .map(|(label, shortcut, selected)| row(label, shortcut, selected)),
-                        ),
-                ),
+            overlay()
+                .on_key_down(move |_, window, cx| keep_control_keys(&own_focus, window, cx))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.close_palette(window, cx);
+                    }),
+                )
+                .child(card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),
         )
     }
 }
@@ -1194,21 +1158,30 @@ fn asks_to_close(model: &Model) -> bool {
     model.closing.as_ref().is_some_and(|c| c.losses.is_some())
 }
 
-fn status_color(status: AgentStatus) -> u32 {
-    match status {
-        AgentStatus::WaitingApproval => 0xe5a50a,
-        AgentStatus::Working => 0x3b82f6,
-        AgentStatus::Done => 0x22c55e,
-        AgentStatus::Idle => 0x888888,
-    }
+/// Covers the window, so that nothing behind takes a click.
+fn overlay() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .pt(px(70.0))
+        .flex()
+        .justify_center()
+        .items_start()
 }
 
-pub(crate) fn status_dot(status: AgentStatus) -> Div {
+fn overlay_card(cx: &App) -> Div {
+    let theme = cx.theme();
     div()
-        .flex_none()
-        .size(px(8.0))
-        .rounded_full()
-        .bg(rgb(status_color(status)))
+        .w(px(PALETTE_WIDTH))
+        .max_w(relative(0.9))
+        .flex()
+        .flex_col()
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_1()
+        .border_color(theme.input)
+        .rounded(theme.radius)
 }
 
 /// A box at `rect`, positioned absolutely inside the pane area.
@@ -1234,17 +1207,25 @@ pub(crate) fn pane_box(rect: Rect, focused: bool) -> Div {
         .flex_col()
 }
 
-fn status_text(status: &Status, notice: Option<&str>, keymap_problems: &[String]) -> (String, u32) {
+fn status_text(
+    status: &Status,
+    notice: Option<&str>,
+    keymap_problems: &[String],
+    theme: &Theme,
+) -> (String, Hsla) {
     match status {
-        Status::Connecting => ("connecting to trm-daemon…".to_owned(), TEXT_COLOR),
-        Status::Failed(message) => (message.clone(), 0xf14c4c),
+        Status::Connecting => (
+            "connecting to trm-daemon…".to_owned(),
+            theme.muted_foreground,
+        ),
+        Status::Failed(message) => (message.clone(), theme.danger),
         Status::Connected => {
             if let Some(problem) = keymap_problems.first() {
-                (format!("keybindings: {problem}"), 0xe5e510)
+                (format!("keybindings: {problem}"), theme.warning)
             } else if let Some(notice) = notice {
-                (notice.to_owned(), 0xe5e510)
+                (notice.to_owned(), theme.warning)
             } else {
-                ("connected".to_owned(), TEXT_COLOR)
+                ("connected".to_owned(), theme.muted_foreground)
             }
         }
     }
@@ -1636,33 +1617,326 @@ fn blend(foreground: Rgb, background: Rgb, coverage: u8) -> Rgb {
 
 #[cfg(test)]
 mod gpui_tests {
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{
+        ClipboardItem, ElementId, Entity, TestAppContext, VisualTestContext, component::Root,
+        test::TestWindowExt as _,
+    };
+    use trm_proto::{ClientMessage, Layout, PaneInfo, ServerMessage, SessionId, TabInfo};
 
     use super::*;
+    use crate::client::TestDaemon;
 
-    #[gpui_kit::test]
-    fn f11_toggles_fullscreen_across_panels_without_stealing_modified_f11(
-        cx: &mut TestAppContext,
-    ) {
+    /// The app in a window, connected to `daemon` with a focused pane.
+    fn open_app<'a>(
+        daemon: &TestDaemon,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::component::Theme::change(
-                gpui_kit::component::ThemeMode::Dark,
-                None,
-                cx,
-            );
+            theme::install(cx);
         });
+        let pane = SessionId(1);
+        let tab = TabId(1);
+        daemon.answer(ServerMessage::PaneCreated {
+            pane: PaneInfo {
+                id: pane,
+                tab,
+                name: "shell".to_owned(),
+                running: true,
+                pinned_cells: None,
+            },
+            tab: TabInfo {
+                id: tab,
+                project: ProjectId(1),
+                title: "tab".to_owned(),
+                layout: Some(Layout::Pane(pane)),
+            },
+        });
+        let handle = daemon.handle();
+        let mut opened = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                TerminalView::new_with_handle(handle, Keymap::defaults(), Vec::new(), window, cx)
+            });
+            opened = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let Some(view) = opened else {
+            panic!("the window was not built");
+        };
+        (view, cx)
+    }
 
-        let (view, window_cx) = cx.add_window_view(|window, cx| {
-            TerminalView::new_with_handle(
-                Handle::disconnected_for_test(),
-                Keymap::defaults(),
-                Vec::new(),
-                window,
-                cx,
-            )
+    /// What reached the shell since the last call.
+    fn typed_into_shell(daemon: &TestDaemon) -> String {
+        let mut bytes = Vec::new();
+        while let Some(request) = daemon.next_request() {
+            if let ClientMessage::PtyInput { data, .. } = request {
+                bytes.extend(data);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[gpui_kit::test]
+    fn the_daemon_form_and_the_terminal_do_not_share_keys(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let focus_terminal = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let centre = view.read(cx).workbench.centre.clone();
+                centre.read(cx).focus_handle(cx).focus(window, cx);
+            });
+        };
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            });
+            cx.run_until_parked();
+        };
+        let form_is_open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find("daemon-save").is_some()
+            })
+        };
+        let entry = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| view.read(cx).daemons.entries().remove(0))
+        };
+
+        focus_terminal(cx);
+        cx.simulate_input("ls");
+        assert_eq!(typed_into_shell(&daemon), "ls");
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                workbench::open_or_focus_panel(
+                    &view.workbench,
+                    workbench::catalogue::DAEMONS_PANEL_NAME,
+                    window,
+                    cx,
+                );
+            });
         });
-        window_cx.run_until_parked();
+        cx.run_until_parked();
+
+        // Typing, selecting, pasting and Enter belong to the field.
+        click(cx, "edit");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(" 2".to_owned())));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Labx");
+        cx.simulate_keystrokes("backspace ctrl-v enter");
+        cx.run_until_parked();
+        assert_eq!(entry(cx).name, "Lab 2");
+        assert!(!form_is_open(cx));
+        assert_eq!(typed_into_shell(&daemon), "");
+
+        // Tab goes round the controls of the form, none of which leaks a key.
+        click(cx, "edit");
+        for key in ["tab", "shift-tab"] {
+            for _ in 0..12 {
+                cx.simulate_keystrokes(key);
+                cx.simulate_input("z");
+            }
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!form_is_open(cx));
+        assert_eq!(entry(cx).name, "Lab 2");
+        assert_eq!(typed_into_shell(&daemon), "");
+
+        // With the form open, the terminal still gets its own keys once it has the keyboard.
+        click(cx, "edit");
+        focus_terminal(cx);
+        cx.simulate_input("pwd");
+        cx.simulate_keystrokes("tab escape");
+        assert_eq!(typed_into_shell(&daemon), "pwd\t\x1b");
+        assert!(form_is_open(cx));
+        assert_eq!(entry(cx).name, "Lab 2");
+    }
+
+    fn focus_terminal(view: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let centre = view.read(cx).workbench.centre.clone();
+            centre.read(cx).focus_handle(cx).focus(window, cx);
+        });
+    }
+
+    /// The requests since the last call other than those that only ask for news.
+    fn commands(daemon: &TestDaemon) -> Vec<ClientMessage> {
+        std::iter::from_fn(|| daemon.next_request())
+            .filter(|request| {
+                !matches!(
+                    request,
+                    ClientMessage::GitStatus { .. }
+                        | ClientMessage::Resize { .. }
+                        | ClientMessage::ListWorktrees { .. }
+                )
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_has_its_own_keys_and_gives_them_back(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let is_open =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).palette.is_some());
+        focus_terminal(&view, cx);
+        commands(&daemon);
+
+        // Its shortcut opens and closes it, and Escape closes it even with something typed.
+        cx.simulate_keystrokes("ctrl-shift-p");
+        assert!(is_open(cx));
+        cx.simulate_keystrokes("ctrl-shift-p");
+        assert!(!is_open(cx));
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_input("split");
+        cx.simulate_keystrokes("ctrl-shift-t escape");
+        assert!(!is_open(cx));
+        assert_eq!(commands(&daemon), []);
+
+        // Typing, pasting and the arrows choose a command, which Enter runs.
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("time zone".to_owned())));
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_input("schedule ");
+        cx.simulate_keystrokes("ctrl-v down up enter");
+        cx.run_until_parked();
+        assert!(is_open(cx));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Europe/Madrid");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!is_open(cx));
+        assert!(commands(&daemon).contains(&ClientMessage::SetTimezone {
+            name: "Europe/Madrid".to_owned()
+        }));
+
+        focus_terminal(&view, cx);
+        cx.simulate_keystrokes("ctrl-shift-p escape");
+        cx.simulate_input("ls");
+        assert_eq!(typed_into_shell(&daemon), "ls");
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_is_renamed_in_place_without_typing_into_the_shell(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let double_click_tab = |cx: &mut VisualTestContext| {
+            let position = cx.update(|window, cx| {
+                window.render_frame(cx);
+                window
+                    .within("terminal-tabs")
+                    .find(0usize)
+                    .bounds()
+                    .center()
+            });
+            for click_count in [1, 2] {
+                cx.simulate_event(MouseDownEvent {
+                    position,
+                    click_count,
+                    button: MouseButton::Left,
+                    ..Default::default()
+                });
+                cx.simulate_event(MouseUpEvent {
+                    position,
+                    click_count,
+                    button: MouseButton::Left,
+                    ..Default::default()
+                });
+            }
+            cx.run_until_parked();
+        };
+        focus_terminal(&view, cx);
+
+        double_click_tab(cx);
+        commands(&daemon);
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("api server");
+        cx.simulate_keystrokes("left right enter");
+        cx.run_until_parked();
+        assert_eq!(
+            commands(&daemon),
+            [ClientMessage::RenameTab {
+                tab: TabId(1),
+                title: "api server".to_owned()
+            }]
+        );
+
+        double_click_tab(cx);
+        commands(&daemon);
+        cx.simulate_input("nope");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(commands(&daemon), []);
+
+        // The keyboard is back in the terminal after either.
+        cx.simulate_input("pwd");
+        assert_eq!(typed_into_shell(&daemon), "pwd");
+    }
+
+    #[gpui_kit::test]
+    fn menus_and_the_closing_question_keep_their_keys(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let click = |cx: &mut VisualTestContext, id: ElementId| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            });
+            cx.run_until_parked();
+        };
+        focus_terminal(&view, cx);
+        for menu in [ElementId::from(("pane-menu", 1u64)), "panels-menu".into()] {
+            commands(&daemon);
+            click(cx, menu);
+            cx.simulate_input("rm");
+            cx.simulate_keystrokes("down escape");
+            cx.run_until_parked();
+            assert_eq!(commands(&daemon), []);
+            cx.simulate_input("ls");
+            assert_eq!(typed_into_shell(&daemon), "ls");
+        }
+
+        for (keys, closes) in [("x escape", false), ("x enter", true)] {
+            click(cx, ("tab-close", 1u64).into());
+            daemon.answer(ServerMessage::TabActivity {
+                tab: TabId(1),
+                terminals: 1,
+                processes: vec!["cargo".to_owned()],
+            });
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("closing-confirm").is_some());
+            });
+            commands(&daemon);
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            let sent = commands(&daemon);
+            assert_eq!(
+                sent.contains(&ClientMessage::CloseTab { tab: TabId(1) }),
+                closes
+            );
+            assert!(
+                !sent
+                    .iter()
+                    .any(|m| matches!(m, ClientMessage::PtyInput { .. }))
+            );
+            if !closes {
+                cx.simulate_input("ls");
+                assert_eq!(typed_into_shell(&daemon), "ls");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn f11_toggles_fullscreen_across_panels_without_stealing_modified_f11(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, window_cx) = open_app(&daemon, cx);
 
         window_cx.update(|window, _| {
             assert!(!window.is_fullscreen());

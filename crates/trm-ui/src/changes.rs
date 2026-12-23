@@ -3,6 +3,8 @@
 
 use trm_proto::{GitChange, GitChangeKind, PaneGitInfo, ProjectId, SessionId};
 
+use crate::theme;
+
 /// What the daemon last said about a project's repository (or a focused pane's worktree).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitView {
@@ -83,10 +85,10 @@ pub fn letter(kind: GitChangeKind) -> &'static str {
 
 pub fn kind_color(kind: GitChangeKind) -> u32 {
     match kind {
-        GitChangeKind::Modified | GitChangeKind::TypeChanged => 0xe2c08d,
-        GitChangeKind::Added | GitChangeKind::Untracked => 0x73c991,
-        GitChangeKind::Deleted | GitChangeKind::Conflicted => 0xc74e39,
-        GitChangeKind::Renamed | GitChangeKind::Copied => 0x6aa3e8,
+        GitChangeKind::Modified | GitChangeKind::TypeChanged => theme::CHANGE_MODIFIED,
+        GitChangeKind::Added | GitChangeKind::Untracked => theme::CHANGE_ADDED,
+        GitChangeKind::Deleted | GitChangeKind::Conflicted => theme::CHANGE_DELETED,
+        GitChangeKind::Renamed | GitChangeKind::Copied => theme::CHANGE_RENAMED,
     }
 }
 

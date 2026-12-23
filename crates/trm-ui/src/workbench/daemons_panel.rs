@@ -1,31 +1,40 @@
 //! Dockable Daemons panel: configure WSL and SSH `trm-daemon` connections.
 
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Render, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, Render, SharedString, Subscription, Window,
+    assets::IconName,
     component::{
-        IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, FocusTrapElement as _, Icon, Sizable as _,
+        alert::Alert,
+        button::{Button, ButtonGroup, ButtonVariants as _},
+        checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelEvent},
+        empty::{Empty, EmptyContent},
+        form::{field, v_form},
+        input::{Input, InputEvent, InputState},
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     div,
     prelude::{
         FluentBuilder as _, InteractiveElement as _, ParentElement as _,
         StatefulInteractiveElement as _, Styled as _,
     },
-    px, rgb,
+    px, rems,
 };
 
-use super::{catalogue::DAEMONS_PANEL_NAME, small_button, tool_panel::ToolPanel};
+use super::{
+    catalogue::DAEMONS_PANEL_NAME,
+    controls::{
+        button_row, connection_status, empty_state, icon_button, keep_control_keys, text_button,
+    },
+    tool_panel::ToolPanel,
+};
 use crate::{
-    BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR,
-    TEXT_MUTED, TEXT_PRIMARY,
     client::{Handle, Status},
     daemons::{DaemonEntry, DaemonId, DaemonManager, DaemonTransport, slug_for_name},
 };
-
-const COLOR_CONNECTED: u32 = 0x22c55e;
-const COLOR_CONNECTING: u32 = 0xeab308;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransportKind {
@@ -33,145 +42,135 @@ enum TransportKind {
     Ssh,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormField {
-    Name,
-    Target,
-    RemoteWsl,
-    DaemonPath,
-    Socket,
+impl TransportKind {
+    const ALL: [Self; 2] = [Self::Wsl, Self::Ssh];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wsl => "WSL",
+            Self::Ssh => "SSH",
+        }
+    }
+
+    fn target_label(self) -> &'static str {
+        match self {
+            Self::Wsl => "WSL distro (optional)",
+            Self::Ssh => "SSH host / alias",
+        }
+    }
+
+    fn target_placeholder(self) -> &'static str {
+        match self {
+            Self::Wsl => "default distro",
+            Self::Ssh => "user@host or ssh alias",
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
 struct DaemonForm {
     editing_id: Option<DaemonId>,
-    name: String,
     kind: TransportKind,
-    target: String,
-    remote_wsl: String,
+    name: Entity<InputState>,
+    target: Entity<InputState>,
+    remote_wsl: Entity<InputState>,
+    daemon_path: Entity<InputState>,
+    socket: Entity<InputState>,
     via_wsl: bool,
-    daemon_path: String,
-    socket: String,
     auto_connect: bool,
-    focused: FormField,
-    error: Option<String>,
+    error: Option<SharedString>,
+    /// Holds Tab inside the form, so that it cannot wander into the terminal.
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DaemonForm {
-    fn new_ssh() -> Self {
-        Self {
-            editing_id: None,
-            name: String::new(),
-            kind: TransportKind::Ssh,
-            target: String::new(),
-            remote_wsl: String::new(),
-            via_wsl: false,
-            daemon_path: "trm-daemon".to_owned(),
-            socket: String::new(),
-            auto_connect: true,
-            focused: FormField::Name,
-            error: None,
-        }
-    }
-
-    fn from_entry(entry: &DaemonEntry) -> Self {
-        let (kind, target, remote_wsl, via_wsl, daemon_path, socket) = match &entry.transport {
-            DaemonTransport::Wsl {
-                distro,
-                daemon_path,
-                socket,
-            } => (
-                TransportKind::Wsl,
-                distro.clone().unwrap_or_default(),
-                String::new(),
-                false,
-                daemon_path.clone(),
-                socket.clone().unwrap_or_default(),
-            ),
-            DaemonTransport::Ssh {
+    /// The form for `entry`, or for a new SSH daemon.
+    fn new(
+        entry: Option<&DaemonEntry>,
+        window: &mut Window,
+        cx: &mut Context<DaemonsPanel>,
+    ) -> Self {
+        let (kind, target, remote_wsl, via_wsl) = match entry.map(|e| &e.transport) {
+            Some(DaemonTransport::Wsl { distro, .. }) => {
+                (TransportKind::Wsl, distro.clone(), None, false)
+            }
+            Some(DaemonTransport::Ssh {
                 host,
                 wsl_distro,
                 via_wsl,
-                daemon_path,
-                socket,
-            } => (
+                ..
+            }) => (
                 TransportKind::Ssh,
-                host.clone(),
-                wsl_distro.clone().unwrap_or_default(),
+                Some(host.clone()),
+                wsl_distro.clone(),
                 *via_wsl,
-                daemon_path.clone(),
-                socket.clone().unwrap_or_default(),
             ),
+            None => (TransportKind::Ssh, None, None, false),
+        };
+        let name = entry.map(|e| e.name.clone());
+        let daemon_path = entry.map_or("trm-daemon", |e| e.transport.daemon_path());
+        let socket = entry.and_then(|e| e.transport.socket());
+
+        let mut subscriptions = Vec::new();
+        let mut input = |placeholder: &'static str, value: &str| {
+            let value = value.to_owned();
+            let state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            });
+            subscriptions.push(cx.subscribe_in(
+                &state,
+                window,
+                |panel, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => panel.save_form(window, cx),
+                    InputEvent::Change => panel.edit_form(cx, |_| {}),
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ));
+            state
         };
         Self {
-            editing_id: Some(entry.id.clone()),
-            name: entry.name.clone(),
+            editing_id: entry.map(|e| e.id.clone()),
             kind,
-            target,
-            remote_wsl,
+            name: input("e.g. Desarrollo", name.as_deref().unwrap_or_default()),
+            target: input(
+                kind.target_placeholder(),
+                target.as_deref().unwrap_or_default(),
+            ),
+            remote_wsl: input(
+                "none (Linux SSH)",
+                remote_wsl.as_deref().unwrap_or_default(),
+            ),
+            daemon_path: input("trm-daemon", daemon_path),
+            socket: input("default socket", socket.unwrap_or_default()),
             via_wsl,
-            daemon_path,
-            socket,
-            auto_connect: entry.auto_connect,
-            focused: FormField::Name,
+            auto_connect: entry.is_none_or(|e| e.auto_connect),
             error: None,
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
         }
     }
 
-    fn field_mut(&mut self, field: FormField) -> &mut String {
-        match field {
-            FormField::Name => &mut self.name,
-            FormField::Target => &mut self.target,
-            FormField::RemoteWsl => &mut self.remote_wsl,
-            FormField::DaemonPath => &mut self.daemon_path,
-            FormField::Socket => &mut self.socket,
-        }
-    }
-
-    fn next_field(field: FormField) -> FormField {
-        match field {
-            FormField::Name => FormField::Target,
-            FormField::Target => FormField::RemoteWsl,
-            FormField::RemoteWsl => FormField::DaemonPath,
-            FormField::DaemonPath => FormField::Socket,
-            FormField::Socket => FormField::Name,
-        }
-    }
-
-    fn build_entry(&self, existing: &[DaemonEntry]) -> DaemonEntry {
-        let name = self.name.trim().to_owned();
+    fn build_entry(&self, existing: &[DaemonEntry], cx: &App) -> DaemonEntry {
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let optional = |input| Some(text(input)).filter(|value| !value.is_empty());
+        let name = text(&self.name);
         let id = self
             .editing_id
             .clone()
             .unwrap_or_else(|| slug_for_name(&name, existing));
-        let daemon_path = self.daemon_path.trim().to_owned();
-        let socket = {
-            let trimmed = self.socket.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
-        let target_trimmed = self.target.trim();
-        let remote_wsl_trimmed = self.remote_wsl.trim();
+        let daemon_path = text(&self.daemon_path);
+        let socket = optional(&self.socket);
         let transport = match self.kind {
             TransportKind::Wsl => DaemonTransport::Wsl {
-                distro: if target_trimmed.is_empty() {
-                    None
-                } else {
-                    Some(target_trimmed.to_owned())
-                },
+                distro: optional(&self.target),
                 daemon_path,
                 socket,
             },
             TransportKind::Ssh => DaemonTransport::Ssh {
-                host: target_trimmed.to_owned(),
-                wsl_distro: if remote_wsl_trimmed.is_empty() {
-                    None
-                } else {
-                    Some(remote_wsl_trimmed.to_owned())
-                },
+                host: text(&self.target),
+                wsl_distro: optional(&self.remote_wsl),
                 via_wsl: self.via_wsl,
                 daemon_path,
                 socket,
@@ -190,7 +189,7 @@ pub struct DaemonsPanel {
     daemons: DaemonManager,
     focus: FocusHandle,
     form: Option<DaemonForm>,
-    error: Option<String>,
+    error: Option<SharedString>,
 }
 
 impl DaemonsPanel {
@@ -203,12 +202,39 @@ impl DaemonsPanel {
         }
     }
 
-    fn save_form(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.form.clone() else {
+    /// Shows the form for `entry`, or an empty one, with the keyboard on its first field.
+    fn open_form(
+        &mut self,
+        entry: Option<&DaemonEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = DaemonForm::new(entry, window, cx);
+        form.name.update(cx, |name, cx| name.focus(window, cx));
+        self.form = Some(form);
+        cx.notify();
+    }
+
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Applies `edit` to the open form, whose last error no longer holds.
+    fn edit_form(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut DaemonForm)) {
+        if let Some(form) = &mut self.form {
+            edit(form);
+            form.error = None;
+            cx.notify();
+        }
+    }
+
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
             return;
         };
-        let existing = self.daemons.entries();
-        let entry = form.build_entry(&existing);
+        let entry = form.build_entry(&self.daemons.entries(), cx);
         let result = if form.editing_id.is_some() {
             self.daemons.update_entry(entry)
         } else {
@@ -216,349 +242,231 @@ impl DaemonsPanel {
         };
         match result {
             Ok(()) => {
-                self.form = None;
                 self.error = None;
+                self.close_form(window, cx);
             }
             Err(err) => {
-                if let Some(active) = &mut self.form {
-                    active.error = Some(err.to_string());
-                }
+                form.error = Some(err.to_string().into());
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.form else {
-            return;
-        };
-        let keystroke = &event.keystroke;
-        match keystroke.key.as_str() {
-            "escape" => {
-                self.form = None;
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "tab" => {
-                form.focused = DaemonForm::next_field(form.focused);
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "enter" => {
-                cx.stop_propagation();
-                self.save_form(cx);
-            }
-            "backspace" => {
-                form.field_mut(form.focused).pop();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            _ => {
-                if !(keystroke.modifiers.control || keystroke.modifiers.alt)
-                    && let Some(ch) = keystroke.key_char.as_deref()
-                {
-                    form.field_mut(form.focused)
-                        .extend(ch.chars().filter(|c| !c.is_control()));
+    /// Keys that no control took. What this lets through is typed into the terminal.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let on_background = self.focus.is_focused(window)
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|form| form.focus.is_focused(window));
+        if self.form.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.close_form(window, cx);
                     cx.stop_propagation();
-                    cx.notify();
+                    return;
                 }
+                "enter" if on_background => {
+                    self.save_form(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ if on_background => {
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
         }
+        keep_control_keys(&self.focus, window, cx);
     }
 
-    fn render_form(&self, form: &DaemonForm, cx: &mut Context<Self>) -> Div {
-        let title = if form.editing_id.is_some() {
-            "Edit daemon"
+    fn render_form(&self, form: &DaemonForm, cx: &mut Context<Self>) -> AnyElement {
+        let (title, save) = if form.editing_id.is_some() {
+            ("Edit daemon", "Save changes")
         } else {
-            "Add daemon"
+            ("Add daemon", "Add daemon")
         };
-        let target_label = match form.kind {
-            TransportKind::Wsl => "WSL distro (optional)",
-            TransportKind::Ssh => "SSH host / alias",
-        };
-        let target_placeholder = match form.kind {
-            TransportKind::Wsl => "default distro",
-            TransportKind::Ssh => "user@host or ssh alias",
+        let kinds = TransportKind::ALL.map(|kind| {
+            let button = Button::new(kind.label())
+                .label(kind.label())
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.edit_form(cx, |form| form.kind = kind);
+                    if let Some(form) = &panel.form {
+                        form.target.update(cx, |target, cx| {
+                            target.set_placeholder(kind.target_placeholder(), window, cx);
+                        });
+                    }
+                }));
+            if form.kind == kind {
+                button.primary()
+            } else {
+                button
+            }
+        });
+        let text_field = |label: &'static str, input: &Entity<InputState>| {
+            field()
+                .label(label)
+                .child(Input::new(input).small().aria_label(label))
         };
 
-        let mut box_div = div()
-            .m(px(8.0))
-            .p(px(10.0))
-            .rounded(px(4.0))
-            .bg(rgb(BAR_COLOR))
+        div()
+            .p(px(12.0))
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
             .border_1()
-            .border_color(rgb(BORDER_COLOR))
+            .border_color(cx.theme().border)
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(12.0))
+            .child(div().text_sm().child(title))
             .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child(title),
+                v_form()
+                    .label_text_size(rems(0.75))
+                    .child(text_field("Name", &form.name))
+                    .child(
+                        field()
+                            .label("Transport")
+                            .child(ButtonGroup::new("daemon-transport").small().children(kinds)),
+                    )
+                    .child(text_field(form.kind.target_label(), &form.target))
+                    .when(form.kind == TransportKind::Ssh, |this| {
+                        this.child(
+                            text_field("Remote WSL distro", &form.remote_wsl)
+                                .description("Only when the SSH host is Windows."),
+                        )
+                        .child(
+                            field().label_indent(false).child(
+                                Checkbox::new("daemon-via-wsl")
+                                    .label("Use WSL ssh (reuse WSL ~/.ssh/config)")
+                                    .small()
+                                    .text_xs()
+                                    .checked(form.via_wsl)
+                                    .on_change(cx.listener(|panel, checked: &bool, _, cx| {
+                                        panel.edit_form(cx, |form| form.via_wsl = *checked);
+                                    })),
+                            ),
+                        )
+                    })
+                    .child(text_field("Daemon binary", &form.daemon_path))
+                    .child(text_field("Socket (optional)", &form.socket))
+                    .child(
+                        field().label_indent(false).child(
+                            Checkbox::new("daemon-auto-connect")
+                                .label("Connect automatically on startup")
+                                .small()
+                                .text_xs()
+                                .checked(form.auto_connect)
+                                .on_change(cx.listener(|panel, checked: &bool, _, cx| {
+                                    panel.edit_form(cx, |form| form.auto_connect = *checked);
+                                })),
+                        ),
+                    ),
             )
-            .child(self.render_input(
-                "Name",
-                &form.name,
-                "e.g. Desarrollo",
-                form.focused == FormField::Name,
-                FormField::Name,
-                cx,
-            ))
+            .children(
+                form.error
+                    .clone()
+                    .map(|error| Alert::error("daemon-form-error", error).small().text_xs()),
+            )
+            .child(
+                button_row()
+                    .child(
+                        Button::new("daemon-cancel")
+                            .label("Cancel")
+                            .small()
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.close_form(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("daemon-save")
+                            .label(save)
+                            .small()
+                            .primary()
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.save_form(window, cx);
+                            })),
+                    ),
+            )
+            .focus_trap("daemon-form", &form.focus)
+            .into_any_element()
+    }
+
+    /// Connection buttons with their label, then the entry's own ones as icons.
+    fn render_actions(
+        &self,
+        entry: &DaemonEntry,
+        status: Option<&Status>,
+        can_remove: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let labelled = |id: &'static str, icon, label: &'static str| {
+            text_button(id, label).icon(Icon::new(icon))
+        };
+        let id = entry.id.clone();
+        let mut connection = div().flex().flex_wrap().gap(px(4.0));
+        if let Some(status) = status {
+            let reconnect_id = id.clone();
+            let reconnect = labelled("reconnect", IconName::RefreshCw, "Reconnect").on_click(
+                cx.listener(move |panel, _, _, cx| {
+                    panel.daemons.reconnect(&reconnect_id);
+                    cx.notify();
+                }),
+            );
+            // The way out of a failure stands out; otherwise nothing needs doing.
+            let failed = matches!(status, Status::Failed(_));
+            connection = connection
+                .child(if failed { reconnect } else { reconnect.ghost() })
+                .child(
+                    labelled("disconnect", IconName::Unplug, "Disconnect")
+                        .ghost()
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.daemons.disconnect(&id);
+                            cx.notify();
+                        })),
+                );
+        } else {
+            connection = connection.child(labelled("connect", IconName::Plug, "Connect").on_click(
+                cx.listener(move |panel, _, _, cx| {
+                    panel.daemons.connect(&id);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let edited = entry.clone();
+        let removed = entry.id.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(4.0))
+            .child(connection)
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("Transport"),
+                        icon_button("edit", IconName::Pencil, "Edit daemon").on_click(cx.listener(
+                            move |panel, _, window, cx| {
+                                panel.open_form(Some(&edited), window, cx);
+                            },
+                        )),
                     )
-                    .child(self.kind_chip("WSL", TransportKind::Wsl, form.kind == TransportKind::Wsl, cx))
-                    .child(self.kind_chip("SSH", TransportKind::Ssh, form.kind == TransportKind::Ssh, cx)),
-            )
-            .child(self.render_input(
-                target_label,
-                &form.target,
-                target_placeholder,
-                form.focused == FormField::Target,
-                FormField::Target,
-                cx,
-            ))
-            .when(form.kind == TransportKind::Ssh, |d| {
-                let via_wsl = form.via_wsl;
-                d.child(self.render_input(
-                    "Remote WSL distro (Windows SSH only)",
-                    &form.remote_wsl,
-                    "none (Linux SSH)",
-                    form.focused == FormField::RemoteWsl,
-                    FormField::RemoteWsl,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|panel, _: &MouseDownEvent, _, cx| {
-                                if let Some(form) = &mut panel.form {
-                                    form.via_wsl = !form.via_wsl;
+                    .when(can_remove, |this| {
+                        this.child(
+                            icon_button("remove", IconName::Trash, "Remove daemon").on_click(
+                                cx.listener(move |panel, _, _, cx| {
+                                    panel.error = panel
+                                        .daemons
+                                        .remove_entry(&removed)
+                                        .err()
+                                        .map(|err| err.to_string().into());
                                     cx.notify();
-                                }
-                            }),
+                                }),
+                            ),
                         )
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .rounded(px(2.0))
-                                .border_1()
-                                .border_color(rgb(if via_wsl {
-                                    FOCUS_COLOR
-                                } else {
-                                    BORDER_COLOR
-                                }))
-                                .bg(rgb(if via_wsl {
-                                    FOCUS_COLOR
-                                } else {
-                                    SIDEBAR_COLOR
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT_COLOR))
-                                .child("Use WSL ssh (reuse WSL ~/.ssh/config)"),
-                        ),
-                )
-            })
-            .child(self.render_input(
-                "Daemon binary",
-                &form.daemon_path,
-                "trm-daemon",
-                form.focused == FormField::DaemonPath,
-                FormField::DaemonPath,
-                cx,
-            ))
-            .child(self.render_input(
-                "Socket (optional)",
-                &form.socket,
-                "default socket",
-                form.focused == FormField::Socket,
-                FormField::Socket,
-                cx,
-            ));
-
-        let auto_connect = form.auto_connect;
-        box_div = box_div.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|panel, _: &MouseDownEvent, _, cx| {
-                        if let Some(form) = &mut panel.form {
-                            form.auto_connect = !form.auto_connect;
-                            cx.notify();
-                        }
                     }),
-                )
-                .child(
-                    div()
-                        .w(px(12.0))
-                        .h(px(12.0))
-                        .rounded(px(2.0))
-                        .border_1()
-                        .border_color(rgb(if auto_connect {
-                            FOCUS_COLOR
-                        } else {
-                            BORDER_COLOR
-                        }))
-                        .bg(rgb(if auto_connect {
-                            FOCUS_COLOR
-                        } else {
-                            SIDEBAR_COLOR
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT_COLOR))
-                        .child("Connect automatically on startup"),
-                ),
-        );
-
-        if let Some(err) = &form.error {
-            box_div = box_div.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(DANGER_COLOR))
-                    .child(err.clone()),
-            );
-        }
-
-        box_div.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .pt(px(4.0))
-                .child(small_button("Cancel").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|panel, _: &MouseDownEvent, _, cx| {
-                        panel.form = None;
-                        cx.notify();
-                    }),
-                ))
-                .child(
-                    small_button("Save")
-                        .border_color(rgb(FOCUS_COLOR))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|panel, _: &MouseDownEvent, _, cx| {
-                                panel.save_form(cx);
-                            }),
-                        ),
-                ),
-        )
-    }
-
-    fn kind_chip(
-        &self,
-        label: &'static str,
-        kind: TransportKind,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .px(px(8.0))
-            .h(px(20.0))
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(rgb(if selected { FOCUS_COLOR } else { BORDER_COLOR }))
-            .bg(rgb(if selected {
-                DIVIDER_COLOR
-            } else {
-                SIDEBAR_COLOR
-            }))
-            .flex()
-            .items_center()
-            .text_size(px(11.0))
-            .text_color(rgb(if selected { TEXT_PRIMARY } else { TEXT_COLOR }))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _: &MouseDownEvent, _, cx| {
-                    if let Some(form) = &mut panel.form {
-                        form.kind = kind;
-                        form.error = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(label)
-    }
-
-    fn render_input(
-        &self,
-        label: &'static str,
-        value: &str,
-        placeholder: &'static str,
-        focused: bool,
-        field: FormField,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let display = if value.is_empty() {
-            placeholder.to_owned()
-        } else {
-            value.to_owned()
-        };
-        let color = if value.is_empty() {
-            TEXT_MUTED
-        } else {
-            TEXT_PRIMARY
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(SIDEBAR_COLOR))
-                    .border_1()
-                    .border_color(rgb(if focused { FOCUS_COLOR } else { BORDER_COLOR }))
-                    .text_size(px(12.0))
-                    .text_color(rgb(color))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _: &MouseDownEvent, window, cx| {
-                            panel.focus.focus(window, cx);
-                            if let Some(form) = &mut panel.form {
-                                form.focused = field;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(display),
             )
     }
 
@@ -567,16 +475,11 @@ impl DaemonsPanel {
         entry: &DaemonEntry,
         can_remove: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         let status = self.daemons.status_for(&entry.id);
-        let is_connected_slot = status.is_some();
-        let (dot_color, status_text, error_detail) = match status {
-            Some(Status::Connected) => (COLOR_CONNECTED, "Connected", None),
-            Some(Status::Connecting) => (COLOR_CONNECTING, "Connecting…", None),
-            Some(Status::Failed(msg)) => (DANGER_COLOR, "Failed", Some(msg)),
-            None => (TEXT_MUTED, "Disconnected", None),
-        };
-        let subtitle = match &entry.transport {
+        let (icon, color, status_text) = connection_status(status.as_ref(), cx);
+        let theme = cx.theme();
+        let place: SharedString = match &entry.transport {
             DaemonTransport::Wsl { distro, .. } => match distro {
                 Some(d) if !d.is_empty() => format!("WSL · {d}"),
                 _ => "WSL · default".to_owned(),
@@ -587,114 +490,78 @@ impl DaemonsPanel {
                 Some(distro) => format!("SSH · {host} ({distro})"),
                 None => format!("SSH · {host}"),
             },
-        };
-
-        let id_connect = entry.id.clone();
-        let id_reconnect = entry.id.clone();
-        let id_remove = entry.id.clone();
-        let entry_edit = entry.clone();
-
-        let mut actions = div().flex().items_center().gap(px(4.0));
-        if is_connected_slot {
-            actions = actions
-                .child(small_button("Reconnect").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _: &MouseDownEvent, _, cx| {
-                        panel.daemons.reconnect(&id_reconnect);
-                        cx.notify();
-                    }),
-                ))
-                .child(small_button("Disconnect").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _: &MouseDownEvent, _, cx| {
-                        panel.daemons.disconnect(&id_connect);
-                        cx.notify();
-                    }),
-                ));
-        } else {
-            actions = actions.child(small_button("Connect").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _: &MouseDownEvent, _, cx| {
-                    panel.daemons.connect(&id_connect);
-                    cx.notify();
-                }),
-            ));
         }
-        actions = actions.child(small_button("Edit").on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |panel, _: &MouseDownEvent, window, cx| {
-                panel.form = Some(DaemonForm::from_entry(&entry_edit));
-                panel.focus.focus(window, cx);
-                cx.notify();
-            }),
-        ));
-        if can_remove {
-            actions = actions.child(small_button("Remove").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _: &MouseDownEvent, _, cx| {
-                    if let Err(err) = panel.daemons.remove_entry(&id_remove) {
-                        panel.error = Some(err.to_string());
-                    } else {
-                        panel.error = None;
-                    }
-                    cx.notify();
-                }),
-            ));
-        }
+        .into();
+        // Names and hosts are cut to the width of the dock; the tooltip has them whole.
+        let whole = SharedString::from(format!("{}\n{place}", entry.name));
 
-        let mut card = div()
-            .mx(px(8.0))
-            .my(px(4.0))
+        div()
+            .id(SharedString::from(entry.id.to_string()))
             .p(px(8.0))
-            .rounded(px(4.0))
-            .bg(rgb(BAR_COLOR))
+            .rounded(theme.radius)
+            .bg(theme.secondary)
             .border_1()
-            .border_color(rgb(BORDER_COLOR))
+            .border_color(theme.border)
+            .text_xs()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(
                 div()
+                    .id("summary")
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rgb(dot_color)))
+                            .gap(px(8.0))
+                            .child(div().flex_none().text_color(color).child(icon))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
                                     .child(entry.name.clone()),
-                            ),
+                            )
+                            .child(div().flex_none().text_color(color).child(status_text)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(status_text),
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(place),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_COLOR))
-                    .child(subtitle),
-            );
+            .when_some(status.as_ref(), |this, status| match status {
+                Status::Failed(message) => {
+                    this.child(div().text_color(theme.danger).child(message.clone()))
+                }
+                Status::Connected | Status::Connecting => this,
+            })
+            .child(self.render_actions(entry, status.as_ref(), can_remove, cx))
+    }
 
-        if let Some(detail) = error_detail {
-            card = card.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(DANGER_COLOR))
-                    .child(detail),
-            );
-        }
-        card.child(actions)
+    fn render_empty(cx: &mut Context<Self>) -> Empty {
+        empty_state(
+            "No daemons",
+            "Add the WSL distro or SSH host where trm-daemon runs.",
+        )
+        .content(
+            EmptyContent::new().child(
+                Button::new("daemons-empty-add")
+                    .label("Add daemon")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.open_form(None, window, cx);
+                    })),
+            ),
+        )
     }
 }
 
@@ -727,19 +594,12 @@ impl Panel for DaemonsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<Button>> {
-        let entity = cx.entity().downgrade();
         let add = Button::new("daemons-add")
-            .icon(IconName::Plus)
+            .icon(Icon::new(IconName::Plus))
             .xsmall()
             .ghost()
             .tooltip("Add daemon")
-            .on_click(move |_, window, cx| {
-                let _ = entity.update(cx, |panel, cx| {
-                    panel.form = Some(DaemonForm::new_ssh());
-                    panel.focus.focus(window, cx);
-                    cx.notify();
-                });
-            });
+            .on_click(cx.listener(|panel, _, window, cx| panel.open_form(None, window, cx)));
         Some(vec![add])
     }
 }
@@ -756,46 +616,94 @@ impl Render for DaemonsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = self.daemons.entries();
         let can_remove = entries.len() > 1;
-        let warning = self.daemons.warning();
-        let form = self.form.clone();
-        let error = self.error.clone();
+        let warning = self
+            .daemons
+            .warning()
+            .map(|message| Alert::warning("daemons-warning", message).small().text_xs());
+        let error = self.error.clone().map(|message| {
+            Alert::error("daemons-error", message)
+                .small()
+                .text_xs()
+                .on_close(cx.listener(|panel, _, _, cx| {
+                    panel.error = None;
+                    cx.notify();
+                }))
+        });
+        let form = self.form.as_ref().map(|form| self.render_form(form, cx));
+        let empty = (entries.is_empty() && form.is_none()).then(|| Self::render_empty(cx));
+        let cards: Vec<_> = entries
+            .iter()
+            .map(|entry| self.render_entry(entry, can_remove, cx))
+            .collect();
 
-        let mut root = div()
+        div()
             .id("daemons-panel")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .bg(rgb(SIDEBAR_COLOR))
-            .flex()
-            .flex_col()
-            .overflow_y_scroll();
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .size_full()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(warning)
+                    .children(error)
+                    .children(form)
+                    .children(empty)
+                    .children(cards)
+                    .overflow_y_scrollbar(),
+            )
+    }
+}
 
-        if let Some(msg) = warning {
-            root = root.child(
-                div()
-                    .mx(px(8.0))
-                    .mt(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(COLOR_CONNECTING))
-                    .child(msg),
-            );
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, component::Root, size, test::TestWindowExt as _};
+
+    use super::*;
+    use crate::workbench::layout_math::{DEFAULT_RIGHT_DOCK_WIDTH, MIN_DOCK_EXTENT};
+
+    #[gpui_kit::test]
+    fn every_control_fits_in_the_narrowest_dock(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let daemons = DaemonManager::single_for_test(Handle::disconnected_for_test());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.new(|cx| DaemonsPanel::new(daemons, cx));
+            Root::new(panel, window, cx)
+        });
+        for width in [MIN_DOCK_EXTENT, DEFAULT_RIGHT_DOCK_WIDTH] {
+            cx.simulate_resize(size(px(width), px(1200.0)));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click("edit", cx);
+                window.render_frame(cx);
+                for id in [
+                    "reconnect",
+                    "disconnect",
+                    "edit",
+                    "daemon-cancel",
+                    "daemon-save",
+                ] {
+                    let bounds = window.find(id).bounds();
+                    assert!(
+                        bounds.right() <= px(width),
+                        "{id} is cut at {width} px: {bounds:?}"
+                    );
+                    assert!(
+                        bounds.size.height >= px(24.0),
+                        "{id} is too small: {bounds:?}"
+                    );
+                }
+                window.click("daemon-cancel", cx);
+            });
         }
-        if let Some(msg) = error {
-            root = root.child(
-                div()
-                    .mx(px(8.0))
-                    .mt(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(DANGER_COLOR))
-                    .child(msg),
-            );
-        }
-        if let Some(form) = &form {
-            root = root.child(self.render_form(form, cx));
-        }
-        for entry in &entries {
-            root = root.child(self.render_entry(entry, can_remove, cx));
-        }
-        root
     }
 }
