@@ -1,39 +1,41 @@
-# Security checklist
+# Security checklist (`trm`)
 
-Read when the change touches auth, input handling, queries, files, outbound URLs, config or dependencies. Report only concrete, verified issues.
+Read when the change touches FS or git RPCs, subprocesses, sockets or transport, hooks, cron, SQLite, `unsafe` or dependencies. Report only concrete, verified issues.
 
-## 1. Auth and access control
-- Missing authentication on routes, server actions or jobs that need it.
-- Missing ownership or tenant check on read, update or delete of a resource (IDOR/BOLA); check every object id that comes from the client.
-- Role checks done only in the UI.
-- Tokens and sessions: no signature, expiry or issuer check, `alg=none`, cookies without `HttpOnly`, `Secure`, `SameSite`.
+## 1. Project-root confinement
+- Client paths go through `files::resolve` (`crates/trm-daemon/src/files.rs`): reject `..` and absolute paths, canonicalize, then compare with the canonical root.
+- Reads check the opened file again, because the path may be swapped for a symlink after the check. New file operations keep that second check.
+- Cron artifacts go through `resolve_artifact_path` (`cron/mod.rs`); pane directories through `git::validate_pane_cwd`.
+- Project folders are deleted only through `delete_project_folder` (`serve.rs`): `validate_folder_delete_target` first, then the OS trash. `remove_dir_all` is only for run folders the daemon created.
 
-## 2. Injection and input boundaries
-- SQL, NoSQL, command or template injection: string-built queries, `shell=True`, `exec`, `eval`.
-- XSS sinks: `innerHTML`, `dangerouslySetInnerHTML`, unescaped template output.
-- Path traversal (`../` in file paths), SSRF (server fetches a user URL), unsafe deserialization, prototype pollution, open redirects.
-- Uploads without type, size or path limits.
-- Input validated only on the client.
+## 2. Subprocess and shell injection
+- Arguments are passed as an argv list. A value placed inside a shell string goes through `shell_quote`.
+- `git`: client values come after `--` or are validated first (`validate_worktree_name` rejects a leading `-`). Diffs keep `--no-ext-diff --no-textconv`, so repository config cannot run programs.
+- SSH (`crates/trm-ui/src/transport.rs`): hosts pass `validate_ssh_host`, `cmd.exe` arguments pass `validate_cmd_arg`, and `BatchMode=yes` and `StrictHostKeyChecking=yes` stay on.
+- `wslpath -u` takes a raw client path: keep it a single argument, never part of a shell string. `explorer.exe` opens only paths the daemon confined and translated (`resolve_artifact_path`, then `wslpath -w`).
 
-## 3. Secrets and sensitive data
-- Keys, tokens, private keys, default passwords in source, config, tests or fixtures.
-- Passwords, tokens or personal data in logs, stack traces, error bodies, analytics events or client bundles.
-- Real production data copied into tests or fixtures.
-- Secrets passed in URLs or query strings.
+## 3. Socket, protocol and session identity
+- The socket directory is `0700` (`ensure_private_parent`) and the socket `0600`. No TCP listener.
+- `Hello` is validated before any other frame. Lengths and counts from the wire are checked against the `MAX_*` limits of `trm-proto` before allocating.
+- Hook and status-line messages must carry the pane's `TRM_SESSION_TOKEN`. Processes that outlive a pane drop the pane variables (`leave_pane`).
+- Channels and buffers fed by PTY output or clients stay bounded.
 
-## 4. Configuration and transport
-- CORS `*` with credentials; no CSRF protection on cookie-authenticated mutations.
-- Debug mode or verbose errors in production config.
-- Test or dev auth bypasses reachable in production.
-- Missing rate limit on login, reset or other costly endpoints.
+## 4. Secrets and sensitive data
+- No real tokens, keys or passwords in source, tests or fixtures.
+- No `TRM_SESSION_TOKEN`, PTY content, prompts or environment dumps in logs and error messages.
+- The database and cron logs are created `0600`, cron run folders `0700`. No `.db`, `.sock` or `.env` file is committed.
+- User-global agent config (`~/.claude/`, `~/.gemini/`, `~/.codex/`, `~/.config/opencode/`) is only read, never written.
 
-## 5. Dependencies
-- New or changed packages that are unpinned, abandoned or known vulnerable (`package.json`, `pyproject.toml`, `requirements*.txt`, `go.mod`, `Cargo.toml`, lockfiles).
-- Install scripts or postinstall hooks from unknown packages.
-- A lockfile change with no manifest change, or the reverse.
+## 5. SQLite and `unsafe`
+- Values are bound with `params!`; `format!` never puts client text into SQL.
+- Every `unsafe` block has a `// SAFETY:` comment that holds. Code in `pre_exec` makes only async-signal-safe calls and does not allocate.
+
+## 6. Dependencies
+- New crates are justified, maintained and declared in `[workspace.dependencies]`; `gpui-kit` stays pinned with `=`.
+- A `Cargo.lock` change matches a `Cargo.toml` change. Look at new `build.rs` scripts and proc macros. Suggest `cargo-deny` for advisories.
 
 ## Severity
-- `critical`: exploitable without special access, or a live secret committed.
-- `high`: exploitable by an authenticated user, or personal data exposed.
-- `medium`: needs an unlikely precondition.
-- `low`: hardening.
+Same scale as the skill:
+- `critical`: escape from the project root, command injection, access for another user or host, or a live secret committed. Blocks approval.
+- `major`: a protection above is removed or missing, but exploiting it needs local access or an unlikely precondition.
+- `minor`: hardening.

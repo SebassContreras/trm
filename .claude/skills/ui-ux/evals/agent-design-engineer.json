@@ -1,0 +1,16 @@
+{
+  "agent": "design-engineer",
+  "outputs": [
+    {
+      "example": "evals/agent-design-engineer.example.md",
+      "must_match": [
+        "^- \\*\\*Mode:\\*\\* (Build|Theme|Redesign|Audit)$",
+        "\\d+(\\.\\d+)?:1",
+        "cargo\\.exe (test|clippy|build) -p trm-ui"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}

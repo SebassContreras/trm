@@ -1,0 +1,3 @@
+- **Relevant files:** `crates/trm-daemon/src/files.rs:91` — `resolve`, confines a relative path to the project root; `crates/trm-daemon/src/files.rs:126` — `list`; `crates/trm-daemon/src/files.rs:171` — `read`
+- **Flow and relationships:** `crates/trm-daemon/src/serve.rs:746` calls `files::list` and `crates/trm-daemon/src/serve.rs:761` calls `files::read`; `crates/trm-daemon/src/git.rs:705` reuses `files::resolve`
+- **Open gaps:** `trm-ui` callers not inspected

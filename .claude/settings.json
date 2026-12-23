@@ -32,7 +32,16 @@
       "Edit(~/.config/claude/**)",
       "Write(~/.config/claude/**)",
       "Edit(~/.config/opencode/**)",
-      "Write(~/.config/opencode/**)"
+      "Write(~/.config/opencode/**)",
+      "Skill(.agents:planning)",
+      "Skill(.agents:refactor)",
+      "Skill(.agents:review)",
+      "Skill(.agents:ui-ux)",
+      "Agent(.agents:debugger)",
+      "Agent(.agents:design-engineer)",
+      "Agent(.agents:explorer)",
+      "Agent(.agents:qa-engineer)",
+      "Agent(.agents:reviewer)"
     ]
   },
   "hooks": {

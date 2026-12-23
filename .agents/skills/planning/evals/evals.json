@@ -1,0 +1,51 @@
+{
+  "triggers": {
+    "should": [
+      "plan this feature before coding",
+      "propose epics for the next version of trm",
+      "break this into vertical slices and create the issues",
+      "what should we build next",
+      "refine the backlog after the last slice",
+      "how would you approach adding search to the terminal"
+    ],
+    "should_not": [
+      {
+        "prompt": "split crates/trm-daemon/src/session.rs into smaller modules",
+        "owner": "refactor"
+      },
+      {
+        "prompt": "redesign the projects_panel workbench UI",
+        "owner": "ui-ux"
+      },
+      {
+        "prompt": "does this PR do what the issue asks",
+        "owner": "review"
+      },
+      {
+        "prompt": "run all tests and clippy before shipping",
+        "owner": "none"
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "example": "evals/output.example.md",
+      "must_match": [
+        "(?m)^\\*\\*Goal:\\*\\*",
+        "(?m)^\\*\\*Current state",
+        "`crates/[^`]+:\\d+`",
+        "(?m)^\\*\\*Approach:\\*\\*",
+        "(?m)^\\*\\*(Epic|Slices)",
+        "(?m)^1\\. .*`(AFK|HITL)`.*Layers: .*Accept: .*Verify: `cargo",
+        "(?m)^\\*\\*Risks",
+        "(?m)^\\*\\*Out of scope",
+        "(?m)^\\*\\*Open questions",
+        "(?m)^\\*\\*Publish\\?\\*\\*"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>",
+        "(?i)\\b(TBD|migration)\\b"
+      ]
+    }
+  ]
+}

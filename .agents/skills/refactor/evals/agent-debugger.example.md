@@ -1,0 +1,6 @@
+- **Mode:** diagnosis
+- **Root cause:** `crates/trm-daemon/src/files.rs:106` — the split compares the joined path with the root before `canonicalize`, so a symlink that leaves the project is accepted
+- **Reproduction:** `cargo test -p trm-daemon --test e2e_fs_rpc` fails in `traversal_and_symlink_escapes_are_refused_with_typed_errors`
+- **Fix:** recommended: canonicalize the joined path first and compare the result with the canonical root; no files changed
+- **Verification:** not run, diagnosis only
+- **Open questions:** none

@@ -1,0 +1,6 @@
+- **Mode:** verification
+- **Commands:** `cargo test -p trm-ctl --test e2e_control`: 4 passed, 0 failed, 0 ignored; `cargo test -p trm-daemon --test e2e_fs_rpc`: 4 passed, 0 failed, 0 ignored
+- **Files changed:** none
+- **Scenarios:** the `trm` CLI against a real daemon, from outside and inside a pane; path traversal and symlink escapes refused
+- **Failures:** none
+- **Not covered:** `trm-ui`, not requested

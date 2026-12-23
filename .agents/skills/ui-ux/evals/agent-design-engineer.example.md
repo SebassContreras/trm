@@ -1,0 +1,9 @@
+- **Mode:** Redesign
+- **Direction:** `Cascadia Mono`; dark zinc surfaces from `cx.theme()` with one blue accent; tonal steps and hairline borders; one primary action
+- **Findings:** none
+- **Files changed:** `crates/trm-ui/src/workbench/git_panel.rs`: rows use `row_button`, groups use `section_heading`
+- **Contrast:** text on panel 14.2:1; muted text on bar 5.4:1
+- **States and widths:** hover, focus, empty and error; narrowest dock without clipped actions
+- **Verification:** `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'` passed; `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings` clean
+- **Rendered:** not rendered, no isolated copy was available
+- **Open questions:** none

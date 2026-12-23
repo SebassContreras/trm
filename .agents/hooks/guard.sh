@@ -166,7 +166,7 @@ if [[ "$tool_name" == "run_command" || "$tool_name" == "Bash" ]]; then
   # Secret reads: a known reader/interpreter verb, or input redirection, plus a secret path token.
   if { [[ "$scan_cmd" =~ (^|[[:space:]\;\&\|\(])(cat|head|tail|less|more|bat|nl|tac|cut|sort|uniq|diff|cmp|jq|yq|vi|vim|nvim|nano|emacs|cp|mv|scp|rsync|tar|zip|base64|xxd|od|hexdump|strings|grep|rg|sed|awk|source|\.|python|python3|node|ruby|perl|php|xargs|curl)[[:space:]] ]] ||
        [[ "$scan_cmd" == *"<"* ]]; } &&
-     [[ "$scan_cmd" =~ (^|[[:space:]/\"\'=\<\(])(\.env(\.[^[:space:]\"\'\)]+)?|secrets/|[^[:space:]]+\.(pem|key)|~?/?\.ssh/) ]]; then
+     [[ "$scan_cmd" =~ (^|[[:space:]/\"\'=\<\(])(\.env(\.[^[:space:]\"\'\)]+)?|secrets/|[^[:space:]]+\.(pem|key)([^[:alnum:]_]|$)|~?/?\.ssh/) ]]; then
     deny "Reading or copying secret files via shell is forbidden."
   fi
 

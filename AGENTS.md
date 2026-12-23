@@ -5,9 +5,9 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 
 ## Commands
 
-- **Test (WSL/Linux crates):** `cargo test -p trm-proto -p trm-daemon`
-- **E2E (daemon + protocol):** `cargo test -p trm-daemon --test '*'` (single: `cargo test -p trm-daemon --test e2e_hello`)
-- **Lint (WSL/Linux crates):** `cargo clippy -p trm-proto -p trm-daemon --all-targets -- -D warnings`
+- **Test (WSL/Linux crates):** `cargo test -p trm-proto -p trm-daemon -p trm-ctl`
+- **E2E (daemon + protocol + CLI):** `cargo test -p trm-daemon -p trm-ctl --test '*'` (single: `cargo test -p trm-daemon --test e2e_hello`)
+- **Lint (WSL/Linux crates):** `cargo clippy -p trm-proto -p trm-daemon -p trm-ctl --all-targets -- -D warnings`
 - **UI Check / Test / Clippy / Build / Run (Windows native):**
   - `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'`
@@ -17,6 +17,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 - **Clean rebuild & relaunch (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release`, `--reset-db`)
 - **Rebuild & relaunch only the UI (daemon and shells keep running):** `./scripts/ui-restart.sh` (`--release`)
 - **Dependency hygiene (on-demand):** `cargo machete`
+- **Git hooks (once per clone):** `git config core.hooksPath .githooks`
 
 ## Workspace Map
 
@@ -31,6 +32,7 @@ Both `.agents/` (Antigravity) and `.claude/` (Claude Code) hold independent copi
 
 | Skill | Owns |
 |---|---|
+| `planning` | Work before code: epics, vertical slices and backlog refinement, published as GitHub issues (sub-issues with blocked-by links) after the owner approves the plan |
 | `refactor` | Non-visual Rust restructuring, splitting monoliths, extracting service/adapter layers, Rust 2024 modernization, `cargo machete` hygiene, measured optimizations |
 | `review` | Read-only diff/PR/module review: correctness, security (FS confinement, injection, secrets), KISS/YAGNI, crate boundaries, `unwrap_used`/`expect_used`, service separation |
 | `ui-ux` | `trm-ui` design on GPUI 0.3 + `gpui-kit` 1.0: `cx.theme()` tokens, `IconName` / `icon_named!`, responsive `DockArea` & container-width layouts, shared controls, keyboard rules, states, WCAG AA, `#[gpui_kit::test]` |
@@ -43,7 +45,7 @@ Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer
 - **No backwards compatibility (testing phase):** `trm` is in active pre-1.0 development. Whenever a feature, format, RPC, config, cron syntax, status shape, or SQLite schema changes, design cleanly for the new model and **delete the old mode completely**. Never add or keep legacy fallbacks, migration shims, deprecated wire variants, serde aliases for old formats, or incremental SQLite migrations (edit the single `SCHEMA` in place and bump `SCHEMA_VERSION` / `PROTOCOL_VERSION`).
 - **Zero ConPTY & no TCP port:** `trm-ui` spawns `wsl.exe -e trm-daemon connect` with redirected stdio pipes (no console window); `connect` stdout is protocol-only and bridges to a Unix socket in a `0700` dir (`0600` socket). Validate the `Hello` handshake before parsing frames.
 - **Daemon owns VT state & backpressure:** each pane runs a headless `alacritty_terminal` (10k scrollback) in `trm-daemon` with 4–8 ms coalescing and bounded channels. On slow clients, discard queued bytes and resync with a tagged `Snapshot`. Only the daemon VT answers terminal queries. Dropping a client must never kill the child shell; propagate `TIOCSWINSZ` + `SIGWINCH` on resize.
-- **Local-first & initial agents:** keep local Windows↔WSL2 rock solid before multi-node SSH (OpenSSH); first-class agent support is **`agy`**, **`claude`** and **`opencode`**.
+- **Local-first & initial agents:** local Windows↔WSL2 stability comes first; remote daemons over OpenSSH already work (`transport.rs::spawn_ssh`), so transport changes must keep both paths working; first-class agent support is **`agy`**, **`claude`** and **`opencode`**.
 - **Agent-config-agnostic integration:** `trm` must never modify user-global agent configuration files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`). Use read-only inspection, inline per-process settings (`--settings <json>`, `OPENCODE_CLI_CONFIG_CONTENT`), and passive screen heuristics only.
 - **Lean VT core + GPUI UI:** keep `alacritty_terminal` grid rendering lean (~8.33 ms / 120 FPS budget); custom UI lives in `gpui-component` panels using `cx.theme()` tokens and `IconName`.
 
@@ -60,7 +62,7 @@ Load the `ui-ux` skill before changing anything visible; it has the recipes and 
 ## Engineering Criteria
 
 - **Language:** code, comments, docs and commits in English; reply to the user in Spanish.
-- **KISS, YAGNI & service layer:** keep views (`workbench/*.rs`, `main.rs`) and RPC dispatch (`serve.rs`) thin, delegating to focused services/adapters. Target cohesive modules under ~400–500 lines (known monoliths to split incrementally via `refactor`: `client.rs`, `main.rs`, `session.rs`, `agents.rs`, `centre.rs`, `storage.rs`, `serve.rs`, `cron_panel.rs`, `git.rs`, `projects_panel.rs`).
+- **KISS, YAGNI & service layer:** keep views (`workbench/*.rs`, `main.rs`) and RPC dispatch (`serve.rs`) thin, delegating to focused services/adapters. Target cohesive modules under ~400–500 lines (known monoliths to split incrementally via `refactor`: `client.rs`, `trm-proto/src/lib.rs`, `main.rs`, `agents.rs`, `session.rs`, `serve.rs`, `storage.rs`, `centre.rs`, `cron/mod.rs`, `git.rs`, `cron_panel.rs`, `daemons.rs`, `cron_form.rs`, `workbench/mod.rs`, `projects_panel.rs`, `daemons_panel.rs`).
 - **Dependency-first:** reuse `std` and installed crates (`serde`, `postcard`, `thiserror`, `jiff`, `clap`, `rustix`, `rusqlite`, `alacritty_terminal`, `gpui-kit`) before writing custom helpers.
 - **Strict error handling:** workspace lints deny `unwrap_used` and `expect_used`. Propagate typed `thiserror` errors; no silent swallowing or suppressed clippy lints.
 - **Testing:** real behavioral/E2E tests (`openpty`, Unix socket, `trm-daemon connect`, drop guards, no bare `sleep` races); use `#[gpui_kit::test]` inside `src/` for `trm-ui` logic/interactions (it is a binary crate, so `crates/trm-ui/tests/` cannot reach its code).
@@ -78,6 +80,7 @@ Load the `ui-ux` skill before changing anything visible; it has the recipes and 
 ## Gotchas
 
 - Never share `target/` between WSL `cargo` and Windows `cargo.exe`; always pass `--target-dir 'C:\cargo-target\trm'` (`CARGO_TARGET_DIR` is ignored without `WSLENV`).
+- If `cargo.exe` is not on the WSL `PATH`, call it as `/mnt/c/Users/*/.cargo/bin/cargo.exe`.
 - From non-interactive WSL shells, invoke Windows `.exe` binaries with `</dev/null` so they do not hang on stdin.
 - While `trm-ui.exe` is open, `cargo.exe build` compiles but fails to replace it (`Acceso denegado`). Never kill the user's app: report it. `ui-restart.sh` closes that window and `dev-restart.sh` also restarts the daemon, so ask before running either.
 - `rustfmt` exists only on the Windows side (`rustfmt.exe`) and parts of the crate are not formatted with it: format the lines you change, not whole files.

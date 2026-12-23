@@ -1,0 +1,14 @@
+{
+  "agent": "explorer",
+  "outputs": [
+    {
+      "example": "evals/agent-explorer.example.md",
+      "must_match": [
+        "`crates/[^`]+\\.\\w+:\\d+`"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "agent": "debugger",
+  "outputs": [
+    {
+      "example": "evals/agent-debugger.example.md",
+      "must_match": [
+        "^- \\*\\*Mode:\\*\\* (diagnosis|fix)$",
+        "`[^`]+\\.\\w+:\\d+`",
+        "cargo(\\.exe)? test"
+      ],
+      "must_not_match": [
+        "<[a-z][a-z -]*>"
+      ]
+    }
+  ]
+}
