@@ -23,7 +23,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 - `crates/trm-proto/` — OS-free, UI-free `postcard` wire protocol (`u32` BE length prefix + `Hello` handshake), IDs, limits and RPC types.
 - `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite, single schema — recreated cleanly on version bump, no migrations), `agents.rs` (`claude`/`agy` hooks + heuristics), `opencode.rs` (OpenCode TUI plugin + heuristics), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
 - `crates/trm-ctl/` — CLI binary `trm` (`statusline`, control commands); depends **only** on `trm-proto`.
-- `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `main.rs` (`TerminalView`, `ThemeMode::Dark`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
+- `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `theme.rs` (the only file that defines app colors), `icons.rs` (embedded icons), `main.rs` (`TerminalView`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `controls.rs` shared controls, `floating_panel.rs`, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
 
 ## Skills & Subagents
 
@@ -33,9 +33,9 @@ Both `.agents/` (Antigravity) and `.claude/` (Claude Code) hold independent copi
 |---|---|
 | `refactor` | Non-visual Rust restructuring, splitting monoliths, extracting service/adapter layers, Rust 2024 modernization, `cargo machete` hygiene, measured optimizations |
 | `review` | Read-only diff/PR/module review: correctness, security (FS confinement, injection, secrets), KISS/YAGNI, crate boundaries, `unwrap_used`/`expect_used`, service separation |
-| `ui-ux` | `trm-ui` design on GPUI 0.3 + `gpui-kit` 1.0: `cx.theme()` tokens, `IconName` / `icon_named!`, responsive `DockArea` & container-width layouts, states, WCAG AA, `#[gpui::test]` |
+| `ui-ux` | `trm-ui` design on GPUI 0.3 + `gpui-kit` 1.0: `cx.theme()` tokens, `IconName` / `icon_named!`, responsive `DockArea` & container-width layouts, shared controls, keyboard rules, states, WCAG AA, `#[gpui_kit::test]` |
 
-Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer` (GPUI UI/UX via `ui-ux`), `explorer` (fast read-only mapping), `debugger` (root-cause diagnosis & minimal fixes), `qa-engineer` (real E2E & `#[gpui::test]` verification).
+Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer` (GPUI UI/UX via `ui-ux`), `explorer` (fast read-only mapping), `debugger` (root-cause diagnosis & minimal fixes), `qa-engineer` (real E2E & `#[gpui_kit::test]` verification).
 
 ## Architecture & Performance Invariants
 
@@ -47,13 +47,23 @@ Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer
 - **Agent-config-agnostic integration:** `trm` must never modify user-global agent configuration files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`). Use read-only inspection, inline per-process settings (`--settings <json>`, `OPENCODE_CLI_CONFIG_CONTENT`), and passive screen heuristics only.
 - **Lean VT core + GPUI UI:** keep `alacritty_terminal` grid rendering lean (~8.33 ms / 120 FPS budget); custom UI lives in `gpui-component` panels using `cx.theme()` tokens and `IconName`.
 
+## UI Rules (`trm-ui`)
+
+Load the `ui-ux` skill before changing anything visible; it has the recipes and a panel template.
+
+- **Controls:** use `workbench/controls.rs` first, then a kit component, and a bare `div()` only for layout or when neither fits (say why). Never hand-make buttons, menus, tabs or text fields.
+- **Colors:** read `cx.theme()`. A color the kit has no token for is a named constant in `theme.rs`, with its pair added to the contrast test there. VT colors stay in `palette.rs`.
+- **Icons:** an `IconName` outside the kit's default set compiles but draws nothing until it is listed in `ExtraIcons` (`icons.rs`).
+- **Keyboard:** keys bubble from every panel to `TerminalView::on_key`, which types them into the shell. Every focusable surface needs `panel_root` or `keep_control_keys`, and a test proving that nothing leaks to the shell.
+- **Destructive actions:** ask with `confirm_card` inside the panel, not with `AlertDialog` (it takes Enter as "yes" even on Cancel).
+
 ## Engineering Criteria
 
 - **Language:** code, comments, docs and commits in English; reply to the user in Spanish.
 - **KISS, YAGNI & service layer:** keep views (`workbench/*.rs`, `main.rs`) and RPC dispatch (`serve.rs`) thin, delegating to focused services/adapters. Target cohesive modules under ~400–500 lines (known monoliths to split incrementally via `refactor`: `client.rs`, `main.rs`, `session.rs`, `agents.rs`, `centre.rs`, `storage.rs`, `serve.rs`, `cron_panel.rs`, `git.rs`, `projects_panel.rs`).
 - **Dependency-first:** reuse `std` and installed crates (`serde`, `postcard`, `thiserror`, `jiff`, `clap`, `rustix`, `rusqlite`, `alacritty_terminal`, `gpui-kit`) before writing custom helpers.
 - **Strict error handling:** workspace lints deny `unwrap_used` and `expect_used`. Propagate typed `thiserror` errors; no silent swallowing or suppressed clippy lints.
-- **Testing:** real behavioral/E2E tests (`openpty`, Unix socket, `trm-daemon connect`, drop guards, no bare `sleep` races); use `#[gpui::test]` for `trm-ui` logic/interactions.
+- **Testing:** real behavioral/E2E tests (`openpty`, Unix socket, `trm-daemon connect`, drop guards, no bare `sleep` races); use `#[gpui_kit::test]` inside `src/` for `trm-ui` logic/interactions (it is a binary crate, so `crates/trm-ui/tests/` cannot reach its code).
 - **Optional Rust architecture tools:** `cargo-bylaw` (boundary rules), `cargo-modules` (visibility leaks), `cargo-deny` (advisories/licenses/duplicates).
 
 ## Hard Rules & Stop Conditions
@@ -69,5 +79,7 @@ Subagents: `reviewer` (parallel read-only passes for `review`), `design-engineer
 
 - Never share `target/` between WSL `cargo` and Windows `cargo.exe`; always pass `--target-dir 'C:\cargo-target\trm'` (`CARGO_TARGET_DIR` is ignored without `WSLENV`).
 - From non-interactive WSL shells, invoke Windows `.exe` binaries with `</dev/null` so they do not hang on stdin.
+- While `trm-ui.exe` is open, `cargo.exe build` compiles but fails to replace it (`Acceso denegado`). Never kill the user's app: report it. `ui-restart.sh` closes that window and `dev-restart.sh` also restarts the daemon, so ask before running either.
+- `rustfmt` exists only on the Windows side (`rustfmt.exe`) and parts of the crate are not formatted with it: format the lines you change, not whole files.
 - Windows↔WSL2 `AF_UNIX` does not work (microsoft/WSL#5961); never attempt it.
 - Pin `gpui-kit = "=1.0.0"` and upgrade it as one unit (`gpui` is pre-1.0).

@@ -1,11 +1,11 @@
-**Mode:** Redesign (workbench panels & icon adoption).
+**Mode:** Redesign (`files_panel.rs`).
 
-**Direction:** monospace `Cascadia Mono` for terminal/IDs/paths with tight uppercase section labels; dark zinc surface ramp via `cx.theme()` with one blue focus accent; depth from 3–6% tonal steps and hairline `theme.border` lines; one primary action per panel.
+**Direction:** `Cascadia Mono` throughout, group labels with `section_heading`; dark zinc surfaces from `cx.theme()` with one blue accent for focus; depth from tonal steps and hairline `theme.border` lines; one primary action per panel.
 
-**Changed:** centralized theme overrides after `Theme::change(ThemeMode::Dark, None, cx)` in `crates/trm-ui/src/main.rs`; replaced `PanelEntry.icon: &'static str` with `gpui_kit::assets::IconName` in `crates/trm-ui/src/workbench/catalogue.rs`; migrated `projects_panel.rs` and `agents_panel.rs` off hardcoded hex constants and text-only buttons.
+**Changed:** `files_panel.rs` uses `panel_root`, `row_button` and `viewer_header`; `FileSymlink` added to `ExtraIcons` in `icons.rs`. Kept as `div()`: the preview lines, which are plain text with no control.
 
-**Contrast:** `TEXT_PRIMARY` on dark surface 13.8:1; `TEXT_MUTED` on sidebar 5.9:1; focus accent icon on surface 4.7:1.
+**Contrast:** text on panel 14.2:1; muted text on bar 5.4:1; control border on panel 3.4:1.
 
 **Verification:** `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'` passed, `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings` clean, `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` OK.
 
-**Rendered:** not verified visually in this session (headless WSL environment); launch with `./scripts/dev-restart.sh` on Windows to inspect icon sizing and focus rings.
+**Rendered:** seen in an isolated copy with its own daemon: list, narrow dock and preview. Not seen: the error state.

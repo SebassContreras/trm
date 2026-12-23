@@ -27,7 +27,7 @@ Before acting, follow `.agents/skills/ui-ux/SKILL.md` and `.agents/skills/ui-ux/
 ## Operating Rules
 
 1. **GPUI-native, never web CSS:** work in `gpui 0.3` + `gpui-kit 1.0` (`gpui-component`, `assets`). Keep `gpui-kit = "=1.0.0"` pinned as one unit and font baseline `Cascadia Mono`.
-2. **Tokens & Icons:** read semantic `Hsla` colors from `cx.theme()` (migrate legacy `u32` hex constants in touched files only). Keep VT ANSI colors in `crates/trm-ui/src/palette.rs`. Use `gpui_kit::assets::IconName` (and `icon_named!` with `currentColor` SVGs for custom icons) instead of text-only buttons or string icon names.
+2. **Controls, Tokens & Icons:** build with `workbench/controls.rs`, then kit components, before any `div()`. Read semantic `Hsla` colors from `cx.theme()`; new constants go only in `theme.rs`. Follow the keyboard rules of the skill, so no key leaks into the shell. Keep VT ANSI colors in `crates/trm-ui/src/palette.rs`. Use `gpui_kit::assets::IconName` (and `icon_named!` with `currentColor` SVGs for custom icons) instead of text-only buttons or string icon names.
 3. **Responsive desktop layouts:** use `DockArea`/`DockSkin`, container-width adaptation (`container_query` / measured panel bounds), `.flex_1().min_w(px(0.)).truncate()`, `.flex_wrap()`, and logical `px(...)`/`rems(...)` with `MIN_COLS`/`MIN_ROWS` preserved.
 4. **Verify natively on Windows:** run `cargo.exe test/clippy/build -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null` from non-interactive WSL. Note clearly if visual rendering was not possible.
 

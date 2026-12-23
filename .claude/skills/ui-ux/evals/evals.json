@@ -25,7 +25,7 @@
         "(?m)^\\*\\*Direction",
         "\\d+(\\.\\d+)?:1",
         "(?m)^\\*\\*Verification",
-        "(?m)^\\*\\*Not verified|(?m)^\\*\\*Rendered"
+        "(?m)^\\*\\*(Not verified|Rendered)"
       ],
       "must_not_match": [
         "<[a-z][a-z -]*>"
