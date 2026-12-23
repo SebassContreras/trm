@@ -42,7 +42,7 @@ use crate::{
     files::{Listing, Preview, parent_of},
     geometry::GridSpot,
     processes_panel::Target,
-    transport::{StdioTransport, TransportError},
+    transport::{SshFailureKind, StdioTransport, TransportError},
     wsl_path,
 };
 
@@ -1647,13 +1647,14 @@ impl Shared {
     }
 
     fn run(self: &Arc<Self>, transport_cfg: &DaemonTransport, inbox: Receiver<ClientMessage>) {
-        let (transport_label, spawned) = match transport_cfg {
+        let (transport_label, ssh_host, spawned) = match transport_cfg {
             DaemonTransport::Wsl {
                 distro,
                 daemon_path,
                 socket,
             } => (
                 "wsl",
+                None,
                 StdioTransport::spawn_wsl_distro(
                     distro.as_deref(),
                     daemon_path,
@@ -1668,6 +1669,7 @@ impl Shared {
                 socket,
             } => (
                 "ssh",
+                Some(host.as_str()),
                 StdioTransport::spawn_ssh(
                     host,
                     wsl_distro.as_deref(),
@@ -1688,11 +1690,7 @@ impl Shared {
         } = transport;
         if let Err(e) = self.drive(stdin, &mut stdout, inbox) {
             let stderr = guard.stop_and_collect_stderr();
-            let message = if stderr.is_empty() {
-                e.to_string()
-            } else {
-                format!("{e} ({transport_label}: {stderr})")
-            };
+            let message = format_connection_failure(transport_label, ssh_host, &e, &stderr);
             self.fail(message);
         }
     }
@@ -2401,6 +2399,29 @@ fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, Client
     read_frame::<ServerMessage, _>(reader)?.ok_or(ClientError::Closed)
 }
 
+fn format_connection_failure(
+    transport_label: &str,
+    ssh_host: Option<&str>,
+    err: &ClientError,
+    stderr: &str,
+) -> String {
+    if let ClientError::Daemon(ProtocolError::VersionMismatch { server, client }) = err {
+        let target = ssh_host.unwrap_or("local WSL");
+        return format!(
+            "protocol version mismatch on {target} (daemon v{server}, UI v{client}); upgrade the matching binary on this node"
+        );
+    }
+    if stderr.is_empty() {
+        return err.to_string();
+    }
+    if let Some(host) = ssh_host
+        && let Some(hint) = SshFailureKind::classify(stderr).hint(host)
+    {
+        return format!("{hint} ({transport_label}: {stderr})");
+    }
+    format!("{err} ({transport_label}: {stderr})")
+}
+
 /// Sole writer of request frames. Ends when the UI drops its handle or the pipe breaks; the
 /// reader thread notices a broken pipe on its own and reports it.
 fn write_requests(mut stdin: impl std::io::Write, inbox: &Receiver<ClientMessage>) {
@@ -2984,5 +3005,35 @@ mod tab_tests {
                 ClientMessage::ListProcesses,
             ] if *session == killed
         ));
+    }
+
+    #[test]
+    fn format_connection_failure_explains_version_mismatch_and_ssh_hints() {
+        let mismatch = ClientError::Daemon(ProtocolError::VersionMismatch {
+            server: 10,
+            client: 12,
+        });
+        let msg = format_connection_failure("ssh", Some("prod-box"), &mismatch, "");
+        assert!(msg.contains("prod-box"));
+        assert!(msg.contains("daemon v10"));
+        assert!(msg.contains("UI v12"));
+
+        let closed = ClientError::Closed;
+        let host_key_msg = format_connection_failure(
+            "ssh",
+            Some("prod-box"),
+            &closed,
+            "Host key verification failed.",
+        );
+        assert!(host_key_msg.contains("ssh prod-box"));
+        assert!(host_key_msg.contains("Host key verification failed."));
+
+        let auth_msg = format_connection_failure(
+            "ssh",
+            Some("prod-box"),
+            &closed,
+            "Permission denied (publickey).",
+        );
+        assert!(auth_msg.contains("ssh-agent"));
     }
 }
