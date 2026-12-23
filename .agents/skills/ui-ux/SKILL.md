@@ -70,7 +70,7 @@ Modules of `gpui_kit::component`:
      - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'`
    - Test interactions with `#[gpui_kit::test]` in a `mod tests` inside `src/` (binary crate: `crates/trm-ui/tests/` cannot reach its code). Section 7 of the reference lists the helpers. A new focusable surface needs a test that its keys do not reach the shell.
    - Check contrast on every foreground/background pair (>= 4.5:1 body text, >= 3:1 icons/control borders/large text) and add new pairs to the contrast test in `theme.rs`. Check keyboard navigation.
-   - Look at the rendered app in an isolated copy (section 7 of the reference), including menus, questions and the narrowest dock. Do not touch the user's window or daemon: ask before `./scripts/ui-restart.sh` or `./scripts/dev-restart.sh`. If you could not render it, say so explicitly.
+   - Look at the rendered app in an isolated copy (section 7 of the reference), including menus, questions and the narrowest dock. Do not touch the user's window or daemon: ask before `./scripts/dev-restart.sh`. If you could not render it, say so explicitly.
 7. **Report**, shaped like [evals/output.example.md](evals/output.example.md): mode, direction, files changed, contrast results, verification commands and whether the result was rendered.
 
 ## Look and feel (Precision Technical / Dev Tool)

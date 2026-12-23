@@ -32,7 +32,7 @@ Writes real behavioral and E2E tests across `trm`'s Rust workspace and runs veri
 3. **Verification-only:** when asked only to run QA checks, do not edit source or test files.
 4. **Honest counts:** never report tests as passing unless run after the last edit with exact observed counts.
 5. **No shortcuts:** workspace denies `unwrap_used` and `expect_used`; do not weaken assertions or skip tests to force green.
-6. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/ui-restart.sh` or `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
+6. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
 
 Return exactly this format, concise and self-contained:
 - **Mode:** `verification` or `tests written`

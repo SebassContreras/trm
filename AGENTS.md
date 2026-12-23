@@ -8,14 +8,12 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 - **Test (WSL/Linux crates):** `cargo test -p trm-proto -p trm-daemon -p trm-ctl`
 - **E2E (daemon + protocol + CLI):** `cargo test -p trm-daemon -p trm-ctl --test '*'` (single: `cargo test -p trm-daemon --test e2e_hello`)
 - **Lint (WSL/Linux crates):** `cargo clippy -p trm-proto -p trm-daemon -p trm-ctl --all-targets -- -D warnings`
-- **UI Check / Test / Clippy / Build / Run (Windows native):**
+- **UI Check / Test / Clippy (Windows native):**
   - `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings`
-  - `cargo.exe build -p trm-ui --target-dir 'C:\cargo-target\trm'` (`--release` for daily use)
-  - `cargo.exe run -p trm-ui --target-dir 'C:\cargo-target\trm'`
-- **Clean rebuild & relaunch (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release`, `--reset-db`)
-- **Rebuild & relaunch only the UI (daemon and shells keep running):** `./scripts/ui-restart.sh` (`--release`)
+- **Install, update or relaunch trm (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release` for daily use, `--ui` for only the UI, `--reset-db`)
+- **Binaries for a remote node:** `cargo build --release --locked --target x86_64-unknown-linux-musl -p trm-daemon -p trm-ctl` (static, so they do not depend on its glibc); copy `trm-daemon` and `trm` to the same folder there.
 - **Dependency hygiene (on-demand):** `cargo machete`
 - **Git hooks (once per clone):** `git config core.hooksPath .githooks`
 
@@ -82,7 +80,7 @@ Load the `ui-ux` skill before changing anything visible; it has the recipes and 
 - Never share `target/` between WSL `cargo` and Windows `cargo.exe`; always pass `--target-dir 'C:\cargo-target\trm'` (`CARGO_TARGET_DIR` is ignored without `WSLENV`).
 - If `cargo.exe` is not on the WSL `PATH`, call it as `/mnt/c/Users/*/.cargo/bin/cargo.exe`.
 - From non-interactive WSL shells, invoke Windows `.exe` binaries with `</dev/null` so they do not hang on stdin.
-- While `trm-ui.exe` is open, `cargo.exe build` compiles but fails to replace it (`Acceso denegado`). Never kill the user's app: report it. `ui-restart.sh` closes that window and `dev-restart.sh` also restarts the daemon, so ask before running either.
+- While `trm-ui.exe` is open, `cargo.exe build` compiles but fails to replace it (`Acceso denegado`). Never kill the user's app: report it. `dev-restart.sh` closes that window and, without `--ui`, also ends every open shell, so ask before running it.
 - `rustfmt` exists only on the Windows side (`rustfmt.exe`) and parts of the crate are not formatted with it: format the lines you change, not whole files.
 - Windows↔WSL2 `AF_UNIX` does not work (microsoft/WSL#5961); never attempt it.
 - Pin `gpui-kit = "=1.0.0"` and upgrade it as one unit (`gpui` is pre-1.0).

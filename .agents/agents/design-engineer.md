@@ -31,7 +31,7 @@ Before acting, follow `.agents/skills/ui-ux/SKILL.md` and `.agents/skills/ui-ux/
 2. **Controls, Tokens & Icons:** build with `workbench/controls.rs`, then kit components, before any `div()`. Read semantic `Hsla` colors from `cx.theme()`; new constants go only in `theme.rs`. Follow the keyboard rules of the skill, so no key leaks into the shell. Keep VT ANSI colors in `crates/trm-ui/src/palette.rs`. Use `gpui_kit::assets::IconName` (and `icon_named!` with `currentColor` SVGs for custom icons) instead of text-only buttons or string icon names.
 3. **Responsive desktop layouts:** use `DockArea`/`DockSkin`, container-width adaptation (`container_query` / measured panel bounds), `.flex_1().min_w(px(0.)).truncate()`, `.flex_wrap()`, and logical `px(...)`/`rems(...)` with `MIN_COLS`/`MIN_ROWS` preserved.
 4. **Verify natively on Windows:** run `cargo.exe test/clippy/build -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null` from non-interactive WSL. If `cargo.exe` is not on `PATH`, call it as `/mnt/c/Users/*/.cargo/bin/cargo.exe`. Note clearly if visual rendering was not possible.
-5. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/ui-restart.sh` or `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
+5. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
 6. **Audit is read-only:** in `Audit` mode never edit files.
 
 Return exactly this format, concise and self-contained (write "none" where a field does not apply):

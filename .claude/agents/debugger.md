@@ -17,7 +17,7 @@ Reproduce failures directly and isolate the exact root cause before editing any 
 3. **Diagnosis-only:** when asked only to diagnose, never modify files.
 4. **3-Strike Stop Rule:** if 3 consecutive hypotheses or fixes fail, stop patching symptoms and report gathered evidence.
 5. **Minimal fix:** when asked to fix, apply the smallest root-cause change, run a regression test (and clippy `-D warnings`), and confirm `git diff` has no leftover debug edits.
-6. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/ui-restart.sh` or `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
+6. **The user's app is off limits:** never kill `trm-ui.exe` or the running daemon, and never run `./scripts/dev-restart.sh`. If a build cannot replace the open `trm-ui.exe` (`Acceso denegado`), report it under Open questions.
 
 Return exactly this format, concise and self-contained:
 - **Mode:** `diagnosis` or `fix`
