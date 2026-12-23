@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
     },
     div,
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
@@ -27,6 +27,9 @@ use crate::{
     cron::{CronRunner, EFFORT_LEVELS, output_formats, permission_label, permission_options},
     schedule::{Repeat, ScheduleForm, describe},
 };
+
+/// Fewest and most rows the command or prompt field shows; past that it scrolls.
+const COMMAND_ROWS: (usize, usize) = (4, 14);
 
 /// Opens the form over the window. `panel` is told when the daemon's data changes, so the form
 /// refreshes with it.
@@ -231,7 +234,7 @@ impl JobForm {
     }
 
     /// The schedule to save, once every field is usable.
-    fn validate(&self) -> Result<Schedule, String> {
+    fn validate(&self, scope: CronScope) -> Result<Schedule, String> {
         if self.name.trim().is_empty() {
             return Err("Name is required.".to_owned());
         }
@@ -241,6 +244,8 @@ impl JobForm {
                 CronRunner::Agent(_) => "Prompt is required.".to_owned(),
             });
         }
+        // The form closes on saving, so what the daemon would reject must be caught here.
+        self.to_command().validate(self.effective_mode(scope))?;
         self.schedule.schedule()
     }
 }
@@ -256,7 +261,7 @@ struct CronForm {
     name: Entity<InputState>,
     amount: Entity<InputState>,
     time: Entity<InputState>,
-    command: Entity<InputState>,
+    command: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -270,7 +275,7 @@ impl CronForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = vec![cx.observe(panel, |_, _, cx| cx.notify())];
-        // Each text field writes what is typed straight into the job.
+        // Each one-line field writes what is typed straight into the job.
         let mut input = |placeholder: &'static str, text: fn(&mut JobForm) -> &mut String| {
             let value = text(&mut job).clone();
             let state = cx.new(|cx| {
@@ -296,7 +301,31 @@ impl CronForm {
         let name = input("Job name", |job| &mut job.name);
         let amount = input("5", |job| &mut job.schedule.amount);
         let time = input("09:00", |job| &mut job.schedule.time);
-        let command = input("", |job| &mut job.command);
+        let command = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .placeholder("Ctrl+Enter saves the job")
+                .auto_grow(COMMAND_ROWS.0, COMMAND_ROWS.1);
+            state.set_value(job.command.clone(), window, cx);
+            state
+        });
+        subscriptions.push(cx.subscribe_in(
+            &command,
+            window,
+            |this: &mut Self, state, event: &InputEvent, window, cx| match event {
+                // A plain Enter adds a line.
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => this.save(window, cx),
+                InputEvent::Change => {
+                    // Text pasted from Windows keeps its `\r`, which a shell takes as part of the
+                    // command.
+                    this.job.command = state.read(cx).value().replace("\r\n", "\n");
+                    this.job.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        ));
         let this = Self {
             scope,
             handle,
@@ -325,7 +354,7 @@ impl CronForm {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let schedule = match self.job.validate() {
+        let schedule = match self.job.validate(self.scope) {
             Ok(schedule) => schedule.to_string(),
             Err(error) => {
                 self.job.error = Some(error);
@@ -619,7 +648,7 @@ impl CronForm {
             section = section.child(note(warning, cx).text_color(cx.theme().danger));
         }
         section
-            .child(group("Prompt", Input::new(&self.command), cx))
+            .child(group("Prompt", self.command_field(), cx))
             .child(
                 note(job.preview_command(self.scope), cx)
                     .p(px(8.0))
@@ -628,15 +657,15 @@ impl CronForm {
             )
     }
 
+    fn command_field(&self) -> Div {
+        div()
+            .debug_selector(|| "cron-command".to_owned())
+            .child(Textarea::new(&self.command))
+    }
+
     fn shell_section(&self, cx: &Context<Self>) -> Div {
-        let section = column(12.0)
-            .child(group(
-                "Command",
-                div()
-                    .debug_selector(|| "cron-command".to_owned())
-                    .child(Input::new(&self.command)),
-                cx,
-            ))
+        let mut section = column(12.0)
+            .child(group("Command", self.command_field(), cx))
             .child(chips().child(self.chip(
                 "cron-sudo",
                 "Run with sudo",
@@ -644,6 +673,11 @@ impl CronForm {
                 cx,
                 |job| job.sudo = !job.sudo,
             )));
+        if self.job.sudo && self.job.command.trim().contains('\n') {
+            section = section.child(
+                note("sudo applies only to the first line.", cx).text_color(cx.theme().danger),
+            );
+        }
         if self.job.sudo && self.job.effective_mode(self.scope) == CronMode::Background {
             return section.child(
                 note(
@@ -748,19 +782,30 @@ impl Render for CronForm {
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
-    use gpui_kit::{Modifiers, TestAppContext, component::Root};
-    use trm_proto::ClientMessage;
+    use gpui_kit::{ClipboardItem, Modifiers, TestAppContext, VisualTestContext, component::Root};
+    use trm_proto::{ClientMessage, MAX_CRON_COMMAND_LEN};
 
     use super::*;
     use crate::client::TestDaemon;
 
-    #[gpui_kit::test]
-    fn a_weekly_job_is_picked_in_the_floating_form_and_created(cx: &mut TestAppContext) {
+    fn click(cx: &mut VisualTestContext, id: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(id);
+        assert!(bounds.is_some(), "{id} is not on screen");
+        if let Some(bounds) = bounds {
+            cx.simulate_click(bounds.center(), Modifiers::default());
+        }
+    }
+
+    /// The form for a new global job, with the keyboard on the name.
+    fn open_new_job<'a>(
+        daemon: &TestDaemon,
+        cx: &'a mut TestAppContext,
+    ) -> &'a mut VisualTestContext {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::install(cx);
         });
-        let daemon = TestDaemon::new();
         let handle = daemon.handle();
         let mut opened = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -776,6 +821,48 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        cx
+    }
+
+    #[gpui_kit::test]
+    fn a_command_keeps_its_lines_and_ctrl_enter_saves_it(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_new_job(&daemon, cx);
+        cx.simulate_input("report");
+        click(cx, "cron-command");
+        cx.simulate_input("cd app");
+        cx.simulate_keystrokes("enter");
+        cx.write_to_clipboard(ClipboardItem::new_string("make a\r\nmake b".to_owned()));
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        assert_eq!(daemon.next_request(), None);
+
+        // A command the daemon would reject does not close the form, which would lose it.
+        cx.write_to_clipboard(ClipboardItem::new_string("a".repeat(MAX_CRON_COMMAND_LEN)));
+        cx.simulate_keystrokes("ctrl-v ctrl-enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        assert_eq!(daemon.next_request(), None);
+
+        cx.simulate_keystrokes("ctrl-z ctrl-enter");
+        cx.run_until_parked();
+        let saved = daemon.next_request();
+        assert!(
+            matches!(
+                &saved,
+                Some(ClientMessage::CreateCronJob { command, .. })
+                    if *command == CronCommand::shell("cd app\nmake a\nmake b")
+            ),
+            "{saved:?}"
+        );
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_weekly_job_is_picked_in_the_floating_form_and_created(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_new_job(&daemon, cx);
 
         // The name has the keyboard. Enter reports what is missing and keeps the form open.
         cx.simulate_input("report");
@@ -784,14 +871,6 @@ mod tests {
         cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
         assert_eq!(daemon.next_request(), None);
 
-        let click = |cx: &mut gpui_kit::VisualTestContext, id: &'static str| {
-            cx.run_until_parked();
-            let bounds = cx.debug_bounds(id);
-            assert!(bounds.is_some(), "{id} is not on screen");
-            if let Some(bounds) = bounds {
-                cx.simulate_click(bounds.center(), Modifiers::default());
-            }
-        };
         click(cx, "cron-repeat-Weekly");
         click(cx, "cron-day-Thursday");
         click(cx, "cron-command");

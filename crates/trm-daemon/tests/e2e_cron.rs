@@ -15,7 +15,7 @@ use std::{
 use tempfile::TempDir;
 use trm_proto::{
     ClientMessage, CronCommand, CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus,
-    PROTOCOL_VERSION, ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
+    MAX_CRON_COMMAND_LEN, MAX_CRON_TYPED_LEN, PROTOCOL_VERSION, ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -286,6 +286,35 @@ fn jobs_fire_in_both_modes_while_no_client_is_connected() -> TestResult {
     let before = client.runs(None)?.len();
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(client.runs(None)?.len(), before, "disabled jobs fired");
+    Ok(())
+}
+
+/// Linux itself sets both limits, so only a real run shows that they are not too high.
+#[test]
+fn commands_of_the_longest_length_run_whole_in_both_modes() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let project = client.project("p", &daemon.root()?)?;
+    for (name, mode, limit) in [
+        ("bg", CronMode::Background, MAX_CRON_COMMAND_LEN),
+        ("pane", CronMode::PersistentPane, MAX_CRON_TYPED_LEN),
+    ] {
+        let marker = daemon.dir.path().join(name);
+        let end = format!("; echo whole > {}", marker.display());
+        let command = format!(": {}{end}", "a".repeat(limit - 2 - end.len()));
+        assert_eq!(command.len(), limit);
+        let job = client.created(project, name, "daily 03:00", &command, mode)?;
+        let started = client.call(&ClientMessage::RunCronJob { job: job.id })?;
+        assert!(
+            !matches!(started, ServerMessage::Error(_)),
+            "{name}: {started:?}"
+        );
+        eventually(&format!("the end of the {name} command"), || {
+            Ok(fs::read_to_string(&marker)
+                .is_ok_and(|text| text == "whole\n")
+                .then_some(()))
+        })?;
+    }
     Ok(())
 }
 

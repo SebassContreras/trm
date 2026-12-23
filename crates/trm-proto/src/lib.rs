@@ -47,8 +47,14 @@ pub const DEFAULT_TIMEZONE: &str = "Europe/Madrid";
 /// Most runs a `ListCronRuns` answer carries.
 pub const MAX_CRON_RUNS: u32 = 200;
 
-/// Longest rendered shell command or prompt a cron job may hold.
-pub const MAX_CRON_COMMAND_LEN: usize = 4096;
+/// Longest rendered command line of a cron job. Linux takes no single argument over 128 KiB
+/// (`MAX_ARG_STRLEN`, final NUL included) and a background job travels in one, after a short
+/// prefix of the daemon that the 64 bytes leave room for.
+pub const MAX_CRON_COMMAND_LEN: usize = 128 * 1024 - 64;
+
+/// Longest shell command line typed into a pane. A Linux terminal holds 4096 bytes, the final
+/// newline included, until the shell reads them, and drops the rest.
+pub const MAX_CRON_TYPED_LEN: usize = 4095;
 
 /// Maximum byte size of a persisted workbench layout JSON document.
 pub const MAX_WORKBENCH_LAYOUT_BYTES: usize = 256 * 1024;
@@ -231,7 +237,8 @@ impl CronCommand {
     }
 
     /// Validates that the command/prompt is non-empty, contains no NUL bytes, and fits within
-    /// [`MAX_CRON_COMMAND_LEN`], and that `mode` supports every option it carries.
+    /// [`MAX_CRON_COMMAND_LEN`] (or [`MAX_CRON_TYPED_LEN`] if it is typed into a pane), and that
+    /// `mode` supports every option it carries.
     pub fn validate(&self, mode: CronMode) -> Result<(), String> {
         let check_field = |s: &str| {
             if s.contains('\0') {
@@ -240,12 +247,15 @@ impl CronCommand {
                 Ok(())
             }
         };
-        match self {
+        let limit = match self {
             Self::Shell { command, .. } => {
                 check_field(command)?;
-                let trimmed = command.trim();
-                if trimmed.is_empty() || trimmed.len() > MAX_CRON_COMMAND_LEN {
-                    return Err("cron command must be non-empty and within length limit".to_owned());
+                if command.trim().is_empty() {
+                    return Err("cron command must be non-empty".to_owned());
+                }
+                match mode {
+                    CronMode::Background => MAX_CRON_COMMAND_LEN,
+                    CronMode::PersistentPane => MAX_CRON_TYPED_LEN,
                 }
             }
             Self::Agent(spec) => {
@@ -273,10 +283,14 @@ impl CronCommand {
                         "opencode takes a model or plan mode only in background jobs".to_owned(),
                     );
                 }
-                if self.to_shell_line(CronMode::Background).len() > MAX_CRON_COMMAND_LEN {
-                    return Err("rendered agent command exceeds length limit".to_owned());
-                }
+                MAX_CRON_COMMAND_LEN
             }
+        };
+        let len = self.to_shell_line(mode).len();
+        if len > limit {
+            return Err(format!(
+                "the command line takes {len} bytes and the limit is {limit}"
+            ));
         }
         Ok(())
     }
@@ -2267,6 +2281,26 @@ mod tests {
             Some(msg)
         );
         Ok(())
+    }
+
+    #[test]
+    fn cron_command_length_is_limited_by_how_it_is_launched() {
+        let shell = |len| CronCommand::shell("a".repeat(len));
+        let (background, pane) = (CronMode::Background, CronMode::PersistentPane);
+        assert!(shell(MAX_CRON_COMMAND_LEN).validate(background).is_ok());
+        assert!(shell(MAX_CRON_COMMAND_LEN + 1).validate(background).is_err());
+        assert!(shell(MAX_CRON_TYPED_LEN).validate(pane).is_ok());
+        assert!(shell(MAX_CRON_TYPED_LEN + 1).validate(pane).is_err());
+
+        // An agent gets its prompt as an argument in both modes; its options count too.
+        let agent = |len| {
+            let spec = AgentCronCommand::new(AgentKind::Claude, "a".repeat(len));
+            CronCommand::Agent(Box::new(spec))
+        };
+        for mode in [background, pane] {
+            assert!(agent(100_000).validate(mode).is_ok());
+            assert!(agent(MAX_CRON_COMMAND_LEN).validate(mode).is_err());
+        }
     }
 
     #[test]
