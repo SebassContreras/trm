@@ -6,8 +6,9 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use alacritty_terminal::selection::SelectionType;
 use gpui_kit::{
     App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size, Subscription, Window,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size,
+    Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
@@ -37,7 +38,7 @@ use super::{
 use crate::{
     Drag, FONT_FAMILY, LINE_HEIGHT, MIN_COLS, MIN_ROWS, PANE_BORDER, PANE_HEADER_HEIGHT,
     PANE_PADDING, TAB_BAR_HEIGHT, absolute_box,
-    client::{Handle, ScrollModifiers, Status},
+    client::{Handle, MouseModifiers, MouseStep, Status},
     geometry::{
         self, Direction, DividerPlace, GridSpot, PanePlace, PinMetrics, Rect, grid_spot,
         neighbor, ratio_for, with_ratio,
@@ -129,12 +130,29 @@ struct TabRename {
     _title_events: Subscription,
 }
 
+fn mouse_modifiers(modifiers: Modifiers) -> MouseModifiers {
+    MouseModifiers {
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        control: modifiers.control,
+    }
+}
+
+/// A left-button drag that started inside a pane.
+#[derive(Clone, Copy)]
+enum PaneDrag {
+    /// Selects text in our own copy of the screen.
+    Select(SessionId),
+    /// Belongs to the program in the pane, which tracks the mouse. `at` is the last place told.
+    Report { pane: SessionId, at: GridSpot },
+}
+
 pub struct CentrePanel {
     handle: Handle,
     focus: FocusHandle,
     cell_width: Pixels,
     drag: Option<Drag>,
-    selecting: Option<SessionId>,
+    pane_drag: Option<PaneDrag>,
     renaming_tab: Option<TabRename>,
     placed_panes: Vec<PanePlace>,
     placed_dividers: Vec<DividerPlace>,
@@ -146,7 +164,7 @@ impl CentrePanel {
     pub fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
         self.drag = None;
-        self.selecting = None;
+        self.pane_drag = None;
         self.renaming_tab = None;
         self.placed_panes.clear();
         self.placed_dividers.clear();
@@ -159,7 +177,7 @@ impl CentrePanel {
             focus,
             cell_width,
             drag: None,
-            selecting: None,
+            pane_drag: None,
             renaming_tab: None,
             placed_panes: Vec::new(),
             placed_dividers: Vec::new(),
@@ -184,6 +202,23 @@ impl CentrePanel {
         let clamp =
             |value: f32, min: u16| (value.max(0.0) as u16).clamp(min, MAX_TERMINAL_DIMENSION);
         (clamp(cols, MIN_COLS), clamp(rows, MIN_ROWS))
+    }
+
+    /// Where the first character of `pane` starts in the window.
+    #[cfg(test)]
+    pub fn text_origin(&self, pane: SessionId) -> Option<Point<Pixels>> {
+        let rect = self.placed_panes.iter().find(|p| p.id == pane)?.rect;
+        let inset = px(PANE_BORDER + PANE_PADDING);
+        let offset = Point::new(
+            px(rect.x) + inset,
+            px(rect.y + PANE_HEADER_HEIGHT) + inset,
+        );
+        Some(self.pane_area_bounds.get().origin + offset)
+    }
+
+    #[cfg(test)]
+    pub fn cell_width(&self) -> Pixels {
+        self.cell_width
     }
 
     /// The character of `pane` under a window position.
@@ -261,35 +296,76 @@ impl CentrePanel {
         keep_control_keys(&self.focus, window, cx);
     }
 
-    /// A click starts a selection: by character, by word (double) or by line (triple).
+    /// Whether a window position is on the header of `pane`, above its text.
+    fn on_header(&self, pane: SessionId, position: Point<Pixels>) -> bool {
+        let top = f32::from(position.y - self.pane_area_bounds.get().origin.y);
+        self.placed_panes
+            .iter()
+            .any(|p| p.id == pane && top < p.rect.y + PANE_BORDER + PANE_HEADER_HEIGHT)
+    }
+
+    /// A click starts a selection: by character, by word (double) or by line (triple). A program
+    /// that tracks the mouse gets the click instead, because only it can keep a selection while
+    /// it scrolls its own text. Shift selects here anyway, as in other terminals.
     fn on_pane_press(&mut self, pane: SessionId, event: &MouseDownEvent) {
         self.handle.focus(pane);
         if let Some(spot) = self.spot(pane, event.position) {
+            if self.handle.tracks_mouse(pane) && !event.modifiers.shift {
+                if !self.on_header(pane, event.position) {
+                    self.handle.clear_selection(pane);
+                    let modifiers = mouse_modifiers(event.modifiers);
+                    self.handle
+                        .report_mouse(pane, MouseStep::Press, spot, modifiers);
+                    self.pane_drag = Some(PaneDrag::Report { pane, at: spot });
+                }
+                return;
+            }
             let kind = match event.click_count {
                 0 | 1 => SelectionType::Simple,
                 2 => SelectionType::Semantic,
                 _ => SelectionType::Lines,
             };
             self.handle.start_selection(pane, kind, spot);
-            self.selecting = Some(pane);
+            self.pane_drag = Some(PaneDrag::Select(pane));
         }
     }
 
     pub fn on_select_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(pane) = self.selecting else { return };
+        let Some(drag) = self.pane_drag else { return };
         if event.pressed_button != Some(MouseButton::Left) {
             return self.end_selection(cx);
         }
-        if let Some(spot) = self.spot(pane, event.position) {
-            self.handle.extend_selection(pane, spot);
+        match drag {
+            PaneDrag::Select(pane) => {
+                if let Some(spot) = self.spot(pane, event.position) {
+                    self.handle.extend_selection(pane, spot);
+                }
+            }
+            PaneDrag::Report { pane, at } => {
+                if let Some(spot) = self.spot(pane, event.position)
+                    && (spot.col, spot.row) != (at.col, at.row)
+                {
+                    let modifiers = mouse_modifiers(event.modifiers);
+                    self.handle
+                        .report_mouse(pane, MouseStep::Drag, spot, modifiers);
+                    self.pane_drag = Some(PaneDrag::Report { pane, at: spot });
+                }
+            }
         }
     }
 
     pub fn end_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = self.selecting.take()
-            && let Some(text) = self.handle.finish_selection(pane)
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        match self.pane_drag.take() {
+            Some(PaneDrag::Select(pane)) => {
+                if let Some(text) = self.handle.finish_selection(pane) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Some(PaneDrag::Report { pane, at }) => {
+                self.handle
+                    .report_mouse(pane, MouseStep::Release, at, MouseModifiers::default());
+            }
+            None => {}
         }
     }
 
@@ -309,11 +385,7 @@ impl CentrePanel {
             return;
         }
         let spot = self.spot(pane, event.position);
-        let modifiers = ScrollModifiers {
-            shift: event.modifiers.shift,
-            alt: event.modifiers.alt,
-            control: event.modifiers.control,
-        };
+        let modifiers = mouse_modifiers(event.modifiers);
         self.handle.scroll_pane(pane, whole, spot, modifiers);
         cx.notify();
     }

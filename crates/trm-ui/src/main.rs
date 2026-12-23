@@ -41,7 +41,7 @@ use closing::CloseTarget;
 use commands::{Entry, Prompt, items, project_name};
 use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
-    Anchor, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _,
+    Anchor, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _,
     FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint, Render, SharedString,
     Size, StrikethroughStyle, Subscription, Task, TaskExt as _, TextAlign, TextRun,
@@ -245,7 +245,12 @@ impl TerminalView {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let dirty = handle.wait_dirty().await;
-                let updated = this.update(cx, |view, cx| view.apply_dirty(dirty, cx));
+                let updated = this.update(cx, |view, cx| {
+                    if let Some(text) = handle.take_copied() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    view.apply_dirty(dirty, cx);
+                });
                 if updated.is_err() {
                     break;
                 }
@@ -260,6 +265,8 @@ impl TerminalView {
             "switch active daemon id={} name={daemon_name:?}",
             self.daemons.active_id()
         ));
+        // What its programs copied while another daemon was shown is out of date.
+        let _ = handle.take_copied();
         self._watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
         self.workbench.set_handle(handle.clone(), cx);
         self.workbench.cron_global.update(cx, |panel, cx| {
@@ -1628,7 +1635,8 @@ fn blend(foreground: Rgb, background: Rgb, coverage: u8) -> Rgb {
 #[cfg(test)]
 mod gpui_tests {
     use gpui_kit::{
-        ClipboardItem, ElementId, Entity, TestAppContext, VisualTestContext, component::Root,
+        ElementId, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+        component::Root,
         test::TestWindowExt as _,
     };
     use trm_proto::{ClientMessage, Layout, PaneInfo, ServerMessage, SessionId, TabInfo};
@@ -1692,6 +1700,70 @@ mod gpui_tests {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[gpui_kit::test]
+    fn a_program_that_tracks_the_mouse_keeps_its_selection_while_scrolling(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let pane = SessionId(1);
+        cx.update(|window, cx| window.render_frame(cx));
+        let origin = cx.update(|_, cx| view.read(cx).workbench.centre.read(cx).text_origin(pane));
+        let Some(origin) = origin else {
+            panic!("the pane is not shown");
+        };
+        let cell_width = cx.update(|_, cx| view.read(cx).workbench.centre.read(cx).cell_width());
+        let at = |col: f32, row: f32| {
+            GpuiPoint::new(
+                origin.x + cell_width * (col + 0.25),
+                origin.y + px(LINE_HEIGHT * (row + 0.5)),
+            )
+        };
+        let clipboard = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+        let none = Modifiers::default();
+        let left = MouseButton::Left;
+
+        daemon.print(pane, b"\x1b[?1049h\x1b[?1002h\x1b[?1006hhello");
+        cx.run_until_parked();
+        typed_into_shell(&daemon);
+
+        // The wheel turns in the middle of the drag, and the program is told everything.
+        cx.simulate_mouse_down(at(2.0, 1.0), left, none);
+        cx.simulate_mouse_move(at(4.0, 3.0), left, none);
+        cx.simulate_mouse_move(at(4.1, 3.0), left, none);
+        cx.simulate_event(ScrollEvent {
+            position: at(4.0, 3.0),
+            delta: ScrollDelta::Lines(GpuiPoint::new(0.0, 1.0)),
+            ..Default::default()
+        });
+        cx.simulate_mouse_move(at(5.0, 3.0), left, none);
+        cx.simulate_mouse_up(at(5.0, 3.0), left, none);
+        assert_eq!(
+            typed_into_shell(&daemon),
+            "\x1b[<0;3;2M\x1b[<32;5;4M\x1b[<64;5;4M\x1b[<32;6;4M\x1b[<0;6;4m"
+        );
+        assert_eq!(clipboard(cx), None);
+
+        // It then copies the text itself.
+        daemon.print(pane, b"\x1b]52;c;aG9sYQ==\x07");
+        cx.run_until_parked();
+        assert_eq!(clipboard(cx).as_deref(), Some("hola"));
+
+        // The header is ours, not the program's.
+        cx.simulate_mouse_down(origin - GpuiPoint::new(px(-4.0), px(12.0)), left, none);
+        cx.simulate_mouse_up(origin - GpuiPoint::new(px(-4.0), px(12.0)), left, none);
+        assert_eq!(typed_into_shell(&daemon), "");
+
+        // Shift selects in the pane without telling the program.
+        cx.simulate_mouse_down(at(0.0, 0.0), left, Modifiers::shift());
+        cx.simulate_mouse_move(at(4.0, 0.0), left, Modifiers::shift());
+        cx.simulate_mouse_up(at(4.0, 0.0), left, Modifiers::shift());
+        assert_eq!(typed_into_shell(&daemon), "");
+        assert_eq!(clipboard(cx).as_deref(), Some("hell"));
     }
 
     #[gpui_kit::test]

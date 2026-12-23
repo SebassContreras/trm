@@ -24,7 +24,7 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Point, Side},
     selection::{Selection, SelectionType},
-    term::{Config, Term, TermMode, viewport_to_point},
+    term::{ClipboardType, Config, Term, TermMode, viewport_to_point},
     vte::ansi::Processor,
 };
 use trm_proto::{
@@ -69,12 +69,20 @@ pub enum Status {
 }
 
 /// Terminal replies are the daemon's job. If this parser answered cursor-position or
-/// device-attribute queries too, the shell would receive every reply twice. All other
-/// events (title, bell, clipboard) are not handled yet.
-pub struct Silent;
+/// device-attribute queries too, the shell would receive every reply twice. Only text the
+/// program copies (OSC 52) is kept; reading the clipboard is never answered, and other events
+/// (title, bell) are not handled yet.
+#[derive(Clone, Default)]
+pub struct PaneEvents {
+    copied: Arc<Mutex<Option<String>>>,
+}
 
-impl EventListener for Silent {
-    fn send_event(&self, _event: Event) {}
+impl EventListener for PaneEvents {
+    fn send_event(&self, event: Event) {
+        if let Event::ClipboardStore(ClipboardType::Clipboard, text) = event {
+            *lock(&self.copied) = Some(text);
+        }
+    }
 }
 
 struct GridSize {
@@ -108,25 +116,47 @@ impl GridSpot {
     }
 }
 
-/// Modifier keys relevant to terminal mouse-wheel and alternate-scroll encoding.
+/// Modifier keys relevant to terminal mouse and alternate-scroll encoding.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ScrollModifiers {
+pub struct MouseModifiers {
     pub shift: bool,
     pub alt: bool,
     pub control: bool,
 }
 
-fn encode_mouse_wheel(
+impl MouseModifiers {
+    fn bits(self) -> u8 {
+        (if self.shift { 4 } else { 0 })
+            | (if self.alt { 8 } else { 0 })
+            | (if self.control { 16 } else { 0 })
+    }
+}
+
+/// A step of a left-button drag, as reported to a program that tracks the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseStep {
+    Press,
+    Drag,
+    Release,
+}
+
+fn encode_mouse(
     out: &mut Vec<u8>,
     mode: TermMode,
     button: u8,
+    released: bool,
     col: usize,
     row: usize,
 ) {
     if mode.contains(TermMode::SGR_MOUSE) {
         use std::io::Write as _;
-        let _ = write!(out, "\x1b[<{button};{col};{row}M");
-    } else if mode.contains(TermMode::UTF8_MOUSE) {
+        let end = if released { 'm' } else { 'M' };
+        let _ = write!(out, "\x1b[<{button};{col};{row}{end}");
+        return;
+    }
+    // Older encodings do not say which button was released.
+    let button = if released { button | 3 } else { button };
+    if mode.contains(TermMode::UTF8_MOUSE) {
         out.extend_from_slice(b"\x1b[M");
         let mut buf = [0u8; 4];
         for val in [32 + usize::from(button), 32 + col, 32 + row] {
@@ -148,7 +178,8 @@ fn encode_mouse_wheel(
 
 pub struct PaneView {
     pub info: PaneInfo,
-    pub term: Term<Silent>,
+    pub term: Term<PaneEvents>,
+    events: PaneEvents,
     pub cols: u16,
     pub rows: u16,
     /// The daemon has been asked to attach us, so resizes are accepted.
@@ -162,6 +193,7 @@ impl PaneView {
     }
 
     fn new(info: PaneInfo, cols: u16, rows: u16) -> Self {
+        let events = PaneEvents::default();
         let term = Term::new(
             Config {
                 kitty_keyboard: true,
@@ -171,11 +203,12 @@ impl PaneView {
                 cols: usize::from(cols),
                 rows: usize::from(rows),
             },
-            Silent,
+            events.clone(),
         );
         Self {
             info,
             term,
+            events,
             cols,
             rows,
             ready: false,
@@ -807,7 +840,7 @@ impl Handle {
         session: SessionId,
         delta_lines: i32,
         spot: Option<GridSpot>,
-        modifiers: ScrollModifiers,
+        modifiers: MouseModifiers,
     ) {
         if delta_lines == 0 {
             return;
@@ -830,13 +863,10 @@ impl Handle {
                 let row = spot
                     .map_or(1, |s| s.row.saturating_add(1))
                     .min(usize::from(pane.rows).max(1));
-                let mod_bits = (if modifiers.shift { 4 } else { 0 })
-                    | (if modifiers.alt { 8 } else { 0 })
-                    | (if modifiers.control { 16 } else { 0 });
-                let button = (if delta_lines > 0 { 64 } else { 65 }) | mod_bits;
+                let button = (if delta_lines > 0 { 64 } else { 65 }) | modifiers.bits();
                 let mut out = Vec::new();
                 for _ in 0..count {
-                    encode_mouse_wheel(&mut out, *mode, button, col, row);
+                    encode_mouse(&mut out, *mode, button, false, col, row);
                 }
                 if !out.is_empty() {
                     pty_bytes = Some(out);
@@ -867,6 +897,61 @@ impl Handle {
         } else if scrolled_local {
             self.shared.touch(DirtyFlags::TERMINAL);
         }
+    }
+
+    /// Whether the program in a pane handles the mouse itself, selecting text included.
+    pub fn tracks_mouse(&self, session: SessionId) -> bool {
+        self.read(|m| {
+            m.panes
+                .get(&session)
+                .is_some_and(|pane| pane.term.mode().intersects(TermMode::MOUSE_MODE))
+        })
+    }
+
+    /// Reports a left-button step to the program in a pane, if it asked for that kind of event.
+    pub fn report_mouse(
+        &self,
+        session: SessionId,
+        step: MouseStep,
+        spot: GridSpot,
+        modifiers: MouseModifiers,
+    ) {
+        let mut data = Vec::new();
+        {
+            let model = lock(&self.shared.model);
+            let Some(pane) = model.panes.get(&session) else {
+                return;
+            };
+            let mode = *pane.term.mode();
+            let wanted = match step {
+                MouseStep::Press | MouseStep::Release => TermMode::MOUSE_MODE,
+                MouseStep::Drag => TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
+            };
+            if !mode.intersects(wanted) {
+                return;
+            }
+            let button = (if step == MouseStep::Drag { 32 } else { 0 }) | modifiers.bits();
+            let released = step == MouseStep::Release;
+            encode_mouse(&mut data, mode, button, released, spot.col + 1, spot.row + 1);
+        }
+        if !data.is_empty() {
+            self.shared.post(ClientMessage::PtyInput { session, data });
+        }
+    }
+
+    /// Text the program in the focused pane has copied since the last call. What other panes
+    /// copy is dropped, so a program in the background cannot replace the clipboard.
+    pub fn take_copied(&self) -> Option<String> {
+        self.read(|m| {
+            let mut focused = None;
+            for (id, pane) in &m.panes {
+                let copied = lock(&pane.events.copied).take();
+                if m.focused == Some(*id) {
+                    focused = copied;
+                }
+            }
+            focused.filter(|text| !text.is_empty())
+        })
     }
 
     /// Jumps a pane's viewport back to the live bottom (`display_offset == 0`).
@@ -2570,6 +2655,20 @@ impl TestDaemon {
     pub fn answer(&self, message: ServerMessage) {
         self.shared.handle(&mut Sync::default(), message);
     }
+
+    /// Shows `data` in a pane as if its program had written it.
+    pub fn print(&self, session: SessionId, data: &[u8]) {
+        let mut sync = Sync::default();
+        sync.processors.entry(session).or_default();
+        let data = data.to_vec();
+        let message = ServerMessage::PtyOutput {
+            session,
+            seq: 1,
+            data,
+        };
+        let dirty = self.shared.handle(&mut sync, message);
+        self.shared.touch(dirty);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -2857,7 +2956,7 @@ mod tab_tests {
             }),
         };
 
-        handle.scroll_pane(id, 3, None, ScrollModifiers::default());
+        handle.scroll_pane(id, 3, None, MouseModifiers::default());
         assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 3);
 
         // Selecting row 0 while scrolled up by 3 hits scrollback line 04 (30 lines + trailing newline -> top was 07).
@@ -2929,7 +3028,7 @@ mod tab_tests {
             row: 2,
             right_half: false,
         });
-        handle.scroll_pane(id, 2, at, ScrollModifiers::default());
+        handle.scroll_pane(id, 2, at, MouseModifiers::default());
         assert_eq!(handle.read(|m| m.panes[&id].term.grid().display_offset()), 0);
         assert!(matches!(
             inbox.try_recv(),
@@ -2942,7 +3041,7 @@ mod tab_tests {
             id,
             2,
             at,
-            ScrollModifiers {
+            MouseModifiers {
                 shift: true,
                 ..Default::default()
             },
@@ -2959,11 +3058,74 @@ mod tab_tests {
                 processor.advance(&mut pane.term, b"\x1b[?1000l\x1b[?1049h\x1b[?1007h");
             }
         }
-        handle.scroll_pane(id, -1, None, ScrollModifiers::default());
+        handle.scroll_pane(id, -1, None, MouseModifiers::default());
         assert!(matches!(
             inbox.try_recv(),
             Ok(ClientMessage::PtyInput { session, data }) if session == id && data == b"\x1b[B"
         ));
+    }
+
+    #[test]
+    fn mouse_steps_reach_a_program_that_tracks_the_mouse() {
+        let handle = Handle::disconnected_for_test();
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        *lock(&handle.shared.requests) = Some(requests);
+        *lock(&handle.shared.model) = model(1);
+        let id = SessionId(10);
+        let feed = |bytes: &[u8]| {
+            if let Some(pane) = lock(&handle.shared.model).panes.get_mut(&id) {
+                let mut processor: Processor = Processor::default();
+                processor.advance(&mut pane.term, bytes);
+            }
+        };
+        let send = |step| {
+            let spot = GridSpot {
+                col: 4,
+                row: 2,
+                right_half: false,
+            };
+            handle.report_mouse(id, step, spot, MouseModifiers::default());
+            match inbox.try_recv() {
+                Ok(ClientMessage::PtyInput { data, .. }) => data,
+                _ => Vec::new(),
+            }
+        };
+
+        assert!(!handle.tracks_mouse(id));
+        assert_eq!(send(MouseStep::Press), b"");
+
+        // Clicks only: the program did not ask for the drag.
+        feed(b"\x1b[?1000h");
+        assert!(handle.tracks_mouse(id));
+        assert_eq!(send(MouseStep::Press), b"\x1b[M %#");
+        assert_eq!(send(MouseStep::Drag), b"");
+        assert_eq!(send(MouseStep::Release), b"\x1b[M#%#");
+
+        feed(b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(send(MouseStep::Press), b"\x1b[<0;5;3M");
+        assert_eq!(send(MouseStep::Drag), b"\x1b[<32;5;3M");
+        assert_eq!(send(MouseStep::Release), b"\x1b[<0;5;3m");
+    }
+
+    #[test]
+    fn only_the_focused_pane_can_copy_to_the_clipboard() {
+        let handle = Handle::disconnected_for_test();
+        *lock(&handle.shared.model) = model(1);
+        let copy = |id| {
+            if let Some(pane) = lock(&handle.shared.model).panes.get_mut(&SessionId(id)) {
+                let mut processor: Processor = Processor::default();
+                processor.advance(&mut pane.term, b"\x1b]52;c;aG9sYQ==\x07");
+            }
+        };
+        lock(&handle.shared.model).focused = Some(SessionId(10));
+        copy(10);
+        assert_eq!(handle.take_copied().as_deref(), Some("hola"));
+        assert_eq!(handle.take_copied(), None, "it is copied once");
+
+        copy(20);
+        assert_eq!(handle.take_copied(), None);
+        lock(&handle.shared.model).focused = Some(SessionId(20));
+        assert_eq!(handle.take_copied(), None, "focusing later does not copy it");
     }
 
     #[test]
