@@ -1,12 +1,18 @@
-//! What the user is told before a tab with running programs is closed.
+//! What the user is told before a tab or pane with running programs is closed.
 //! Pure on purpose, so it is covered by unit tests; drawing lives in `main.rs`.
 
-use trm_proto::TabId;
+use trm_proto::{SessionId, TabId};
 
-/// A tab the user asked to close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTarget {
+    Tab(TabId),
+    Pane(SessionId),
+}
+
+/// A tab or pane the user asked to close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Closing {
-    pub tab: TabId,
+    pub target: CloseTarget,
     /// What closing it would end, once the daemon has said and if there is anything to
     /// confirm.
     pub losses: Option<String>,

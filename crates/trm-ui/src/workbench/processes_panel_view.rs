@@ -49,6 +49,11 @@ impl ProcessesPanel {
 impl ToolPanel for ProcessesPanel {
     fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
+        // Ids are per daemon: a selection kept from another one would end the wrong processes.
+        self.state = ProcessesState {
+            oldest_first: self.state.oldest_first,
+            ..ProcessesState::default()
+        };
     }
 }
 

@@ -1,6 +1,9 @@
 //! trm-ui: a native window showing the live workspace of `trm-daemon` (running in WSL):
 //! tabs, split panes and one shell per pane.
 
+// A release build opened from a shortcut must not bring a console window with it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod blocks;
 mod changes;
 mod client;
@@ -34,6 +37,7 @@ use alacritty_terminal::{
     vte::ansi::Rgb,
 };
 use client::{DirtyFlags, Handle, Model, PaneView, Status};
+use closing::CloseTarget;
 use commands::{Entry, Prompt, items, project_name};
 use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
@@ -354,7 +358,6 @@ impl TerminalView {
         // directly to the shell when the terminal owns focus and no overlay/menu is open.
         let own_window = window.window_handle();
         let view = cx.entity();
-        let tab_handle = handle.clone();
         let tab_focus = focus.clone();
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != own_window {
@@ -387,8 +390,10 @@ impl TerminalView {
             if !(palette_open || tab_focus.is_focused(window) || centre_focus.is_focused(window)) {
                 return;
             }
+            // The user may have switched to another daemon since the window opened.
+            let handle = view.read(cx).handle.clone();
             // So does the question before closing a tab, which no shortcut may skip.
-            if tab_handle.read(asks_to_close) {
+            if handle.read(asks_to_close) {
                 return;
             }
             if let Some(action) = bound.filter(|a| !palette_open || *a == Action::Palette) {
@@ -409,7 +414,7 @@ impl TerminalView {
                     alt: modifiers.alt,
                     shift: modifiers.shift,
                 };
-                let target = tab_handle.read(|m| {
+                let target = handle.read(|m| {
                     let id = m.focused?;
                     let mode = m.panes.get(&id)?.term.mode();
                     let app_cursor = mode.contains(TermMode::APP_CURSOR);
@@ -419,8 +424,8 @@ impl TerminalView {
                 if let Some((session, app_cursor, kitty_keyboard)) = target
                     && let Some(bytes) = key_bytes(&key, app_cursor, kitty_keyboard)
                 {
-                    tab_handle.clear_selection(session);
-                    tab_handle.send_input(session, bytes);
+                    handle.clear_selection(session);
+                    handle.send_input(session, bytes);
                     cx.stop_propagation();
                 }
             }
@@ -1001,16 +1006,21 @@ impl TerminalView {
             )
     }
 
-    /// The question before closing a tab where something is running. The model asks it, so it
+    /// The question before closing a tab or pane where something is running. The model asks it, so it
     /// is not a kit dialog, which the view would have to open and close in step with the model.
     fn render_closing_question(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let asked = self.handle.read(|m| {
             let closing = m.closing.as_ref()?;
-            let title = m.tabs.iter().find(|t| t.id == closing.tab)?.title.clone();
-            Some((title, closing.losses.clone()?))
+            let (what, name) = match closing.target {
+                CloseTarget::Tab(tab) => {
+                    ("tab", &m.tabs.iter().find(|t| t.id == tab)?.title)
+                }
+                CloseTarget::Pane(session) => ("pane", &m.panes.get(&session)?.info.name),
+            };
+            Some((what, name.clone(), closing.losses.clone()?))
         });
         let has_keyboard = self.question_focus.contains_focused(window, cx);
-        let Some((title, losses)) = asked else {
+        let Some((what, name, losses)) = asked else {
             if has_keyboard {
                 self.focus_terminal(window, cx);
             }
@@ -1020,7 +1030,7 @@ impl TerminalView {
             self.question_focus.focus(window, cx);
         }
         let theme = cx.theme();
-        let button = |id: &'static str, label: &'static str, close: bool| {
+        let button = |id: &'static str, label: String, close: bool| {
             text_button(id, label).on_click(cx.listener(move |this, _, _, cx| {
                 this.handle.answer_closing(close);
                 cx.notify();
@@ -1030,7 +1040,7 @@ impl TerminalView {
             .p(px(16.0))
             .gap(px(12.0))
             .text_sm()
-            .child(format!("Close the tab \u{201c}{title}\u{201d}?"))
+            .child(format!("Close the {what} \u{201c}{name}\u{201d}?"))
             .child(
                 div()
                     .text_color(theme.muted_foreground)
@@ -1038,8 +1048,8 @@ impl TerminalView {
             )
             .child(
                 button_row()
-                    .child(button("closing-cancel", "Cancel (Esc)", false))
-                    .child(button("closing-confirm", "Close tab (Enter)", true).danger()),
+                    .child(button("closing-cancel", "Cancel (Esc)".to_owned(), false))
+                    .child(button("closing-confirm", format!("Close {what} (Enter)"), true).danger()),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
@@ -1626,15 +1636,8 @@ mod gpui_tests {
     use super::*;
     use crate::client::TestDaemon;
 
-    /// The app in a window, connected to `daemon` with a focused pane.
-    fn open_app<'a>(
-        daemon: &TestDaemon,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            theme::install(cx);
-        });
+    /// Gives `daemon` a tab with one focused pane.
+    fn add_pane(daemon: &TestDaemon) {
         let pane = SessionId(1);
         let tab = TabId(1);
         daemon.answer(ServerMessage::PaneCreated {
@@ -1652,6 +1655,18 @@ mod gpui_tests {
                 layout: Some(Layout::Pane(pane)),
             },
         });
+    }
+
+    /// The app in a window, connected to `daemon` with a focused pane.
+    fn open_app<'a>(
+        daemon: &TestDaemon,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+        });
+        add_pane(daemon);
         let handle = daemon.handle();
         let mut opened = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -1776,6 +1791,25 @@ mod gpui_tests {
                 )
             })
             .collect()
+    }
+
+    #[gpui_kit::test]
+    fn after_switching_daemon_every_key_goes_to_the_new_one(cx: &mut TestAppContext) {
+        let (first, second) = (TestDaemon::new(), TestDaemon::new());
+        let (view, cx) = open_app(&first, cx);
+        add_pane(&second);
+        focus_terminal(&view, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.switch_to_daemon(second.handle(), window, cx));
+        });
+        cx.run_until_parked();
+        typed_into_shell(&first);
+        typed_into_shell(&second);
+
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("tab up enter");
+        assert_eq!(typed_into_shell(&first), "");
+        assert_eq!(typed_into_shell(&second), "a\t\x1b[A\r");
     }
 
     #[gpui_kit::test]
@@ -1931,6 +1965,52 @@ mod gpui_tests {
                 assert_eq!(typed_into_shell(&daemon), "ls");
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_split_pane_asks_only_if_something_runs_in_it(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let session = SessionId(2);
+        daemon.answer(ServerMessage::PaneCreated {
+            pane: PaneInfo {
+                id: session,
+                tab: TabId(1),
+                name: "claude".to_owned(),
+                running: true,
+                pinned_cells: None,
+            },
+            tab: TabInfo {
+                id: TabId(1),
+                project: ProjectId(1),
+                title: "tab".to_owned(),
+                layout: Some(Layout::Split {
+                    axis: trm_proto::SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(Layout::Pane(SessionId(1))),
+                    second: Box::new(Layout::Pane(session)),
+                }),
+            },
+        });
+        focus_terminal(&view, cx);
+        let close = ClientMessage::ClosePane { session };
+        let mut press = |processes: &[&str], keys: &str| {
+            commands(&daemon);
+            cx.simulate_keystrokes("ctrl-shift-w");
+            assert_eq!(commands(&daemon), [ClientMessage::InspectPane { session }]);
+            daemon.answer(ServerMessage::PaneActivity {
+                session,
+                processes: processes.iter().map(|p| (*p).to_owned()).collect(),
+            });
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            commands(&daemon)
+        };
+        assert_eq!(press(&["claude"], "escape"), []);
+        assert_eq!(press(&["claude"], "enter"), std::slice::from_ref(&close));
+        assert_eq!(press(&[], ""), [close]);
     }
 
     #[gpui_kit::test]

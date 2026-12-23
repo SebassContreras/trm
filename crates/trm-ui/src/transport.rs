@@ -4,6 +4,9 @@
 use std::{
     io::{self, Read},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc::channel},
+    thread,
+    time::Duration,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -100,11 +103,53 @@ pub struct StdioTransport {
 }
 
 pub struct ChildGuard {
-    child: Child,
-    stderr: ChildStderr,
+    child: Arc<Mutex<Child>>,
+    /// Until it is collected.
+    stderr: Option<ChildStderr>,
+}
+
+/// Ends the child from another thread, while its guard's owner is blocked reading from it.
+#[derive(Clone)]
+pub struct ChildKiller(Arc<Mutex<Child>>);
+
+impl ChildKiller {
+    pub fn kill(&self) {
+        // It fails only if the child already ended.
+        let _ = lock(&self.0).kill();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long to wait for the rest of a dead child's stderr.
+const STDERR_LIMIT: Duration = Duration::from_secs(1);
+
+/// What a dead child left in `stderr`. A helper that outlives it (the `ssh` of a `ProxyJump`)
+/// keeps the pipe open, so its end may never come.
+fn read_what_is_left(mut stderr: ChildStderr) -> Vec<u8> {
+    let text = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&text);
+    let (done, ended) = channel::<()>();
+    thread::spawn(move || {
+        let _done = done;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+            lock(&kept).extend_from_slice(&chunk[..n]);
+        }
+    });
+    // Either the pipe ended or the time is up; both leave in `text` what there is.
+    let _ = ended.recv_timeout(STDERR_LIMIT);
+    std::mem::take(&mut *lock(&text))
 }
 
 impl StdioTransport {
+    #[cfg(all(test, windows))]
+    pub fn spawn_for_test(command: Command) -> Result<Self, TransportError> {
+        spawn_command("cmd.exe", command)
+    }
+
     /// Spawns `wsl.exe` targeting an optional specific distro.
     /// `daemon_path` is the path of `trm-daemon` as seen from inside WSL:
     /// `wsl.exe -e` does not run a login shell, so `PATH` lookups cannot be relied on.
@@ -321,18 +366,24 @@ fn spawn_command(program: &'static str, mut command: Command) -> Result<StdioTra
     Ok(StdioTransport {
         stdin,
         stdout,
-        guard: ChildGuard { child, stderr },
+        guard: ChildGuard {
+            child: Arc::new(Mutex::new(child)),
+            stderr: Some(stderr),
+        },
     })
 }
 
 impl ChildGuard {
+    pub fn killer(&self) -> ChildKiller {
+        ChildKiller(Arc::clone(&self.child))
+    }
+
     /// Stops the child and returns whatever it wrote to stderr, for diagnostics.
     /// `wsl.exe` prints its own errors as UTF-16, so NUL bytes are dropped.
     pub fn stop_and_collect_stderr(&mut self) -> String {
-        let kill = self.child.kill();
-        let wait = self.child.wait();
-        let mut raw = Vec::new();
-        let read = self.stderr.read_to_end(&mut raw);
+        let kill = lock(&self.child).kill();
+        let wait = lock(&self.child).wait();
+        let raw = self.stderr.take().map(read_what_is_left).unwrap_or_default();
         let text: String = String::from_utf8_lossy(&raw)
             .chars()
             .filter(|c| *c != '\0')
@@ -344,9 +395,6 @@ impl ChildGuard {
         if let Err(e) = wait {
             notes.push(format!("wait failed: {e}"));
         }
-        if let Err(e) = read {
-            notes.push(format!("stderr unreadable: {e}"));
-        }
         notes.retain(|n| !n.is_empty());
         notes.join("; ")
     }
@@ -355,8 +403,9 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Closing the UI must not leave a wsl.exe or ssh.exe behind. The daemon itself keeps running.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

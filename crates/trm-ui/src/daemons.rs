@@ -504,7 +504,8 @@ pub fn config_path() -> Option<PathBuf> {
 }
 
 /// Loads `daemons.json` if present; otherwise returns the default local WSL config.
-/// On parse or validation errors, falls back to the default config and returns a warning string.
+/// A file that cannot be used is set aside, so the next change does not overwrite what the user
+/// had, and the default config is returned with a warning.
 pub fn load_from(
     path: &Path,
     fallback_daemon_path: &str,
@@ -523,31 +524,33 @@ pub fn load_from(
         }
     };
 
-    let config: DaemonsConfig = match serde_json::from_str(&text) {
-        Ok(config) => config,
-        Err(e) => {
-            return (
-                default_config(fallback_daemon_path, fallback_socket),
-                Some(format!("cannot parse {}: {e}", path.display())),
-            );
-        }
-    };
+    match parse_config(&text) {
+        Ok(config) => (config, None),
+        Err(reason) => (
+            default_config(fallback_daemon_path, fallback_socket),
+            Some(format!("{} {reason}; {}", path.display(), set_aside(path))),
+        ),
+    }
+}
 
+fn parse_config(text: &str) -> Result<DaemonsConfig, String> {
+    // Some Windows editors start the file with a byte order mark.
+    let config: DaemonsConfig = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("cannot be parsed: {e}"))?;
     if config.daemons.is_empty() {
-        return (
-            default_config(fallback_daemon_path, fallback_socket),
-            Some(format!("{} has no daemons configured", path.display())),
-        );
+        return Err("has no daemons configured".to_owned());
     }
+    validate_config(&config).map_err(|e| format!("is invalid: {e}"))?;
+    Ok(config)
+}
 
-    if let Err(e) = validate_config(&config) {
-        return (
-            default_config(fallback_daemon_path, fallback_socket),
-            Some(format!("invalid {}: {e}", path.display())),
-        );
+/// Renames an unusable config file and says where it went.
+fn set_aside(path: &Path) -> String {
+    let kept = path.with_extension(format!("broken-{}.json", jiff::Timestamp::now().as_second()));
+    match fs::rename(path, &kept) {
+        Ok(()) => format!("it was kept as {}", kept.display()),
+        Err(e) => format!("fix it before changing any daemon here, or it will be lost ({e})"),
     }
-
-    (config, None)
 }
 
 /// Validates and atomically writes `daemons.json`.
@@ -709,8 +712,19 @@ mod tests {
         let path = temp_config_path("corrupt");
         let _ = fs::write(&path, "{not valid json");
         let (loaded, warning) = load_from(&path, "trm-daemon", None);
-        assert!(warning.is_some());
         assert_eq!(loaded.daemons[0].name, DEFAULT_DAEMON_NAME);
+
+        // What the user had survives the next save, under the name the warning gives.
+        assert!(save_to(&path, &loaded).is_ok());
+        let warning = warning.unwrap_or_default();
+        let kept = warning.rsplit("kept as ").next().unwrap_or_default();
+        assert_eq!(fs::read_to_string(kept).ok().as_deref(), Some("{not valid json"));
+        let _ = fs::remove_file(kept);
+
+        // A byte order mark is not a reason to refuse the file.
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::write(&path, format!("\u{feff}{text}"));
+        assert_eq!(load_from(&path, "trm-daemon", None), (loaded, None));
         let _ = fs::remove_file(&path);
     }
 

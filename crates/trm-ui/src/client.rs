@@ -12,10 +12,11 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel},
     },
     task::{Poll, Waker},
     thread,
+    time::Duration,
 };
 
 use alacritty_terminal::{
@@ -37,16 +38,19 @@ use trm_proto::{
 
 use crate::{
     changes::{DiffView, GitView},
-    closing::{self, Closing},
+    closing::{self, CloseTarget, Closing},
     daemons::DaemonTransport,
     files::{Listing, Preview, parent_of},
     geometry::GridSpot,
     processes_panel::Target,
-    transport::{SshFailureKind, StdioTransport, TransportError},
+    transport::{ChildKiller, SshFailureKind, StdioTransport, TransportError},
     wsl_path,
 };
 
 const REQUEST_QUEUE: usize = 1024;
+
+/// How long a daemon may take to greet: a stopped WSL behind SSH needs a while to start.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Bytes of a file read for the preview.
 const PREVIEW_BYTES: u32 = 64 * 1024;
@@ -541,7 +545,8 @@ impl Model {
     /// project is shown, or the project stays selected without tabs.
     fn replace_tabs(&mut self, tabs: Vec<TabInfo>) {
         let remains = |id: TabId| tabs.iter().any(|t| t.id == id);
-        self.closing.take_if(|c| !remains(c.tab));
+        self.closing
+            .take_if(|c| matches!(c.target, CloseTarget::Tab(tab) if !remains(tab)));
         if let Some(gone) = self.active_tab_info().filter(|t| !remains(t.id)) {
             let siblings: Vec<TabId> = self
                 .tabs
@@ -607,6 +612,8 @@ enum ClientError {
     Daemon(#[from] trm_proto::ProtocolError),
     #[error("the connection closed unexpectedly")]
     Closed,
+    #[error("the daemon did not answer in {} seconds", .0.as_secs())]
+    NoAnswer(Duration),
     #[error("unexpected message from the daemon: {0:?}")]
     Unexpected(Box<ServerMessage>),
 }
@@ -691,6 +698,8 @@ struct Shared {
     /// Wakes `Handle::browse_dirs`; the flags themselves carry no meaning here.
     browse_signal: DirtySignal,
     requests: Mutex<Option<SyncSender<ClientMessage>>>,
+    /// Ends the `wsl.exe` or `ssh.exe` of this connection, once there is one.
+    killer: Mutex<Option<ChildKiller>>,
     /// Size given to panes created before the view has measured them.
     default_size: (u16, u16),
 }
@@ -728,6 +737,7 @@ impl Handle {
             browse: Mutex::default(),
             browse_signal: DirtySignal::new(DirtyFlags::NONE),
             requests: Mutex::new(Some(requests)),
+            killer: Mutex::default(),
             default_size: (cols, rows),
         });
         let worker = Arc::clone(&shared);
@@ -735,10 +745,13 @@ impl Handle {
         Self { shared }
     }
 
-    /// Closes the request channel so the worker thread terminates and drops the child transport.
-    /// The remote/local daemon and its shells keep running.
+    /// Closes the request channel and ends the child transport, even one that hangs, so the
+    /// worker thread terminates. The remote/local daemon and its shells keep running.
     pub fn disconnect(&self) {
         let _ = lock(&self.shared.requests).take();
+        if let Some(killer) = lock(&self.shared.killer).take() {
+            killer.kill();
+        }
         self.shared.abort_browse("disconnected from the daemon");
         self.shared.touch(DirtyFlags::ALL);
     }
@@ -752,6 +765,7 @@ impl Handle {
             browse: Mutex::default(),
             browse_signal: DirtySignal::new(DirtyFlags::NONE),
             requests: Mutex::new(Some(requests)),
+            killer: Mutex::default(),
             default_size: (80, 24),
         });
         Self { shared }
@@ -1519,7 +1533,7 @@ impl Handle {
         match (last_of, focused) {
             // The tab ends with its last pane, so it asks like any other way to close a tab.
             (Some(tab), _) => self.close_tab(tab),
-            (None, Some(session)) => self.shared.post(ClientMessage::ClosePane { session }),
+            (None, Some(session)) => self.ask_to_close(CloseTarget::Pane(session)),
             (None, None) => {}
         }
     }
@@ -1559,16 +1573,25 @@ impl Handle {
     /// Closes a tab with everything running in it. The user is asked first if that is more
     /// than idle shells.
     pub fn close_tab(&self, tab: TabId) {
-        lock(&self.shared.model).closing = Some(Closing { tab, losses: None });
-        self.shared.post(ClientMessage::InspectTab { tab });
+        self.ask_to_close(CloseTarget::Tab(tab));
     }
 
-    /// The user's answer to the question `close_tab` raised.
+    fn ask_to_close(&self, target: CloseTarget) {
+        lock(&self.shared.model).closing = Some(Closing {
+            target,
+            losses: None,
+        });
+        self.shared.post(match target {
+            CloseTarget::Tab(tab) => ClientMessage::InspectTab { tab },
+            CloseTarget::Pane(session) => ClientMessage::InspectPane { session },
+        });
+    }
+
+    /// The user's answer to the question `ask_to_close` raised.
     pub fn answer_closing(&self, close: bool) {
         let closing = lock(&self.shared.model).closing.take();
         if let (true, Some(closing)) = (close, closing) {
-            self.shared
-                .post(ClientMessage::CloseTab { tab: closing.tab });
+            self.shared.close(closing.target);
         }
         self.shared.touch(DirtyFlags::CHROME);
     }
@@ -1635,6 +1658,33 @@ impl Shared {
         self.touch(DirtyFlags::ALL);
     }
 
+    fn close(&self, target: CloseTarget) {
+        self.post(match target {
+            CloseTarget::Tab(tab) => ClientMessage::CloseTab { tab },
+            CloseTarget::Pane(session) => ClientMessage::ClosePane { session },
+        });
+    }
+
+    /// The daemon said what runs in `target`: only idle shells are closed without asking. A
+    /// late answer about something the user no longer wants to close is dropped.
+    fn confirm_or_close(&self, target: CloseTarget, terminals: u32, processes: &[String]) {
+        let losses = closing::losses(terminals, processes);
+        let idle = losses.is_none();
+        {
+            let mut model = lock(&self.model);
+            let Some(closing) = model.closing.as_mut().filter(|c| c.target == target) else {
+                return;
+            };
+            closing.losses = losses;
+            if idle {
+                model.closing = None;
+            }
+        }
+        if idle {
+            self.close(target);
+        }
+    }
+
     fn abort_browse(&self, reason: &str) {
         lock(&self.browse).abort(reason);
         self.browse_signal.mark(DirtyFlags::ALL);
@@ -1683,13 +1733,47 @@ impl Shared {
             Ok(transport) => transport,
             Err(e) => return self.fail(e.to_string()),
         };
+        self.talk(transport, transport_label, ssh_host, inbox, HANDSHAKE_LIMIT);
+    }
+
+    /// Drives a started transport until it ends, and records why it did.
+    fn talk(
+        self: &Arc<Self>,
+        transport: StdioTransport,
+        transport_label: &str,
+        ssh_host: Option<&str>,
+        inbox: Receiver<ClientMessage>,
+        handshake_limit: Duration,
+    ) {
         let StdioTransport {
             stdin,
             mut stdout,
             mut guard,
         } = transport;
-        if let Err(e) = self.drive(stdin, &mut stdout, inbox) {
+        *lock(&self.killer) = Some(guard.killer());
+        // `disconnect` takes the requests first, so one of the two always ends the child.
+        if lock(&self.requests).is_none() {
+            guard.killer().kill();
+        }
+        let (greeted, waiting) = channel();
+        let killer = guard.killer();
+        let shared = Arc::clone(self);
+        let watchdog = thread::spawn(move || {
+            let late = waiting.recv_timeout(handshake_limit) == Err(RecvTimeoutError::Timeout);
+            if late {
+                killer.kill();
+                // Said here because a helper of the child (the `ssh` of a `ProxyJump`) may keep
+                // its pipes open, and this connection's thread waiting, for a while longer.
+                shared.fail(ClientError::NoAnswer(handshake_limit).to_string());
+            }
+            late
+        });
+        if let Err(e) = self.drive(stdin, &mut stdout, inbox, greeted) {
             let stderr = guard.stop_and_collect_stderr();
+            let e = match watchdog.join() {
+                Ok(true) => ClientError::NoAnswer(handshake_limit),
+                _ => e,
+            };
             let message = format_connection_failure(transport_label, ssh_host, &e, &stderr);
             self.fail(message);
         }
@@ -1700,6 +1784,7 @@ impl Shared {
         mut stdin: ChildStdin,
         stdout: &mut ChildStdout,
         inbox: Receiver<ClientMessage>,
+        greeted: Sender<()>,
     ) -> Result<(), ClientError> {
         let mut reader = BufReader::new(stdout);
 
@@ -1714,6 +1799,7 @@ impl Shared {
             ServerMessage::Error(e) => return Err(e.into()),
             other => return Err(ClientError::Unexpected(Box::new(other))),
         }
+        drop(greeted);
         thread::spawn(move || write_requests(stdin, &inbox));
 
         lock(&self.model).status = Status::Connected;
@@ -1889,15 +1975,11 @@ impl Shared {
                 terminals,
                 processes,
             } => {
-                let mut model = lock(&self.model);
-                // A late answer about a tab the user no longer wants to close is dropped.
-                if let Some(closing) = model.closing.as_mut().filter(|c| c.tab == tab) {
-                    closing.losses = closing::losses(terminals, &processes);
-                    if closing.losses.is_none() {
-                        model.closing = None;
-                        self.post(ClientMessage::CloseTab { tab });
-                    }
-                }
+                self.confirm_or_close(CloseTarget::Tab(tab), terminals, &processes);
+                DirtyFlags::CHROME
+            }
+            ServerMessage::PaneActivity { session, processes } => {
+                self.confirm_or_close(CloseTarget::Pane(session), 1, &processes);
                 DirtyFlags::CHROME
             }
             ServerMessage::TabClosed { tab } => {
@@ -2154,10 +2236,13 @@ impl Shared {
                 crate::daemons::log_event(&format!("rpc error: {e}"));
                 let mut model = lock(&self.model);
                 model.git_fetching = false;
-                // The tab was closed by someone else while the user was being asked.
-                if let ProtocolError::UnknownTab { tab } = e {
-                    model.closing.take_if(|c| c.tab == tab);
-                }
+                // Someone else closed it while the user was being asked.
+                let gone = match e {
+                    ProtocolError::UnknownTab { tab } => Some(CloseTarget::Tab(tab)),
+                    ProtocolError::UnknownSession { session } => Some(CloseTarget::Pane(session)),
+                    _ => None,
+                };
+                model.closing.take_if(|c| Some(c.target) == gone);
                 model.notice = Some(e.to_string());
                 DirtyFlags::CHROME
             }
@@ -2466,6 +2551,7 @@ impl TestDaemon {
             browse: Mutex::default(),
             browse_signal: DirtySignal::new(DirtyFlags::NONE),
             requests: Mutex::new(Some(requests)),
+            killer: Mutex::default(),
             default_size: (80, 24),
         });
         Self { shared, inbox }
@@ -2483,6 +2569,61 @@ impl TestDaemon {
 
     pub fn answer(&self, message: ServerMessage) {
         self.shared.handle(&mut Sync::default(), message);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod connection_tests {
+    use std::{process::Command, time::Instant};
+
+    use super::*;
+
+    /// Talks to `program`, which never greets. Returns the handle and the worker thread.
+    fn silent_daemon(
+        program: &str,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<(Handle, thread::JoinHandle<()>), TransportError> {
+        let mut silent = Command::new(program);
+        silent.args(args);
+        let transport = StdioTransport::spawn_for_test(silent)?;
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let handle = Handle::disconnected_for_test();
+        *lock(&handle.shared.requests) = Some(requests);
+        let shared = Arc::clone(&handle.shared);
+        let worker = thread::spawn(move || shared.talk(transport, "wsl", None, inbox, limit));
+        Ok((handle, worker))
+    }
+
+    fn soon(happened: impl Fn() -> bool) -> bool {
+        let started = Instant::now();
+        while !happened() && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        happened()
+    }
+
+    #[test]
+    fn a_daemon_that_never_greets_is_reported_instead_of_waited_for() -> Result<(), TransportError> {
+        // The helper that `cmd.exe` starts outlives it and keeps the pipes open.
+        let helper = ["/d", "/c", "waitfor.exe /t 15 TrmTestHelper"];
+        let (handle, _worker) = silent_daemon("cmd.exe", &helper, Duration::from_secs(1))?;
+        assert!(soon(|| handle.read(|m| matches!(
+            &m.status,
+            Status::Failed(why) if why.contains("did not answer in 1 seconds")
+        ))));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnecting_ends_a_connection_that_hangs() -> Result<(), TransportError> {
+        let args = ["/t", "60", "TrmTestSilent"];
+        let (handle, worker) = silent_daemon("waitfor.exe", &args, Duration::from_secs(60))?;
+        thread::sleep(Duration::from_millis(200));
+        assert!(!worker.is_finished());
+        handle.disconnect();
+        assert!(soon(|| worker.is_finished()));
+        Ok(())
     }
 }
 
@@ -2669,6 +2810,7 @@ mod tab_tests {
                 browse: Mutex::default(),
                 browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
+                killer: Mutex::default(),
                 default_size: (80, 24),
             }),
         };
@@ -2710,6 +2852,7 @@ mod tab_tests {
                 browse: Mutex::default(),
                 browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
+                killer: Mutex::default(),
                 default_size: (80, 24),
             }),
         };
@@ -2776,6 +2919,7 @@ mod tab_tests {
                 browse: Mutex::default(),
                 browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
+                killer: Mutex::default(),
                 default_size: (80, 24),
             }),
         };
@@ -2975,6 +3119,7 @@ mod tab_tests {
                 browse: Mutex::default(),
                 browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
+                killer: Mutex::default(),
                 default_size: (80, 24),
             }),
         };
