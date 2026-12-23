@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use trm_proto::WorkbenchScope;
 
-use super::{catalogue::SETTINGS_PANEL_NAME, small_button};
+use super::{catalogue::SETTINGS_PANEL_NAME, small_button, tool_panel::ToolPanel};
 use crate::{
     BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR, TEXT_PRIMARY,
     client::Handle,
@@ -48,8 +48,10 @@ impl SettingsPanel {
             pending_action,
         }
     }
+}
 
-    pub fn set_handle(&mut self, handle: Handle) {
+impl ToolPanel for SettingsPanel {
+    fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }

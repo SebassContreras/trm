@@ -1,4 +1,9 @@
-//! Pure classification of Windows folder-picker paths into WSL Linux paths or RPC lookups.
+//! Pure classification of Windows paths typed in the folder picker into WSL Linux paths or RPC
+//! lookups.
+
+/// Shown when a project lives on a Windows drive.
+pub const DRIVE_MOUNT_NOTICE: &str =
+    "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsPathKind {
@@ -51,11 +56,20 @@ pub fn classify(raw: &str, daemon_distro: Option<&str>) -> WindowsPathKind {
         return WindowsPathKind::DrivePath(trimmed.to_owned());
     }
 
-    if trimmed.starts_with('/') {
-        return WindowsPathKind::WslLinux(trimmed.trim_end_matches('/').to_owned());
-    }
-
     WindowsPathKind::Unsupported(trimmed.to_owned())
+}
+
+/// Where WSL mounts a drive path by default (`C:\Users` -> `/mnt/c/Users`), to browse it.
+pub fn drive_mount_path(drive_path: &str) -> Option<String> {
+    let (drive, rest) = drive_path.trim().split_once(':')?;
+    let rest = rest.replace('\\', "/");
+    let rest = rest.trim_matches('/');
+    let mount = format!("/mnt/{}", drive.to_ascii_lowercase());
+    Some(if rest.is_empty() {
+        mount
+    } else {
+        format!("{mount}/{rest}")
+    })
 }
 
 pub fn folder_name(linux_path: &str) -> String {
@@ -130,6 +144,11 @@ mod tests {
             classify(r"C:\Users\dev\my-app", Some("Ubuntu")),
             WindowsPathKind::DrivePath(r"C:\Users\dev\my-app".to_owned())
         );
+        assert_eq!(
+            drive_mount_path(r"C:\Users\dev\").as_deref(),
+            Some("/mnt/c/Users/dev")
+        );
+        assert_eq!(drive_mount_path("D:").as_deref(), Some("/mnt/d"));
         assert_eq!(folder_name("/home/dev/my-app/"), "my-app");
         assert!(is_windows_drive_mount("/mnt/c/Users/dev"));
         assert!(!is_windows_drive_mount("/home/dev"));

@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use trm_proto::FsKind;
 
-use super::{catalogue::FILES_PANEL_NAME, small_button};
+use super::{catalogue::FILES_PANEL_NAME, small_button, tool_panel::ToolPanel};
 use crate::{
     BAR_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TEXT_COLOR, TEXT_MUTED,
     client::Handle,
@@ -31,8 +31,10 @@ impl FilesPanel {
             focus: cx.focus_handle(),
         }
     }
+}
 
-    pub fn set_handle(&mut self, handle: Handle) {
+impl ToolPanel for FilesPanel {
+    fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }

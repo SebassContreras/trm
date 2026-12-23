@@ -5,7 +5,7 @@
 //! view makes. The view only ever reads the shared model and posts requests through [`Handle`].
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     io::BufReader,
     process::{ChildStdin, ChildStdout},
@@ -188,12 +188,59 @@ impl PaneView {
     }
 }
 
-/// Result of `BrowseDirs` for the remote folder picker in `ProjectsPanel`.
+/// Result of `BrowseDirs` for the folder picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteDirs {
+pub struct DirListing {
     pub path: String,
     pub parent: Option<String>,
     pub entries: Vec<String>,
+}
+
+/// `BrowseDirs` requests in flight. The daemon answers them in order, so only the answer to the
+/// newest one is kept.
+#[derive(Default)]
+struct DirBrowse {
+    pending: VecDeque<Option<String>>,
+    result: Option<Result<DirListing, String>>,
+}
+
+impl DirBrowse {
+    fn begin(&mut self, path: Option<String>) {
+        self.result = None;
+        self.pending.push_back(path);
+    }
+
+    /// Records the answer to the oldest request; returns whether it is the one being waited for.
+    fn finish(&mut self, result: Result<DirListing, String>) -> bool {
+        self.pending.pop_front();
+        if !self.pending.is_empty() {
+            return false;
+        }
+        self.result = Some(result);
+        true
+    }
+
+    /// Whether `error` answers the oldest request. The daemon echoes the requested path, or the
+    /// absolute home directory when none was given.
+    fn is_answer(&self, error: &ProtocolError) -> bool {
+        let (ProtocolError::FsNotFound { path } | ProtocolError::FsFailed { path, .. }) = error
+        else {
+            return false;
+        };
+        match self.pending.front() {
+            Some(Some(requested)) => requested == path,
+            Some(None) => path.starts_with('/'),
+            None => false,
+        }
+    }
+
+    /// Ends every request because the connection is gone.
+    fn abort(&mut self, reason: &str) {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.result = Some(Err(reason.to_owned()));
+        }
+    }
 }
 
 pub struct Model {
@@ -255,8 +302,6 @@ pub struct Model {
     pub global_template: Option<WorkspaceTemplate>,
     /// Whether adding a new project folder automatically applies `global_template`.
     pub apply_global_template_on_add: bool,
-    /// Last directory listing returned by `BrowseDirs` for adding a remote project.
-    pub remote_dirs: Option<RemoteDirs>,
     /// Pending project root waiting for `ProjectCreated` to auto-apply the global template.
     pending_template_for_root: Option<String>,
     /// Command and optional worktree cwd waiting for `TabCreated` when launching with no open tabs.
@@ -324,7 +369,6 @@ impl Model {
             apply_global_template_on_add: false,
             pending_template_for_root: None,
             pending_launch: None,
-            remote_dirs: None,
         }
     }
 
@@ -643,6 +687,9 @@ impl DirtySignal {
 struct Shared {
     model: Mutex<Model>,
     dirty: DirtySignal,
+    browse: Mutex<DirBrowse>,
+    /// Wakes `Handle::browse_dirs`; the flags themselves carry no meaning here.
+    browse_signal: DirtySignal,
     requests: Mutex<Option<SyncSender<ClientMessage>>>,
     /// Size given to panes created before the view has measured them.
     default_size: (u16, u16),
@@ -678,6 +725,8 @@ impl Handle {
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
             dirty: DirtySignal::new(DirtyFlags::ALL),
+            browse: Mutex::default(),
+            browse_signal: DirtySignal::new(DirtyFlags::NONE),
             requests: Mutex::new(Some(requests)),
             default_size: (cols, rows),
         });
@@ -690,6 +739,7 @@ impl Handle {
     /// The remote/local daemon and its shells keep running.
     pub fn disconnect(&self) {
         let _ = lock(&self.shared.requests).take();
+        self.shared.abort_browse("disconnected from the daemon");
         self.shared.touch(DirtyFlags::ALL);
     }
 
@@ -699,6 +749,8 @@ impl Handle {
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
             dirty: DirtySignal::new(DirtyFlags::NONE),
+            browse: Mutex::default(),
+            browse_signal: DirtySignal::new(DirtyFlags::NONE),
             requests: Mutex::new(Some(requests)),
             default_size: (80, 24),
         });
@@ -969,9 +1021,20 @@ impl Handle {
             .post(ClientMessage::DeleteProjectFolder { project });
     }
 
-    /// Lists subdirectories of an absolute host path (`None` = daemon `$HOME`) for adding a project.
-    pub fn browse_dirs(&self, path: Option<String>) {
+    /// Lists subdirectories of an absolute host path (`None` = daemon `$HOME`) for the folder
+    /// picker. A newer call supersedes this one, so only one caller may wait at a time.
+    pub async fn browse_dirs(&self, path: Option<String>) -> Result<DirListing, String> {
+        if let Status::Failed(reason) = self.read(|m| m.status.clone()) {
+            return Err(reason);
+        }
+        lock(&self.shared.browse).begin(path.clone());
         self.shared.post(ClientMessage::BrowseDirs { path });
+        loop {
+            if let Some(result) = lock(&self.shared.browse).result.take() {
+                return result;
+            }
+            self.shared.browse_signal.wait().await;
+        }
     }
 
     pub fn resolve_windows_path(&self, path: String) {
@@ -1567,8 +1630,20 @@ impl Shared {
 
     fn fail(&self, message: String) {
         crate::daemons::log_event(&format!("daemon error: {message}"));
-        lock(&self.model).status = Status::Failed(message);
+        lock(&self.model).status = Status::Failed(message.clone());
+        self.abort_browse(&message);
         self.touch(DirtyFlags::ALL);
+    }
+
+    fn abort_browse(&self, reason: &str) {
+        lock(&self.browse).abort(reason);
+        self.browse_signal.mark(DirtyFlags::ALL);
+    }
+
+    fn finish_browse(&self, result: Result<DirListing, String>) {
+        if lock(&self.browse).finish(result) {
+            self.browse_signal.mark(DirtyFlags::ALL);
+        }
     }
 
     fn run(self: &Arc<Self>, transport_cfg: &DaemonTransport, inbox: Receiver<ClientMessage>) {
@@ -2072,6 +2147,11 @@ impl Shared {
                 }
                 DirtyFlags::GIT
             }
+            // The folder picker shows its own errors.
+            ServerMessage::Error(e) if lock(&self.browse).is_answer(&e) => {
+                self.finish_browse(Err(e.to_string()));
+                DirtyFlags::NONE
+            }
             ServerMessage::Error(e) => {
                 crate::daemons::log_event(&format!("rpc error: {e}"));
                 let mut model = lock(&self.model);
@@ -2136,12 +2216,12 @@ impl Shared {
                 parent,
                 entries,
             } => {
-                lock(&self.model).remote_dirs = Some(RemoteDirs {
+                self.finish_browse(Ok(DirListing {
                     path,
                     parent,
                     entries,
-                });
-                DirtyFlags::CHROME
+                }));
+                DirtyFlags::NONE
             }
             ServerMessage::CronArtifactPathResolved { windows_path, .. } => {
                 open_windows_path(&windows_path);
@@ -2170,10 +2250,7 @@ impl Shared {
                 let name = wsl_path::folder_name(&linux_path);
                 let mut dirty = DirtyFlags::NONE;
                 if wsl_path::is_windows_drive_mount(&linux_path) {
-                    lock(&self.model).notice = Some(
-                        "Windows drive folder added (/mnt/...): file watching is slower here; use Refresh in Files."
-                            .to_owned(),
-                    );
+                    lock(&self.model).notice = Some(wsl_path::DRIVE_MOUNT_NOTICE.to_owned());
                     dirty = DirtyFlags::CHROME;
                 }
                 self.post(ClientMessage::CreateProject {
@@ -2351,6 +2428,81 @@ fn open_windows_path(windows_path: &str) {
     }
 }
 
+/// A connected handle whose daemon side is played by the test.
+#[cfg(test)]
+pub struct TestDaemon {
+    shared: Arc<Shared>,
+    inbox: Receiver<ClientMessage>,
+}
+
+#[cfg(test)]
+impl TestDaemon {
+    pub fn new() -> Self {
+        let (requests, inbox) = sync_channel(REQUEST_QUEUE);
+        let shared = Arc::new(Shared {
+            model: Mutex::new(Model::new()),
+            dirty: DirtySignal::new(DirtyFlags::NONE),
+            browse: Mutex::default(),
+            browse_signal: DirtySignal::new(DirtyFlags::NONE),
+            requests: Mutex::new(Some(requests)),
+            default_size: (80, 24),
+        });
+        Self { shared, inbox }
+    }
+
+    pub fn handle(&self) -> Handle {
+        Handle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub fn next_request(&self) -> Option<ClientMessage> {
+        self.inbox.try_recv().ok()
+    }
+
+    pub fn answer(&self, message: ServerMessage) {
+        self.shared.handle(&mut Sync::default(), message);
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    fn listing(path: &str) -> DirListing {
+        DirListing {
+            path: path.to_owned(),
+            parent: None,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_newest_request_is_answered() {
+        let mut browse = DirBrowse::default();
+        browse.begin(None);
+        browse.begin(Some("/b".to_owned()));
+        assert!(!browse.finish(Ok(listing("/a"))));
+        assert_eq!(browse.result, None);
+        assert!(browse.finish(Ok(listing("/b"))));
+        assert_eq!(browse.result, Some(Ok(listing("/b"))));
+    }
+
+    #[test]
+    fn errors_of_other_requests_are_not_taken_and_a_lost_connection_ends_the_wait() {
+        let mut browse = DirBrowse::default();
+        let error = |path: &str| ProtocolError::FsNotFound {
+            path: path.to_owned(),
+        };
+        assert!(!browse.is_answer(&error("/b")));
+        browse.begin(Some("/b".to_owned()));
+        assert!(!browse.is_answer(&error("src")));
+        assert!(browse.is_answer(&error("/b")));
+        browse.abort("gone");
+        assert_eq!(browse.result, Some(Err("gone".to_owned())));
+    }
+}
+
 #[cfg(test)]
 mod agent_tests {
     use super::*;
@@ -2493,6 +2645,8 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
+                browse: Mutex::default(),
+                browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
@@ -2532,6 +2686,8 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
+                browse: Mutex::default(),
+                browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
@@ -2596,6 +2752,8 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
+                browse: Mutex::default(),
+                browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),
@@ -2793,6 +2951,8 @@ mod tab_tests {
             shared: Arc::new(Shared {
                 model: Mutex::new(m),
                 dirty: DirtySignal::new(DirtyFlags::NONE),
+                browse: Mutex::default(),
+                browse_signal: DirtySignal::new(DirtyFlags::NONE),
                 requests: Mutex::new(Some(requests)),
                 default_size: (80, 24),
             }),

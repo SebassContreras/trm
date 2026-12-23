@@ -4,9 +4,12 @@ pub mod agents_panel;
 pub mod cards;
 pub mod catalogue;
 pub mod centre;
+pub mod cron_form;
 pub mod cron_panel;
 pub mod daemons_panel;
 pub mod files_panel;
+pub mod floating_panel;
+pub mod folder_picker;
 pub mod git_panel;
 pub mod git_strip;
 pub mod layout_math;
@@ -14,6 +17,7 @@ pub mod layout_persistence;
 pub mod processes_panel_view;
 pub mod projects_panel;
 pub mod settings_panel;
+pub mod tool_panel;
 
 use std::{
     cell::{Cell, RefCell},
@@ -34,10 +38,7 @@ use gpui_kit::{
 use self::{
     agents_panel::AgentsPanel,
     catalogue::{
-        AGENTS_PANEL_NAME, CENTRE_PANEL_NAME, CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME,
-        DAEMONS_PANEL_NAME, DefaultDock, FILES_PANEL_NAME, GIT_PANEL_NAME, PANEL_CATALOGUE,
-        PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME, default_dock_panels,
-        validate_catalogue,
+        CENTRE_PANEL_NAME, DefaultDock, PANEL_CATALOGUE, default_dock_panels, validate_catalogue,
     },
     centre::CentrePanel,
     cron_panel::{CronFormRequest, CronPanel, CronScope},
@@ -49,6 +50,7 @@ use self::{
     processes_panel_view::ProcessesPanel,
     projects_panel::ProjectsPanel,
     settings_panel::{SettingsAction, SettingsPanel},
+    tool_panel::ToolPanelView,
 };
 use crate::{
     BAR_COLOR, BORDER_COLOR, DIVIDER_COLOR, TEXT_COLOR, TEXT_PRIMARY, client::Handle,
@@ -95,6 +97,8 @@ pub struct Workbench {
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
     pub settings_action: Rc<Cell<Option<SettingsAction>>>,
     pub last_saved_layout_json: Rc<RefCell<Option<String>>>,
+    /// Every tool panel: the only place a new one has to be added besides `PANEL_CATALOGUE`.
+    panels: Vec<Rc<dyn ToolPanelView>>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -109,54 +113,13 @@ impl Workbench {
             p.set_handle(handle.clone());
             cx.notify();
         });
-        self.projects.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.agents.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.files.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.git.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.cron_project.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.cron_global.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.processes.update(cx, |p, cx| {
-            p.set_handle(handle.clone());
-            cx.notify();
-        });
-        self.settings.update(cx, |p, cx| {
-            p.set_handle(handle);
-            cx.notify();
-        });
-        self.daemons.update(cx, |_, cx| cx.notify());
+        for panel in &self.panels {
+            panel.set_handle(handle.clone(), cx);
+        }
     }
 
-    fn panel_handle_for(&self, panel_name: &str) -> Option<Arc<dyn BasePanelView>> {
-        match panel_name {
-            PROJECTS_PANEL_NAME => Some(panel_handle(self.projects.clone())),
-            AGENTS_PANEL_NAME => Some(panel_handle(self.agents.clone())),
-            FILES_PANEL_NAME => Some(panel_handle(self.files.clone())),
-            GIT_PANEL_NAME => Some(panel_handle(self.git.clone())),
-            CRON_PROJECT_PANEL_NAME => Some(panel_handle(self.cron_project.clone())),
-            CRON_GLOBAL_PANEL_NAME => Some(panel_handle(self.cron_global.clone())),
-            PROCESSES_PANEL_NAME => Some(panel_handle(self.processes.clone())),
-            DAEMONS_PANEL_NAME => Some(panel_handle(self.daemons.clone())),
-            SETTINGS_PANEL_NAME => Some(panel_handle(self.settings.clone())),
-            _ => None,
-        }
+    fn panel(&self, panel_name: &str, cx: &App) -> Option<&Rc<dyn ToolPanelView>> {
+        self.panels.iter().find(|p| p.name(cx) == panel_name)
     }
 }
 
@@ -166,42 +129,11 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
     register_panel(cx, CENTRE_PANEL_NAME, move |_, _, _| {
         panel_handle(centre.clone())
     });
-    let projects = wb.projects.clone();
-    register_panel(cx, PROJECTS_PANEL_NAME, move |_, _, _| {
-        panel_handle(projects.clone())
-    });
-    let agents = wb.agents.clone();
-    register_panel(cx, AGENTS_PANEL_NAME, move |_, _, _| {
-        panel_handle(agents.clone())
-    });
-    let files = wb.files.clone();
-    register_panel(cx, FILES_PANEL_NAME, move |_, _, _| {
-        panel_handle(files.clone())
-    });
-    let git = wb.git.clone();
-    register_panel(cx, GIT_PANEL_NAME, move |_, _, _| {
-        panel_handle(git.clone())
-    });
-    let cron_project = wb.cron_project.clone();
-    register_panel(cx, CRON_PROJECT_PANEL_NAME, move |_, _, _| {
-        panel_handle(cron_project.clone())
-    });
-    let cron_global = wb.cron_global.clone();
-    register_panel(cx, CRON_GLOBAL_PANEL_NAME, move |_, _, _| {
-        panel_handle(cron_global.clone())
-    });
-    let processes = wb.processes.clone();
-    register_panel(cx, PROCESSES_PANEL_NAME, move |_, _, _| {
-        panel_handle(processes.clone())
-    });
-    let daemons = wb.daemons.clone();
-    register_panel(cx, DAEMONS_PANEL_NAME, move |_, _, _| {
-        panel_handle(daemons.clone())
-    });
-    let settings = wb.settings.clone();
-    register_panel(cx, SETTINGS_PANEL_NAME, move |_, _, _| {
-        panel_handle(settings.clone())
-    });
+    for panel in &wb.panels {
+        let name = panel.name(cx);
+        let panel = panel.clone();
+        register_panel(cx, name, move |_, _, _| panel.dock_view());
+    }
 }
 
 /// Creates the `DockArea` with `CentrePanel` and default docks from `PANEL_CATALOGUE`.
@@ -252,6 +184,17 @@ pub fn create_workbench(
 
     let (dock_area, dock_skin) =
         DockSkin::dock_area("trm-workbench", Some(WORKBENCH_LAYOUT_VERSION), window, cx);
+    let panels: Vec<Rc<dyn ToolPanelView>> = vec![
+        Rc::new(projects.clone()),
+        Rc::new(agents.clone()),
+        Rc::new(files.clone()),
+        Rc::new(git.clone()),
+        Rc::new(cron_project.clone()),
+        Rc::new(cron_global.clone()),
+        Rc::new(processes.clone()),
+        Rc::new(daemons_panel.clone()),
+        Rc::new(settings.clone()),
+    ];
     let wb = Workbench {
         dock_area,
         _dock_skin: dock_skin,
@@ -268,6 +211,7 @@ pub fn create_workbench(
         cron_form_request,
         settings_action,
         last_saved_layout_json,
+        panels,
         subscriptions: Vec::new(),
     };
     register_workbench_panels(&wb, cx);
@@ -290,7 +234,7 @@ pub fn reset_to_default_layout(workbench: &Workbench, window: &mut Window, cx: &
     let left_panels: Vec<Arc<dyn BasePanelView>> =
         default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left)
             .into_iter()
-            .filter_map(|name| workbench.panel_handle_for(name))
+            .filter_map(|name| Some(workbench.panel(name, cx)?.dock_view()))
             .collect();
 
     let window_width = f32::from(window.viewport_size().width);
@@ -452,7 +396,7 @@ pub fn open_or_focus_panel(
         entry.default_dock.default_size(),
         window_extent,
     ));
-    let Some(panel_view) = workbench.panel_handle_for(panel_name) else {
+    let Some(panel_view) = workbench.panel(panel_name, cx).map(|p| p.dock_view()) else {
         return;
     };
 
@@ -505,17 +449,10 @@ pub fn close_panel(
     window: &mut Window,
     cx: &mut App,
 ) {
-    workbench.dock_area.update(cx, |area, cx| match panel_name {
-        PROJECTS_PANEL_NAME => area.remove_panel(workbench.projects.clone(), window, cx),
-        AGENTS_PANEL_NAME => area.remove_panel(workbench.agents.clone(), window, cx),
-        FILES_PANEL_NAME => area.remove_panel(workbench.files.clone(), window, cx),
-        GIT_PANEL_NAME => area.remove_panel(workbench.git.clone(), window, cx),
-        CRON_PROJECT_PANEL_NAME => area.remove_panel(workbench.cron_project.clone(), window, cx),
-        CRON_GLOBAL_PANEL_NAME => area.remove_panel(workbench.cron_global.clone(), window, cx),
-        PROCESSES_PANEL_NAME => area.remove_panel(workbench.processes.clone(), window, cx),
-        SETTINGS_PANEL_NAME => area.remove_panel(workbench.settings.clone(), window, cx),
-        _ => {}
-    });
+    let Some(panel) = workbench.panel(panel_name, cx) else {
+        return;
+    };
+    panel.close(&workbench.dock_area, window, cx);
     remove_empty_docks(&workbench.dock_area, window, cx);
     let centre_focus = workbench.centre.read(cx).focus_handle(cx);
     centre_focus.focus(window, cx);
@@ -543,7 +480,13 @@ mod gpui_tests {
         div, px,
     };
 
-    use super::*;
+    use super::{
+        catalogue::{
+            AGENTS_PANEL_NAME, GIT_PANEL_NAME, PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME,
+            SETTINGS_PANEL_NAME,
+        },
+        *,
+    };
     use crate::client::Handle;
 
     struct TestWorkbenchView {
@@ -760,6 +703,47 @@ mod gpui_tests {
                 open_or_focus_panel(&v.wb, SETTINGS_PANEL_NAME, window, cx);
             });
             assert!(is_panel_open(&area, SETTINGS_PANEL_NAME, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn every_catalogue_panel_can_be_opened_and_closed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+        });
+
+        let handle = Handle::disconnected_for_test();
+        let (view, window_cx) = cx.add_window_view(|window, cx| {
+            let wb = create_workbench(
+                handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
+            TestWorkbenchView { wb }
+        });
+        window_cx.run_until_parked();
+
+        window_cx.update(|window, cx| {
+            let area = view.read(cx).wb.dock_area.clone();
+            let mut stuck = Vec::new();
+            for entry in PANEL_CATALOGUE {
+                let name = entry.panel_name;
+                view.update(cx, |v, cx| open_or_focus_panel(&v.wb, name, window, cx));
+                assert!(is_panel_open(&area, name, cx), "{name} did not open");
+                view.update(cx, |v, cx| close_panel(&v.wb, name, window, cx));
+                if is_panel_open(&area, name, cx) {
+                    stuck.push(name);
+                }
+            }
+            assert!(stuck.is_empty(), "panels that cannot be closed: {stuck:?}");
         });
     }
 

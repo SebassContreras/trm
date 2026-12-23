@@ -16,11 +16,11 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{catalogue::DAEMONS_PANEL_NAME, small_button};
+use super::{catalogue::DAEMONS_PANEL_NAME, small_button, tool_panel::ToolPanel};
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, DIVIDER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TEXT_COLOR,
     TEXT_MUTED, TEXT_PRIMARY,
-    client::Status,
+    client::{Handle, Status},
     daemons::{DaemonEntry, DaemonId, DaemonManager, DaemonTransport, slug_for_name},
 };
 
@@ -696,6 +696,11 @@ impl DaemonsPanel {
         }
         card.child(actions)
     }
+}
+
+impl ToolPanel for DaemonsPanel {
+    /// Lists every daemon through `DaemonManager`, so there is no single one to follow.
+    fn set_handle(&mut self, _: Handle) {}
 }
 
 impl BasePanel for DaemonsPanel {

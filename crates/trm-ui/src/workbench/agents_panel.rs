@@ -17,6 +17,7 @@ use super::{
     cards::{cards_for_tab, status_label},
     catalogue::AGENTS_PANEL_NAME,
     git_strip::render_git_strip_wrapped,
+    tool_panel::ToolPanel,
 };
 use crate::{
     BAR_COLOR, BORDER_COLOR, DANGER_COLOR, FOCUS_COLOR, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
@@ -35,8 +36,10 @@ impl AgentsPanel {
             focus: cx.focus_handle(),
         }
     }
+}
 
-    pub fn set_handle(&mut self, handle: Handle) {
+impl ToolPanel for AgentsPanel {
+    fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }

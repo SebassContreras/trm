@@ -11,7 +11,7 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{catalogue::PROCESSES_PANEL_NAME, small_button, unix_now};
+use super::{catalogue::PROCESSES_PANEL_NAME, small_button, tool_panel::ToolPanel, unix_now};
 use crate::{
     BAR_COLOR, DANGER_COLOR, SIDEBAR_COLOR, TAB_ACTIVE_COLOR, TEXT_COLOR,
     client::Handle,
@@ -32,8 +32,10 @@ impl ProcessesPanel {
             state: ProcessesState::default(),
         }
     }
+}
 
-    pub fn set_handle(&mut self, handle: Handle) {
+impl ToolPanel for ProcessesPanel {
+    fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }

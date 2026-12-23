@@ -15,7 +15,9 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{catalogue::GIT_PANEL_NAME, git_strip::render_git_strip, small_button};
+use super::{
+    catalogue::GIT_PANEL_NAME, git_strip::render_git_strip, small_button, tool_panel::ToolPanel,
+};
 use crate::{
     BAR_COLOR, BORDER_COLOR, FOCUS_COLOR, FONT_FAMILY, SIDEBAR_COLOR, TAB_ACTIVE_COLOR,
     TEXT_COLOR, TEXT_MUTED,
@@ -35,8 +37,10 @@ impl GitPanel {
             focus: cx.focus_handle(),
         }
     }
+}
 
-    pub fn set_handle(&mut self, handle: Handle) {
+impl ToolPanel for GitPanel {
+    fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }

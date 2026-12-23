@@ -14,6 +14,8 @@ mod keymap;
 mod keys;
 mod palette;
 mod processes_panel;
+mod schedule;
+mod theme;
 mod transport;
 mod workbench;
 mod wsl_path;
@@ -36,7 +38,7 @@ use geometry::{Direction, DividerPlace, Rect, neighbor};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Div, FocusHandle, Focusable as _, FontStyle, FontWeight,
     Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point as GpuiPoint, Render, SharedString, Size, StrikethroughStyle,
+    Pixels, Point as GpuiPoint, Render, SharedString, Size, StrikethroughStyle,
     Task, TaskExt as _, TextAlign, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowOptions,
     canvas, div, fill, font,
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
@@ -99,7 +101,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            theme::install(cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("trm".into()),
@@ -612,7 +614,7 @@ impl TerminalView {
                     );
                     self.workbench
                         .cron_project
-                        .update(cx, |panel, cx| panel.open_new_job_form(Some(project), cx));
+                        .update(cx, |panel, cx| panel.open_new_job_form(Some(project), window, cx));
                 } else {
                     workbench::open_or_focus_panel(
                         &self.workbench,
@@ -622,7 +624,7 @@ impl TerminalView {
                     );
                     self.workbench
                         .cron_global
-                        .update(cx, |panel, cx| panel.open_new_job_form(None, cx));
+                        .update(cx, |panel, cx| panel.open_new_job_form(None, window, cx));
                 }
             }
             Entry::NewProject | Entry::SetTimezone => {}
@@ -1199,43 +1201,6 @@ fn status_color(status: AgentStatus) -> u32 {
         AgentStatus::Done => 0x22c55e,
         AgentStatus::Idle => 0x888888,
     }
-}
-
-pub(crate) fn pick_project_folder_with_handle(handle: Handle, cx: &mut App) {
-    let rx = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some("Select project folder".into()),
-    });
-    let distro = env::var("WSL_DISTRO_NAME").ok();
-    cx.spawn(async move |_cx| {
-        let Ok(Ok(Some(paths))) = rx.await else {
-            return;
-        };
-        let Some(chosen) = paths.into_iter().next() else {
-            return;
-        };
-        let raw = chosen.to_string_lossy().into_owned();
-        match wsl_path::classify(&raw, distro.as_deref()) {
-            wsl_path::WindowsPathKind::WslLinux(linux_path) => {
-                let name = wsl_path::folder_name(&linux_path);
-                handle.new_project(name, linux_path);
-            }
-            wsl_path::WindowsPathKind::DrivePath(win_path) => {
-                handle.resolve_windows_path(win_path);
-            }
-            wsl_path::WindowsPathKind::OtherDistro(other) => {
-                handle.set_notice(format!(
-                    "Distro {other:?} is not the active WSL distro (multi-node support is planned in Epic #8)."
-                ));
-            }
-            wsl_path::WindowsPathKind::Unsupported(reason) => {
-                handle.set_notice(format!("Unsupported folder path: {reason}"));
-            }
-        }
-    })
-    .detach();
 }
 
 pub(crate) fn status_dot(status: AgentStatus) -> Div {
