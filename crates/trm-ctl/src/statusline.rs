@@ -1,6 +1,6 @@
 //! Implements `trm statusline`: parses status-line JSON from `claude`, `agy` or `opencode`,
-//! forwards model/effort/cycle-mode telemetry to `trm-daemon`, and optionally wraps the
-//! user's existing command so their terminal status line remains unchanged.
+//! forwards model/effort/cycle-mode telemetry and plan limits to `trm-daemon`, and optionally
+//! wraps the user's existing command so their terminal status line remains unchanged.
 
 use std::{
     io::{Read as _, Write as _},
@@ -12,7 +12,10 @@ use std::{
 };
 
 use serde_json::Value;
-use trm_proto::{AgentStatusLine, ClientMessage, SessionId, is_valid_agent_session_id};
+use trm_proto::{
+    AgentStatusLine, ClientMessage, SessionId, UsageGroup, UsageWindow, UsageWindowKind,
+    is_valid_agent_session_id,
+};
 
 use crate::{Conn, socket_path};
 
@@ -36,8 +39,12 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
 
     let info = parse_status_line_value(&value, agent.as_deref(), fallback_effort.as_deref());
     let session_id = parse_session_id_value(&value);
-    if info.is_some() || session_id.is_some() {
-        send_status_line(socket_arg, info, session_id);
+    let usage = match agent.as_deref() {
+        Some("agy") => parse_agy_quota(&value),
+        _ => Vec::new(),
+    };
+    if info.is_some() || session_id.is_some() || !usage.is_empty() {
+        send_status_line(socket_arg, info, session_id, usage);
     }
 
     if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -142,6 +149,58 @@ fn parse_session_id_value(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Reads the plan limits in `quota`, an object of buckets named `<models>-5h` or
+/// `<models>-weekly`. It is `null` until `agy` has asked its server.
+fn parse_agy_quota(value: &Value) -> Vec<UsageGroup> {
+    let Some(buckets) = value.get("quota").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<(&str, Vec<UsageWindow>)> = Vec::new();
+    for (kind, suffix) in [
+        (UsageWindowKind::Session, "-5h"),
+        (UsageWindowKind::Week, "-weekly"),
+    ] {
+        for (id, bucket) in buckets {
+            let Some(models) = id.strip_suffix(suffix) else {
+                continue;
+            };
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(fraction) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let window = UsageWindow {
+                kind,
+                remaining_percent: (fraction.clamp(0.0, 1.0) * 100.0).round() as u8,
+                resets_at: bucket
+                    .get("reset_time")
+                    .and_then(Value::as_str)
+                    .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+                    .map(jiff::Timestamp::as_second),
+            };
+            match groups.iter_mut().find(|(name, _)| *name == models) {
+                Some((_, windows)) => windows.push(window),
+                None => groups.push((models, vec![window])),
+            }
+        }
+    }
+    // agy's own models are the main group.
+    groups.sort_by_key(|(models, _)| *models != "gemini");
+    groups
+        .into_iter()
+        .map(|(models, windows)| UsageGroup {
+            name: match models {
+                "gemini" => "Gemini",
+                "3p" => "Claude and GPT",
+                other => other,
+            }
+            .to_owned(),
+            windows,
+        })
+        .collect()
+}
+
 fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = value;
     for key in path {
@@ -185,6 +244,7 @@ fn send_status_line(
     socket_arg: Option<PathBuf>,
     status_line: Option<AgentStatusLine>,
     session_id: Option<String>,
+    usage: Vec<UsageGroup>,
 ) {
     send_daemon_message(socket_arg, move |session, token| {
         ClientMessage::AgentStatusLine {
@@ -192,6 +252,7 @@ fn send_status_line(
             token,
             status_line,
             session_id,
+            usage,
         }
     });
 }
@@ -297,6 +358,59 @@ mod tests {
                 cycle_mode: Some("accept-edits".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn parses_agy_quota_with_its_own_models_first() -> Result<(), Box<dyn std::error::Error>> {
+        // As sent by agy 1.6.4.
+        let value: Value = serde_json::from_str(
+            r#"{"quota":{
+                "3p-5h":{"remaining_fraction":1},
+                "3p-weekly":{"remaining_fraction":0.2154428,"reset_time":"2026-12-24T10:32:08Z","reset_in_seconds":7264},
+                "gemini-5h":{"remaining_fraction":0.9992461,"reset_time":"2026-12-24T12:58:07Z","reset_in_seconds":16023},
+                "gemini-weekly":{"remaining_fraction":0.33707732,"reset_time":"2026-12-28T06:48:29Z","reset_in_seconds":339445}
+            }}"#,
+        )?;
+        let window = |kind, remaining_percent, resets_at| UsageWindow {
+            kind,
+            remaining_percent,
+            resets_at,
+        };
+        assert_eq!(
+            parse_agy_quota(&value),
+            [
+                UsageGroup {
+                    name: "Gemini".to_owned(),
+                    windows: vec![
+                        window(UsageWindowKind::Session, 100, Some(1_798_117_087)),
+                        window(UsageWindowKind::Week, 34, Some(1_798_440_509)),
+                    ],
+                },
+                UsageGroup {
+                    name: "Claude and GPT".to_owned(),
+                    windows: vec![
+                        window(UsageWindowKind::Session, 100, None),
+                        window(UsageWindowKind::Week, 22, Some(1_798_108_328)),
+                    ],
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_agy_bucket_without_a_fraction_is_left_out() -> Result<(), Box<dyn std::error::Error>> {
+        for quota in [
+            "null",
+            "{}",
+            r#"{"gemini-weekly":{"remaining_amount":3}}"#,
+            r#"{"gemini-weekly":{"remaining_fraction":0.5,"disabled":true}}"#,
+            r#"{"gemini-monthly":{"remaining_fraction":0.5}}"#,
+        ] {
+            let value: Value = serde_json::from_str(&format!(r#"{{"quota":{quota}}}"#))?;
+            assert_eq!(parse_agy_quota(&value), [], "{quota}");
+        }
+        Ok(())
     }
 
     #[test]

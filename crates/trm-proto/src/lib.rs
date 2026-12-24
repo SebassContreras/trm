@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 21;
+pub const PROTOCOL_VERSION: u16 = 22;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1235,7 +1235,11 @@ pub enum ClientMessage {
         status_line: Option<AgentStatusLine>,
         /// Active agent conversation/session ID reported by the agent (`claude`, `agy`, `opencode`).
         session_id: Option<String>,
+        /// Plan limits of the account the agent runs with; empty when the payload had none.
+        usage: Vec<UsageGroup>,
     },
+    /// Asks how much of their plan limits the agents of this host have left.
+    GetAgentUsage,
     /// Runs `git fetch --prune` in the project (or `session`'s worktree) to update ahead/behind.
     GitFetch {
         project: ProjectId,
@@ -1344,6 +1348,42 @@ pub struct AgentStatusLine {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cycle_mode: Option<String>,
+}
+
+/// The two limits agent plans have: a short one that refills in hours, and a weekly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsageWindowKind {
+    Session,
+    Week,
+}
+
+/// What is left of one limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub kind: UsageWindowKind,
+    /// 0 to 100.
+    pub remaining_percent: u8,
+    /// Unix seconds at which the limit refills, if the agent said.
+    pub resets_at: Option<i64>,
+}
+
+/// Limits shared by a set of models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageGroup {
+    /// The models it covers; empty when it covers all of them.
+    pub name: String,
+    pub windows: Vec<UsageWindow>,
+}
+
+/// The plan limits of the account an agent is signed in with on the daemon host. They belong to
+/// the account, not to a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    pub agent: AgentKind,
+    /// The main group first. Empty when the agent answered without any limit.
+    pub groups: Vec<UsageGroup>,
+    /// Unix seconds at which the agent gave these figures.
+    pub read_at: i64,
 }
 
 /// Scope of a persisted workbench layout.
@@ -1636,6 +1676,11 @@ pub enum ServerMessage {
         session: SessionId,
         status_line: AgentStatusLine,
     },
+    /// Answer to `GetAgentUsage`, and sent again when a reading it started, or an agent, brings
+    /// newer figures. Only agents with a reading are listed.
+    AgentUsage {
+        usage: Vec<AgentUsage>,
+    },
     /// Broadcast whenever the daemon detects a change in a pane's git or worktree state.
     PaneGitChanged {
         session: SessionId,
@@ -1909,13 +1954,23 @@ mod tests {
                     cycle_mode: None,
                 }),
                 session_id: Some("sess-123".to_owned()),
+                usage: vec![UsageGroup {
+                    name: "Gemini".to_owned(),
+                    windows: vec![UsageWindow {
+                        kind: UsageWindowKind::Week,
+                        remaining_percent: 34,
+                        resets_at: Some(1_798_440_509),
+                    }],
+                }],
             },
             ClientMessage::AgentStatusLine {
                 session,
                 token: "tok-1".to_owned(),
                 status_line: None,
                 session_id: Some("ses_abc".to_owned()),
+                usage: Vec::new(),
             },
+            ClientMessage::GetAgentUsage,
         ];
         let mut wire = Vec::new();
         for message in &messages {

@@ -43,7 +43,7 @@ use rustix::{
 use trm_proto::{
     AgentKind, AgentStatus, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
     PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError,
-    ServerMessage, SessionId, TabId, TabInfo,
+    ServerMessage, SessionId, TabId, TabInfo, UsageGroup,
 };
 
 use crate::{
@@ -53,6 +53,7 @@ use crate::{
     reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
+    usage::UsageBook,
 };
 
 /// Interval between daemon-wide deduplicated git status checks for subscribed panes.
@@ -665,6 +666,7 @@ pub struct Sessions {
     removed_roots: Mutex<HashMap<ProjectId, String>>,
     /// Signals the background git monitor to scan immediately (or stop on drop).
     git_signal: Arc<(Mutex<GitSignal>, Condvar)>,
+    usage: UsageBook,
 }
 
 #[derive(Default)]
@@ -694,6 +696,7 @@ impl Sessions {
             preserve_rows: Mutex::new(HashSet::new()),
             removed_roots: Mutex::new(HashMap::new()),
             git_signal: Arc::clone(&git_signal),
+            usage: UsageBook::default(),
         });
         spawn_git_monitor(Arc::downgrade(&sessions), git_signal);
         sessions
@@ -707,6 +710,10 @@ impl Sessions {
             guard.nudge = true;
             cv.notify_one();
         }
+    }
+
+    pub fn usage(&self) -> &UsageBook {
+        &self.usage
     }
 
     pub fn store(&self) -> &Store {
@@ -740,13 +747,14 @@ impl Sessions {
 
     /// Validates the session token, persists any new agent conversation ID to SQLite before
     /// updating the in-memory cache (so transient DB errors retry on the next report), and
-    /// broadcasts structured status-line telemetry when present.
+    /// broadcasts structured status-line telemetry and plan limits when present.
     pub fn apply_status_line(
         &self,
         id: SessionId,
         token: &str,
         status_line: Option<trm_proto::AgentStatusLine>,
         session_id: Option<String>,
+        usage: Vec<UsageGroup>,
     ) -> Result<(), ProtocolError> {
         let session = self.get(id)?;
         session.check_token(token)?;
@@ -755,6 +763,19 @@ impl Sessions {
         }
         if let Some(status_line) = status_line {
             session.set_hook_status_line(status_line);
+        }
+        // Only agy sends its limits this way.
+        if !usage.is_empty()
+            && self.usage.record(
+                AgentKind::Agy,
+                usage,
+                jiff::Timestamp::now().as_second(),
+            )
+        {
+            let message = ServerMessage::AgentUsage {
+                usage: self.usage.latest(),
+            };
+            Session::broadcast(&mut lock(&session.subscribers), &message);
         }
         Ok(())
     }

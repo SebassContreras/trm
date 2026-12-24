@@ -22,6 +22,7 @@ mod processes_panel;
 mod schedule;
 mod theme;
 mod transport;
+mod usage;
 mod workbench;
 mod wsl_path;
 
@@ -69,6 +70,7 @@ use trm_proto::{ProjectId, SplitAxis, TabId};
 use workbench::{
     catalogue::{PANEL_CATALOGUE, panels_menu_entries},
     controls::{button_row, keep_control_keys, notice, text_button},
+    usage_meter::UsageMeter,
 };
 
 const DAEMON_PATH_VAR: &str = "TRM_WSL_DAEMON";
@@ -190,6 +192,7 @@ struct TerminalView {
     daemons: daemons::DaemonManager,
     focus: FocusHandle,
     workbench: workbench::Workbench,
+    usage_meter: Entity<UsageMeter>,
     keymap: Keymap,
     /// Problems found in the keybindings file, shown until the first successful action.
     keymap_problems: Vec<String>,
@@ -280,6 +283,8 @@ impl TerminalView {
         let _ = handle.take_copied();
         self._watch_task = Self::spawn_dirty_watcher(handle.clone(), window, cx);
         self.workbench.set_handle(handle.clone(), cx);
+        self.usage_meter
+            .update(cx, |meter, cx| meter.set_handle(handle.clone(), cx));
         self.workbench.cron_global.update(cx, |panel, cx| {
             panel.set_daemon_name(Some(daemon_name));
             cx.notify();
@@ -450,11 +455,13 @@ impl TerminalView {
         })
         .detach();
 
+        let usage_meter = cx.new(|_| UsageMeter::new(handle.clone()));
         Self {
             handle,
             daemons,
             focus,
             workbench,
+            usage_meter,
             keymap,
             keymap_problems,
             palette: None,
@@ -494,6 +501,9 @@ impl TerminalView {
         }
         if dirty.contains(DirtyFlags::SETTINGS) {
             self.workbench.settings.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::USAGE) {
+            self.usage_meter.update(cx, |_, cx| cx.notify());
         }
         if dirty.contains(DirtyFlags::CHROME) {
             cx.notify();
@@ -1019,6 +1029,7 @@ impl TerminalView {
                     .h(px(STATUS_HEIGHT))
                     .py(px(0.0))
                     .left(div().truncate().text_color(color).child(text))
+                    .right(self.usage_meter.clone())
                     .right(panels)
                     .right(settings),
             )
@@ -1650,7 +1661,10 @@ mod gpui_tests {
         component::Root,
         test::TestWindowExt as _,
     };
-    use trm_proto::{ClientMessage, Layout, PaneInfo, ServerMessage, SessionId, TabInfo};
+    use trm_proto::{
+        AgentKind, AgentUsage, ClientMessage, Layout, PaneInfo, ServerMessage, SessionId, TabInfo,
+        UsageGroup, UsageWindow, UsageWindowKind,
+    };
 
     use super::*;
     use crate::client::TestDaemon;
@@ -2048,6 +2062,57 @@ mod gpui_tests {
                 assert_eq!(typed_into_shell(&daemon), "ls");
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_plan_limits_open_a_card_that_keeps_its_keys(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+        let shown = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(id).is_some()
+            })
+        };
+        assert!(!shown(cx, "usage-meter"));
+
+        let now = jiff::Timestamp::now().as_second();
+        let usage = |agent, group: &str, remaining_percent| AgentUsage {
+            agent,
+            groups: vec![UsageGroup {
+                name: group.to_owned(),
+                windows: vec![UsageWindow {
+                    kind: UsageWindowKind::Week,
+                    remaining_percent,
+                    resets_at: Some(now + 3600),
+                }],
+            }],
+            read_at: now,
+        };
+        daemon.answer(ServerMessage::AgentUsage {
+            usage: vec![
+                usage(AgentKind::Agy, "Gemini", 34),
+                usage(AgentKind::Claude, "", 52),
+            ],
+        });
+        view.update(cx, |view, cx| view.apply_dirty(DirtyFlags::USAGE, cx));
+        cx.run_until_parked();
+        assert!(shown(cx, "usage-meter"));
+        assert!(!shown(cx, "usage-claude-0-Week"));
+
+        focus_terminal(&view, cx);
+        commands(&daemon);
+        cx.update(|window, cx| window.click("usage-meter", cx));
+        cx.run_until_parked();
+        assert!(shown(cx, "usage-claude-0-Week"));
+        assert!(shown(cx, "usage-agy-0-Week"));
+        cx.simulate_input("rm");
+        cx.simulate_keystrokes("enter escape");
+        cx.run_until_parked();
+        assert_eq!(commands(&daemon), []);
+        assert!(!shown(cx, "usage-claude-0-Week"));
+        cx.simulate_input("ls");
+        assert_eq!(typed_into_shell(&daemon), "ls");
     }
 
     #[gpui_kit::test]

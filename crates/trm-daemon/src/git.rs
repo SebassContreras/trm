@@ -76,7 +76,7 @@ const LOCAL_LIMIT: Duration = Duration::from_secs(30);
 const SLOW_LIMIT: Duration = Duration::from_secs(120);
 
 /// Sends the first `limit` bytes of `source`, then reads the rest so its writer never waits.
-fn read_in_background(
+pub(crate) fn read_in_background(
     mut source: impl Read + Send + 'static,
     limit: u64,
 ) -> Receiver<io::Result<Vec<u8>>> {
@@ -91,8 +91,9 @@ fn read_in_background(
     receive
 }
 
-/// Kills git and its helpers (`ssh`, filters), which share its process group.
-fn kill_group(child: &mut Child) {
+/// Kills git and its helpers (`ssh`, filters), which share its process group. Also for any other
+/// child started in a group of its own.
+pub(crate) fn kill_group(child: &mut Child) {
     if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         // Already dead is fine.
         let _ = kill_process_group(group, Signal::KILL);

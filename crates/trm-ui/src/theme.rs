@@ -87,6 +87,10 @@ pub const EFFORT_HIGH: u32 = 0xe88940;
 pub const EFFORT_XHIGH: u32 = 0xe05252;
 pub const EFFORT_MAX: u32 = 0xb374e0;
 
+// Agents: their logos, in the colors of the official files, which must not be changed.
+pub const CLAUDE_LOGO: u32 = 0xd97757;
+pub const ANTIGRAVITY_LOGO: u32 = WHITE;
+
 /// Tint of an agent card for the mode the agent runs in.
 pub struct ModeTint {
     pub bg: u32,
@@ -319,6 +323,18 @@ mod tests {
                     check(&format!("status on a {name} card"), t.primary, back, 3.0);
                     check(&format!("close on a {name} card"), t.danger, back, 3.0);
                 }
+            }
+            for (name, logo) in [
+                ("claude logo", CLAUDE_LOGO),
+                ("antigravity logo", ANTIGRAVITY_LOGO),
+            ] {
+                for back in [BAR_COLOR, DIVIDER_COLOR, SIDEBAR_COLOR] {
+                    check(name, fixed(logo), fixed(back), 3.0);
+                }
+            }
+            for back in [DIVIDER_COLOR, CONTROL_HOVER] {
+                check("low limit on a hover", t.warning, fixed(back), 4.5);
+                check("critical limit on a hover", t.danger, fixed(back), 4.5);
             }
             check("check mark", t.primary_foreground, t.primary, 3.0);
             assert!(failures.is_empty(), "{failures:#?}");

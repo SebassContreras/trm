@@ -21,6 +21,7 @@ pub mod processes_panel_view;
 pub mod projects_panel;
 pub mod settings_panel;
 pub mod tool_panel;
+pub mod usage_meter;
 pub mod worktree_form;
 
 use std::{

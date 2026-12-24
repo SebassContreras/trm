@@ -13,3 +13,4 @@ pub mod serve;
 pub mod session;
 pub mod snapshot;
 pub mod storage;
+pub mod usage;

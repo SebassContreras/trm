@@ -15,7 +15,7 @@ use std::{
 use tempfile::TempDir;
 use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, Placement, ProjectId, ProtocolError,
-    ServerMessage, SessionId, TabId, read_frame, write_frame,
+    ServerMessage, SessionId, TabId, UsageWindowKind, read_frame, write_frame,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -400,6 +400,112 @@ time.sleep(0.3)
     assert_eq!(
         client.next_agent_status(pane.id)?,
         (AgentKind::Agy, AgentStatus::Idle)
+    );
+    Ok(())
+}
+
+/// What an agent has left: `(agent, group, window, percent)`.
+type Left = (AgentKind, String, UsageWindowKind, u8);
+
+fn next_usage(client: &mut Client) -> Result<Vec<Left>, Box<dyn Error>> {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        let Some(message) = read_frame::<ServerMessage, _>(&mut client.stream)? else {
+            return Err("daemon closed the connection".into());
+        };
+        if let ServerMessage::AgentUsage { usage } = message {
+            return Ok(usage
+                .into_iter()
+                .flat_map(|u| u.groups.into_iter().map(move |g| (u.agent, g)))
+                .flat_map(|(agent, group)| {
+                    group
+                        .windows
+                        .into_iter()
+                        .map(move |w| (agent, group.name.clone(), w.kind, w.remaining_percent))
+                })
+                .collect());
+        }
+    }
+    Err("timed out waiting for AgentUsage".into())
+}
+
+#[test]
+fn plan_limits_come_from_claude_usage_and_the_agy_statusline() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let asked = dir.path().join("asked");
+    write_executable(
+        &bin_dir.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+printf '%s\n' '{{"type":"result","result":"Current session: 19% used · resets Dec 24, 1:10pm (Europe/Madrid)\nCurrent week (all models): 48% used"}}'
+"#,
+            asked.display()
+        ),
+    )?;
+    write_executable(
+        &bin_dir.join("agy"),
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+for quota in [None, {"gemini-weekly": {"remaining_fraction": 0.337}}]:
+    subprocess.run(
+        settings["statusLine"]["command"],
+        shell=True,
+        input=json.dumps({"agent_state": "idle", "quota": quota}).encode(),
+        check=True,
+    )
+time.sleep(30)
+"#,
+    )?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let claude = [
+        (AgentKind::Claude, String::new(), UsageWindowKind::Session, 81),
+        (AgentKind::Claude, String::new(), UsageWindowKind::Week, 52),
+    ];
+
+    // Nothing is known at first; the answer of claude follows without asking again.
+    write_frame(&mut client.stream, &ClientMessage::GetAgentUsage)?;
+    assert_eq!(next_usage(&mut client)?, []);
+    assert_eq!(next_usage(&mut client)?, claude);
+
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    write_frame(
+        &mut client.stream,
+        &ClientMessage::CreatePane {
+            tab,
+            name: None,
+            cols: 100,
+            rows: 30,
+            placement: Placement::ColumnsEqual,
+            command: Some(vec!["agy".to_owned()]),
+            cwd: None,
+        },
+    )?;
+    let mut both = claude.to_vec();
+    both.push((
+        AgentKind::Agy,
+        "Gemini".to_owned(),
+        UsageWindowKind::Week,
+        34,
+    ));
+    assert_eq!(next_usage(&mut client)?, both);
+
+    // Another client gets the same readings, and claude is not asked again so soon.
+    let mut other = daemon.client()?;
+    write_frame(&mut other.stream, &ClientMessage::GetAgentUsage)?;
+    assert_eq!(next_usage(&mut other)?, both);
+    assert_eq!(
+        fs::read_to_string(&asked)?,
+        "-p /usage --safe-mode --no-session-persistence --output-format json\n"
     );
     Ok(())
 }

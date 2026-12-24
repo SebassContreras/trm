@@ -8,12 +8,36 @@ use std::borrow::Cow;
 use gpui_kit::{
     AssetSource, Result, SharedString,
     assets::{Assets, icon_assets},
+    component::Icon,
+    prelude::Styled as _,
+    rgb,
 };
+use trm_proto::AgentKind;
+
+use crate::theme;
 
 icon_assets!(
     ExtraIcons,
     [Circle, CircleDot, FileSymlink, Pencil, Plug, Trash, Unplug]
 );
+
+/// The logo of an agent, in its own color. The files are the official ones, unchanged: "Claude
+/// Spark" from <https://www.anthropic.com/press-kit> and the white Antigravity symbol from
+/// <https://antigravity.google/press>. Both are trademarks: do not redraw or recolor them.
+pub fn agent_logo(agent: AgentKind) -> Option<Icon> {
+    let (svg, color): (&[u8], u32) = match agent {
+        AgentKind::Claude => (
+            include_bytes!("../assets/brands/claude.svg"),
+            theme::CLAUDE_LOGO,
+        ),
+        AgentKind::Agy => (
+            include_bytes!("../assets/brands/antigravity.svg"),
+            theme::ANTIGRAVITY_LOGO,
+        ),
+        AgentKind::Opencode => return None,
+    };
+    Some(Icon::default().data(svg).text_color(rgb(color)))
+}
 
 pub struct AppAssets;
 

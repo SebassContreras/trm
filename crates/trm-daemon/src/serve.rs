@@ -12,6 +12,7 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
+    time::Instant,
 };
 
 use trm_proto::{
@@ -29,6 +30,7 @@ use crate::{
     reaper::Process,
     session::{NewPane, Sessions},
     storage::Store,
+    usage,
 };
 
 /// Messages queued per connection before producers (PTY pumps) must wait for the client.
@@ -251,6 +253,33 @@ fn slow_rpc_loop(
             return;
         }
     }
+}
+
+/// Answers with the readings there are. If it is time to ask Claude Code again, that goes on in
+/// a thread of its own, so that git and the rest never wait for it, and its answer follows.
+fn send_agent_usage(
+    sessions: &Arc<Sessions>,
+    queue: &SyncSender<ServerMessage>,
+) -> Result<(), ConnectionError> {
+    let latest = |sessions: &Sessions| ServerMessage::AgentUsage {
+        usage: sessions.usage().latest(),
+    };
+    send(queue, latest(sessions))?;
+    if sessions.usage().claim_claude(Instant::now()) {
+        let sessions = Arc::clone(sessions);
+        let queue = queue.clone();
+        thread::spawn(move || match usage::ask_claude() {
+            Ok(groups) => {
+                let read_at = jiff::Timestamp::now().as_second();
+                if sessions.usage().record(AgentKind::Claude, groups, read_at) {
+                    // The client may be gone; the next one gets the reading anyway.
+                    let _ = queue.send(latest(&sessions));
+                }
+            }
+            Err(e) => log_line(&format!("cannot read the limits of claude: {e}")),
+        });
+    }
+    Ok(())
 }
 
 fn enqueue_slow(
@@ -476,12 +505,15 @@ fn serve_requests(
                 token,
                 status_line,
                 session_id,
+                usage,
             } => {
-                if let Err(e) = sessions.apply_status_line(session, &token, status_line, session_id)
+                if let Err(e) =
+                    sessions.apply_status_line(session, &token, status_line, session_id, usage)
                 {
                     send(queue, ServerMessage::Error(e))?;
                 }
             }
+            ClientMessage::GetAgentUsage => send_agent_usage(sessions, queue)?,
             ClientMessage::ResolveWindowsPath { path } => enqueue_slow(
                 slow_tx,
                 queue,

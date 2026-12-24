@@ -28,7 +28,7 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, ClientMessage, CronArtifactInfo,
+    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, AgentUsage, ClientMessage, CronArtifactInfo,
     CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, FrameError, Layout,
     PROTOCOL_VERSION, PaneGitInfo, PaneInfo,
     Placement, ProcessInfo, ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId,
@@ -300,6 +300,8 @@ pub struct Model {
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
     /// Latest structured status-line telemetry reported by `trm statusline` per pane.
     pub status_lines: HashMap<SessionId, AgentStatusLine>,
+    /// Plan limits of the agents on the daemon host, in a fixed order.
+    pub usage: Vec<AgentUsage>,
     /// Live daemon-computed git/worktree summary per pane (independent of agents).
     pub pane_git: HashMap<SessionId, PaneGitInfo>,
     /// Known git worktrees per project.
@@ -384,6 +386,7 @@ impl Model {
             focused: None,
             agents: HashMap::new(),
             status_lines: HashMap::new(),
+            usage: Vec::new(),
             pane_git: HashMap::new(),
             worktrees: HashMap::new(),
             launch_worktree: HashMap::new(),
@@ -669,7 +672,8 @@ impl DirtyFlags {
     pub const CRON: Self = Self(1 << 6);
     pub const PROCESSES: Self = Self(1 << 7);
     pub const SETTINGS: Self = Self(1 << 8);
-    pub const ALL: Self = Self((1 << 9) - 1);
+    pub const USAGE: Self = Self(1 << 9);
+    pub const ALL: Self = Self((1 << 10) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1248,6 +1252,8 @@ impl Handle {
             job: None,
             limit: CRON_RUNS_SHOWN,
         });
+        // The daemon answers with what it knows and decides itself when to ask the agents.
+        self.shared.post(ClientMessage::GetAgentUsage);
         // The source-control panel stays current by polling while it is open.
         let (wanted, diff, processes_wanted, active_project) = {
             let model = lock(&self.shared.model);
@@ -2156,6 +2162,11 @@ impl Shared {
                     .status_lines
                     .insert(session, status_line);
                 DirtyFlags::AGENTS
+            }
+            ServerMessage::AgentUsage { mut usage } => {
+                usage.sort_by_key(|u| u.agent != AgentKind::Claude);
+                lock(&self.model).usage = usage;
+                DirtyFlags::USAGE
             }
             ServerMessage::PaneGitChanged { session, git } => {
                 let mut model = lock(&self.model);
