@@ -1,5 +1,5 @@
-//! The plan limits in the status bar: the tightest one of each agent, and all of them in a card
-//! that opens over it.
+//! The plan limits in the status bar: what is left of the session of each agent, and all of them
+//! in a card that opens over it.
 
 use gpui_kit::{
     Anchor, App, Context, Div, Hsla, IntoElement, Render, Window,
@@ -51,8 +51,8 @@ impl Render for UsageMeter {
         let sentences: Vec<String> = agents.iter().map(|a| usage::sentence(a, now)).collect();
         let sentences = sentences.join("\n");
         let figures = agents.iter().map(|agent| {
-            let color = usage::tightest(agent, now)
-                .map_or(cx.theme().muted_foreground, |(_, percent)| {
+            let color = usage::session_left(agent, now)
+                .map_or(cx.theme().muted_foreground, |percent| {
                     level_color(percent, cx)
                 });
             div()

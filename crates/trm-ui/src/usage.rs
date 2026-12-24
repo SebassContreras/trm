@@ -33,39 +33,38 @@ pub fn left(window: &UsageWindow, now: i64) -> Option<u8> {
         .then_some(window.remaining_percent)
 }
 
-/// The limit of the main group that will run out first.
-pub fn tightest(usage: &AgentUsage, now: i64) -> Option<(UsageWindowKind, u8)> {
-    usage
-        .groups
-        .first()?
-        .windows
-        .iter()
-        .filter_map(|window| Some((window.kind, left(window, now)?)))
-        .min_by_key(|(_, percent)| *percent)
+/// What is left of one limit of the main group, if it is known.
+fn main_left(usage: &AgentUsage, kind: UsageWindowKind, now: i64) -> Option<u8> {
+    let windows = &usage.groups.first()?.windows;
+    left(windows.iter().find(|window| window.kind == kind)?, now)
+}
+
+/// What is left of the 5-hour session, which is what the status bar shows.
+pub fn session_left(usage: &AgentUsage, now: i64) -> Option<u8> {
+    main_left(usage, UsageWindowKind::Session, now)
 }
 
 /// The figure in the status bar. `~` marks one that may have changed since.
 pub fn figure(usage: &AgentUsage, now: i64) -> String {
-    match tightest(usage, now) {
-        Some((_, percent)) if is_stale(usage, now) => format!("~{percent}%"),
-        Some((_, percent)) => format!("{percent}%"),
+    match session_left(usage, now) {
+        Some(percent) if is_stale(usage, now) => format!("~{percent}%"),
+        Some(percent) => format!("{percent}%"),
         None => "—".to_owned(),
     }
 }
 
-/// The figure in words, for the tooltip and screen readers.
+/// Both limits in words, for the tooltip and screen readers.
 pub fn sentence(usage: &AgentUsage, now: i64) -> String {
-    let name = usage.agent.name();
-    match tightest(usage, now) {
-        Some((kind, percent)) => {
-            let period = match kind {
-                UsageWindowKind::Session => "session",
-                UsageWindowKind::Week => "week",
-            };
-            format!("{name}: {percent}% of the {period} left")
-        }
-        None => format!("{name}: limit unknown"),
-    }
+    let said = |kind| {
+        main_left(usage, kind, now)
+            .map_or_else(|| "unknown".to_owned(), |percent| format!("{percent}% left"))
+    };
+    format!(
+        "{}: 5-hour session {}, week {}",
+        usage.agent.name(),
+        said(UsageWindowKind::Session),
+        said(UsageWindowKind::Week)
+    )
 }
 
 fn is_stale(usage: &AgentUsage, now: i64) -> bool {
@@ -129,14 +128,17 @@ mod tests {
     }
 
     #[test]
-    fn shows_the_tightest_limit_of_the_main_group() {
+    fn shows_what_is_left_of_the_session_of_the_main_group() {
         let usage = agy(
-            window(UsageWindowKind::Session, 100, Some(NOW + 60)),
+            window(UsageWindowKind::Session, 81, Some(NOW + 9000)),
             window(UsageWindowKind::Week, 34, Some(NOW + 9000)),
         );
-        assert_eq!(figure(&usage, NOW), "34%");
-        assert_eq!(sentence(&usage, NOW), "agy: 34% of the week left");
-        assert_eq!(figure(&usage, NOW + STALE_AFTER + 1), "~34%");
+        assert_eq!(figure(&usage, NOW), "81%");
+        assert_eq!(
+            sentence(&usage, NOW),
+            "agy: 5-hour session 81% left, week 34% left"
+        );
+        assert_eq!(figure(&usage, NOW + STALE_AFTER + 1), "~81%");
     }
 
     #[test]
@@ -145,10 +147,13 @@ mod tests {
             window(UsageWindowKind::Session, 2, Some(NOW)),
             window(UsageWindowKind::Week, 34, Some(NOW + 60)),
         );
-        assert_eq!(tightest(&usage, NOW), Some((UsageWindowKind::Week, 34)));
-        assert_eq!(figure(&usage, NOW + 60), "—");
+        assert_eq!(figure(&usage, NOW), "—");
+        assert_eq!(
+            sentence(&usage, NOW),
+            "agy: 5-hour session unknown, week 34% left"
+        );
         usage.groups.clear();
-        assert_eq!(sentence(&usage, NOW), "agy: limit unknown");
+        assert_eq!(figure(&usage, NOW), "—");
     }
 
     #[test]
