@@ -1,7 +1,7 @@
 ---
 name: design-engineer
 description: GPUI 0.3 / gpui-kit 1.0 UI/UX designer, implementer and auditor for trm-ui. Use when the ui-ux skill hands off a whole workbench panel to build, redesign or audit in trm-ui, covering cx.theme() tokens, IconName / icon_named! icons, responsive DockArea layouts, interaction states and WCAG AA contrast (do not use for small visual tweaks — use ui-ux directly — non-visual Rust refactoring — use refactor — or diff/PR reviews — use review).
-tools: Read, Edit, Write, Bash, Glob, Grep
+tools: Read, Edit, Write, Bash
 model: sonnet
 maxTurns: 25
 skills:

@@ -50,6 +50,7 @@ If the change is one obvious edit, say it needs no plan and stop.
 ## While the epic runs
 
 - Take the first unblocked slice. If it proves the plan wrong, run **Refine** before continuing; do not patch around it.
+- For an `AFK` slice the user wants built unattended, give one `/goal` line to paste (both hosts have the command): its Definition of Done, the commands whose passing output proves it, what must not change, and a turn limit.
 - A slice is done when its Definition of Done is checked with fresh output. Then compare the remaining slices with what was learned.
 - Closing, rewriting or reordering published issues needs the user's approval, like creating them. An epic is closed when its goal works, even if optional slices are dropped.
 

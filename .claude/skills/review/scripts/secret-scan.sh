@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Scan the ADDED lines of a unified diff for likely secrets. Values are masked.
-# Usage: git diff | bash secret-scan.sh      (or: bash secret-scan.sh < change.diff)
+# Usage: git diff HEAD | bash secret-scan.sh      (or: bash secret-scan.sh < change.diff)
 # Exit code: 1 if anything was found, 0 otherwise. Heuristic: confirm each hit by reading the code.
 set -u
 

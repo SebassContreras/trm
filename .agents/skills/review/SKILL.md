@@ -9,13 +9,13 @@ Reads a change in `trm` and returns verified findings and one verdict. Never edi
 
 ## Steps
 
-1. **Fix the target.** Diff (`git diff`, `git diff <base>...HEAD`), PR number, crate or module path. For a PR run `gh pr view <n> --json title,body,closingIssuesReferences,files` and `gh pr diff <n>`; read each linked issue with `gh issue view`.
+1. **Fix the target.** Local changes (`git diff HEAD` plus the untracked files in `git status --short`), a branch (`git diff <base>...HEAD`), PR number, crate or module path. For a PR run `gh pr view <n> --json title,body,closingIssuesReferences,files` and `gh pr diff <n>`; read each linked issue with `gh issue view`.
 2. **Contrast with the task.** List acceptance criteria from the issue or PR body. Mark each `met`, `unmet` or `not evidenced`, with `file:line` proof. Flag changes outside scope. If there is no task text, say so and skip.
 3. **Read beyond the hunks.** Open the callers of every changed `pub`/`pub(crate)` signature, `trm-proto` wire message, SQLite schema, or RPC payload; most regressions sit outside the diff.
 4. **Run the passes** over the change:
    - **Correctness:** edge cases (empty, zero, UTF-8 boundaries, EOF, off-by-one), PTY race conditions and backpressure, `Snapshot` resync on slow clients, partial failure, swallowed errors, missing timeouts on I/O/subprocesses, tests that only cover the happy path.
    - **Security:** read [references/security-checklist.md](references/security-checklist.md) when the change touches FS RPC (`files.rs`), `git.rs` subprocesses, hooks/commands, SQLite queries, IPC sockets, `unsafe` code, or `Cargo.toml`/`Cargo.lock`. Specifically check project-root FS confinement (`../` traversal, symlink escapes) and subprocess argument injection.
-   - **Sensitive leaks:** run `git diff | bash "<this skill folder>/scripts/secret-scan.sh"` (scans added lines and masks values), then read by eye: tokens, keys, `.env`, `.db`/`.sock` artifacts, or raw PII/payloads in logs and error messages. Never print a secret value: cite `file:line` and kind only.
+   - **Sensitive leaks:** pipe the diff of step 1 into `bash "<this skill folder>/scripts/secret-scan.sh"` (scans added lines and masks values). An untracked or whole file goes in as `git diff --no-index /dev/null <file>`. Then read by eye: tokens, keys, `.env`, `.db`/`.sock` artifacts, or raw PII/payloads in logs and error messages. Never print a secret value: cite `file:line` and kind only.
    - **Engineering rules (`trm` `AGENTS.md` + `ARCHITECTURE.md`):**
      - **KISS & YAGNI:** flag layers, generic traits, options, or abstractions introduced for a single use with no test-double or boundary need.
      - **Dependency-first:** flag custom helpers that `std` or installed crates (`serde`, `postcard`, `thiserror`, `jiff`, `clap`, `rustix`, `rusqlite`, `alacritty_terminal`, `gpui-kit`) already provide.
@@ -36,7 +36,7 @@ Shape it like [evals/output.example.md](evals/output.example.md).
 
 - Task contrast (PR only): one line per criterion.
 - Findings by severity (`critical`, `major`, `minor`): `` `file:line` — [pass] issue → concrete fix ``.
-- One verdict: `APPROVE`, `REQUEST_CHANGES` or `NEEDS_TESTS`. Any `critical`, an `unmet` criterion, a hard-rule break (ConPTY, FS escape, `Hello`/`Pong`/`Error` wire break without `VersionMismatch` preservation, legacy backwards-compat shims, `.unwrap()` in prod) or a leaked secret blocks approval.
+- One verdict: `APPROVE`, `REQUEST_CHANGES` or `NEEDS_TESTS` (only missing tests or a `not evidenced` criterion block it). Any `critical` or `major`, an `unmet` criterion, a hard-rule break (ConPTY, FS escape, `Hello`/`Pong`/`Error` wire break without `VersionMismatch` preservation, legacy backwards-compat shims, `.unwrap()` in prod) or a leaked secret blocks approval.
 - Hand-offs, as a recommendation only: bugs to `debugger`, structure/splits to `refactor`, GPUI design/tokens/icons/responsive layout to `ui-ux`, missing tests to `qa-engineer`.
 
 ## Gotchas

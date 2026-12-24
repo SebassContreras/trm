@@ -1,7 +1,7 @@
 ---
 name: qa-engineer
 description: Writes, expands and runs unit, integration and real E2E tests in trm using cargo test (WSL openpty + Unix socket E2E suites in trm-daemon/tests/ and trm-ctl/tests/) and cargo.exe test / gpui_kit::test (Windows trm-ui). Use when asked to write tests, reproduce a bug with a failing test, or run QA verification (do not use for root-causing failures — use debugger — or read-only reviews — use review).
-tools: Read, Edit, Write, Bash, Glob, Grep
+tools: Read, Edit, Write, Bash
 model: sonnet
 maxTurns: 25
 ---

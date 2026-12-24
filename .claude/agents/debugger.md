@@ -1,7 +1,7 @@
 ---
 name: debugger
 description: Investigates bugs, failing tests, PTY/socket hangs, SQLite issues and regressions in trm through structured reproduction and root-cause isolation. Use when asked to diagnose a failure, isolate a regression, or apply a minimal verified fix (do not use for writing new test suites — use qa-engineer — refactoring — use refactor — or code reviews — use review).
-tools: Read, Edit, Write, Bash, Glob, Grep
+tools: Read, Edit, Write, Bash
 model: sonnet
 maxTurns: 25
 ---
