@@ -22,6 +22,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 - `crates/trm-proto/` — OS-free, UI-free `postcard` wire protocol (`u32` BE length prefix + `Hello` handshake), IDs, limits and RPC types.
 - `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite, single schema — recreated cleanly on version bump, no migrations), `agents.rs` (`claude`/`agy` hooks + heuristics), `opencode.rs` (OpenCode TUI plugin + heuristics), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
 - `crates/trm-ctl/` — CLI binary `trm` (`statusline`, control commands); depends **only** on `trm-proto`.
+- `skills/trm/` — skill that teaches agents of any project to use the `trm` CLI; the user links it into their global skills. Update it with the CLI.
 - `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `theme.rs` (the only file that defines app colors), `icons.rs` (embedded icons), `main.rs` (`TerminalView`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `controls.rs` shared controls, `floating_panel.rs`, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
 
 ## Skills & Subagents
