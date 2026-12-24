@@ -7,6 +7,8 @@ pub mod centre;
 pub mod controls;
 pub mod cron_form;
 pub mod cron_panel;
+mod daemon_form;
+mod daemon_steps;
 pub mod daemons_panel;
 pub mod files_panel;
 pub mod floating_panel;

@@ -39,11 +39,12 @@ use trm_proto::{
 use crate::{
     changes::{DiffView, GitView},
     closing::{self, CloseTarget, Closing},
+    askpass::{self, Answers},
     daemons::DaemonTransport,
     files::{Listing, Preview, parent_of},
     geometry::GridSpot,
     processes_panel::Target,
-    transport::{ChildKiller, SshFailureKind, StdioTransport, TransportError},
+    transport::{ChildKiller, SshAuth, SshFailureKind, SshServer, StdioTransport, TransportError},
     wsl_path,
 };
 
@@ -282,6 +283,8 @@ impl DirBrowse {
 
 pub struct Model {
     pub status: Status,
+    /// Fingerprint of the SSH host key that the user has to accept before connecting.
+    pub unknown_host_key: Option<String>,
     /// The last non-fatal problem the daemon reported.
     pub notice: Option<String>,
     pub projects: Vec<ProjectInfo>,
@@ -370,6 +373,7 @@ impl Model {
     fn new() -> Self {
         Self {
             status: Status::Connecting,
+            unknown_host_key: None,
             notice: None,
             projects: Vec::new(),
             tabs: Vec::new(),
@@ -756,13 +760,20 @@ impl Handle {
                 daemon_path,
                 socket,
             },
+            Answers::default(),
             cols,
             rows,
         )
     }
 
     /// Connects through the configured transport (`wsl.exe` or `ssh.exe`) on a background thread.
-    pub fn start_transport(transport: DaemonTransport, cols: u16, rows: u16) -> Self {
+    /// `answers` is for an SSH server that asks for a password or shows an unknown key.
+    pub fn start_transport(
+        transport: DaemonTransport,
+        answers: Answers,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
         let (requests, inbox) = sync_channel(REQUEST_QUEUE);
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
@@ -774,7 +785,7 @@ impl Handle {
             default_size: (cols, rows),
         });
         let worker = Arc::clone(&shared);
-        thread::spawn(move || worker.run(&transport, inbox));
+        thread::spawn(move || worker.run(&transport, &answers, inbox));
         Self { shared }
     }
 
@@ -802,6 +813,15 @@ impl Handle {
             default_size: (80, 24),
         });
         Self { shared }
+    }
+
+    /// A connection that `ssh` refused because nobody has accepted this host key yet.
+    #[cfg(test)]
+    pub fn unknown_key_for_test(key: &str) -> Self {
+        let handle = Self::disconnected_for_test();
+        lock(&handle.shared.model).unknown_host_key = Some(key.to_owned());
+        handle.shared.fail("first connection".to_owned());
+        handle
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&Model) -> R) -> R {
@@ -1781,8 +1801,13 @@ impl Shared {
         }
     }
 
-    fn run(self: &Arc<Self>, transport_cfg: &DaemonTransport, inbox: Receiver<ClientMessage>) {
-        let (transport_label, ssh_host, spawned) = match transport_cfg {
+    fn run(
+        self: &Arc<Self>,
+        transport_cfg: &DaemonTransport,
+        answers: &Answers,
+        inbox: Receiver<ClientMessage>,
+    ) {
+        let (transport_label, ssh_server, spawned) = match transport_cfg {
             DaemonTransport::Wsl {
                 distro,
                 daemon_path,
@@ -1796,19 +1821,26 @@ impl Shared {
                     socket.as_deref(),
                 ),
             ),
+            DaemonTransport::Ssh { server, .. }
+                if server.auth == SshAuth::Password && answers.password.is_none() =>
+            {
+                return self.fail(format!(
+                    "there is no saved password for `{}`; edit this daemon to enter it",
+                    server.host
+                ));
+            }
             DaemonTransport::Ssh {
-                host,
+                server,
                 wsl_distro,
-                via_wsl,
                 daemon_path,
                 socket,
             } => (
                 "ssh",
-                Some(host.as_str()),
+                Some(server),
                 StdioTransport::spawn_ssh(
-                    host,
+                    server,
+                    answers,
                     wsl_distro.as_deref(),
-                    *via_wsl,
                     daemon_path,
                     socket.as_deref(),
                 ),
@@ -1818,7 +1850,7 @@ impl Shared {
             Ok(transport) => transport,
             Err(e) => return self.fail(e.to_string()),
         };
-        self.talk(transport, transport_label, ssh_host, inbox, HANDSHAKE_LIMIT);
+        self.talk(transport, transport_label, ssh_server, inbox, HANDSHAKE_LIMIT);
     }
 
     /// Drives a started transport until it ends, and records why it did.
@@ -1826,7 +1858,7 @@ impl Shared {
         self: &Arc<Self>,
         transport: StdioTransport,
         transport_label: &str,
-        ssh_host: Option<&str>,
+        ssh_server: Option<&SshServer>,
         inbox: Receiver<ClientMessage>,
         handshake_limit: Duration,
     ) {
@@ -1859,7 +1891,16 @@ impl Shared {
                 Ok(true) => ClientError::NoAnswer(handshake_limit),
                 _ => e,
             };
-            let message = format_connection_failure(transport_label, ssh_host, &e, &stderr);
+            if let Some(server) = ssh_server
+                && let Some(key) = askpass::unknown_key(&stderr)
+            {
+                lock(&self.model).unknown_host_key = Some(key);
+                return self.fail(format!(
+                    "first connection to `{}`: confirm its key in the Daemons panel",
+                    server.host
+                ));
+            }
+            let message = format_connection_failure(transport_label, ssh_server, &e, &stderr);
             self.fail(message);
         }
     }
@@ -2571,12 +2612,12 @@ fn read_message(reader: &mut impl std::io::Read) -> Result<ServerMessage, Client
 
 fn format_connection_failure(
     transport_label: &str,
-    ssh_host: Option<&str>,
+    ssh_server: Option<&SshServer>,
     err: &ClientError,
     stderr: &str,
 ) -> String {
     if let ClientError::Daemon(ProtocolError::VersionMismatch { server, client }) = err {
-        let target = ssh_host.unwrap_or("local WSL");
+        let target = ssh_server.map_or("local WSL", |server| &server.host);
         return format!(
             "protocol version mismatch on {target} (daemon v{server}, UI v{client}); upgrade the matching binary on this node"
         );
@@ -2584,8 +2625,8 @@ fn format_connection_failure(
     if stderr.is_empty() {
         return err.to_string();
     }
-    if let Some(host) = ssh_host
-        && let Some(hint) = SshFailureKind::classify(stderr).hint(host)
+    if let Some(server) = ssh_server
+        && let Some(hint) = SshFailureKind::classify(stderr).hint(server)
     {
         return format!("{hint} ({transport_label}: {stderr})");
     }
@@ -3320,7 +3361,13 @@ mod tab_tests {
             server: 10,
             client: 12,
         });
-        let msg = format_connection_failure("ssh", Some("prod-box"), &mismatch, "");
+        let mut server = SshServer {
+            host: "prod-box".to_owned(),
+            user: Some("ana".to_owned()),
+            port: None,
+            auth: SshAuth::Key { via_wsl: false },
+        };
+        let msg = format_connection_failure("ssh", Some(&server), &mismatch, "");
         assert!(msg.contains("prod-box"));
         assert!(msg.contains("daemon v10"));
         assert!(msg.contains("UI v12"));
@@ -3328,7 +3375,7 @@ mod tab_tests {
         let closed = ClientError::Closed;
         let host_key_msg = format_connection_failure(
             "ssh",
-            Some("prod-box"),
+            Some(&server),
             &closed,
             "Host key verification failed.",
         );
@@ -3337,10 +3384,19 @@ mod tab_tests {
 
         let auth_msg = format_connection_failure(
             "ssh",
-            Some("prod-box"),
+            Some(&server),
             &closed,
             "Permission denied (publickey).",
         );
         assert!(auth_msg.contains("ssh-agent"));
+
+        server.auth = SshAuth::Password;
+        let auth_msg = format_connection_failure(
+            "ssh",
+            Some(&server),
+            &closed,
+            "ana@prod-box: Permission denied (publickey,password).",
+        );
+        assert!(auth_msg.contains("user and password"));
     }
 }

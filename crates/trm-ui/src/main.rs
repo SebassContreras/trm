@@ -4,6 +4,7 @@
 // A release build opened from a shortcut must not bring a console window with it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod askpass;
 mod blocks;
 mod changes;
 mod client;
@@ -100,6 +101,9 @@ const SELECTION_COLOR: Rgb = Rgb {
 };
 
 fn main() {
+    if let Some(code) = askpass::answer_ssh() {
+        std::process::exit(code);
+    }
     let daemon_path = variable(DAEMON_PATH_VAR).unwrap_or_else(|| "trm-daemon".to_owned());
     let socket = variable(SOCKET_VAR);
     let (keymap, problems) = load_keymap();
@@ -217,8 +221,15 @@ impl TerminalView {
             Some(path) => daemons::load_from(path, &daemon_path, socket.as_deref()),
             None => (daemons::default_config(&daemon_path, socket.as_deref()), None),
         };
-        let daemons =
-            daemons::DaemonManager::start(config, cfg_path, warning, INITIAL_COLS, INITIAL_ROWS);
+        let passwords = daemons::load_passwords(&config, cx);
+        let daemons = daemons::DaemonManager::start(
+            config,
+            passwords,
+            cfg_path,
+            warning,
+            INITIAL_COLS,
+            INITIAL_ROWS,
+        );
         let handle = daemons
             .active_handle()
             .unwrap_or_else(|| Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS));

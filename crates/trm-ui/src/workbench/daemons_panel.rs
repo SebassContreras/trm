@@ -1,18 +1,15 @@
 //! Dockable Daemons panel: configure WSL and SSH `trm-daemon` connections.
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Render, SharedString, Subscription, Window,
+    App, Context, Div, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render,
+    SharedString, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusTrapElement as _, Icon, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         alert::Alert,
-        button::{Button, ButtonGroup, ButtonVariants as _},
-        checkbox::Checkbox,
+        button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         empty::{Empty, EmptyContent},
-        form::{field, v_form},
-        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
     },
@@ -21,169 +18,24 @@ use gpui_kit::{
         FluentBuilder as _, InteractiveElement as _, ParentElement as _,
         StatefulInteractiveElement as _, Styled as _,
     },
-    px, rems,
+    px,
 };
 
 use super::{
     catalogue::DAEMONS_PANEL_NAME,
     controls::{
-        button_row, connection_status, empty_state, icon_button, keep_control_keys, text_button,
+        connection_status, empty_state, icon_button, keep_control_keys, text_button,
     },
+    daemon_form::DaemonForm,
     tool_panel::ToolPanel,
 };
 use crate::{
     client::{Handle, Status},
-    daemons::{DaemonEntry, DaemonId, DaemonManager, DaemonTransport, slug_for_name},
+    daemons::{DaemonEntry, DaemonId, DaemonManager, DaemonTransport, credential_url},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransportKind {
-    Wsl,
-    Ssh,
-}
-
-impl TransportKind {
-    const ALL: [Self; 2] = [Self::Wsl, Self::Ssh];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Wsl => "WSL",
-            Self::Ssh => "SSH",
-        }
-    }
-
-    fn target_label(self) -> &'static str {
-        match self {
-            Self::Wsl => "WSL distro (optional)",
-            Self::Ssh => "SSH host / alias",
-        }
-    }
-
-    fn target_placeholder(self) -> &'static str {
-        match self {
-            Self::Wsl => "default distro",
-            Self::Ssh => "user@host or ssh alias",
-        }
-    }
-}
-
-struct DaemonForm {
-    editing_id: Option<DaemonId>,
-    kind: TransportKind,
-    name: Entity<InputState>,
-    target: Entity<InputState>,
-    remote_wsl: Entity<InputState>,
-    daemon_path: Entity<InputState>,
-    socket: Entity<InputState>,
-    via_wsl: bool,
-    auto_connect: bool,
-    error: Option<SharedString>,
-    /// Holds Tab inside the form, so that it cannot wander into the terminal.
-    focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl DaemonForm {
-    /// The form for `entry`, or for a new SSH daemon.
-    fn new(
-        entry: Option<&DaemonEntry>,
-        window: &mut Window,
-        cx: &mut Context<DaemonsPanel>,
-    ) -> Self {
-        let (kind, target, remote_wsl, via_wsl) = match entry.map(|e| &e.transport) {
-            Some(DaemonTransport::Wsl { distro, .. }) => {
-                (TransportKind::Wsl, distro.clone(), None, false)
-            }
-            Some(DaemonTransport::Ssh {
-                host,
-                wsl_distro,
-                via_wsl,
-                ..
-            }) => (
-                TransportKind::Ssh,
-                Some(host.clone()),
-                wsl_distro.clone(),
-                *via_wsl,
-            ),
-            None => (TransportKind::Ssh, None, None, false),
-        };
-        let name = entry.map(|e| e.name.clone());
-        let daemon_path = entry.map_or("trm-daemon", |e| e.transport.daemon_path());
-        let socket = entry.and_then(|e| e.transport.socket());
-
-        let mut subscriptions = Vec::new();
-        let mut input = |placeholder: &'static str, value: &str| {
-            let value = value.to_owned();
-            let state = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .default_value(value)
-            });
-            subscriptions.push(cx.subscribe_in(
-                &state,
-                window,
-                |panel, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => panel.save_form(window, cx),
-                    InputEvent::Change => panel.edit_form(cx, |_| {}),
-                    InputEvent::Focus | InputEvent::Blur => {}
-                },
-            ));
-            state
-        };
-        Self {
-            editing_id: entry.map(|e| e.id.clone()),
-            kind,
-            name: input("e.g. Desarrollo", name.as_deref().unwrap_or_default()),
-            target: input(
-                kind.target_placeholder(),
-                target.as_deref().unwrap_or_default(),
-            ),
-            remote_wsl: input(
-                "none (Linux SSH)",
-                remote_wsl.as_deref().unwrap_or_default(),
-            ),
-            daemon_path: input("trm-daemon", daemon_path),
-            socket: input("default socket", socket.unwrap_or_default()),
-            via_wsl,
-            auto_connect: entry.is_none_or(|e| e.auto_connect),
-            error: None,
-            focus: cx.focus_handle(),
-            _subscriptions: subscriptions,
-        }
-    }
-
-    fn build_entry(&self, existing: &[DaemonEntry], cx: &App) -> DaemonEntry {
-        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        let optional = |input| Some(text(input)).filter(|value| !value.is_empty());
-        let name = text(&self.name);
-        let id = self
-            .editing_id
-            .clone()
-            .unwrap_or_else(|| slug_for_name(&name, existing));
-        let daemon_path = text(&self.daemon_path);
-        let socket = optional(&self.socket);
-        let transport = match self.kind {
-            TransportKind::Wsl => DaemonTransport::Wsl {
-                distro: optional(&self.target),
-                daemon_path,
-                socket,
-            },
-            TransportKind::Ssh => DaemonTransport::Ssh {
-                host: text(&self.target),
-                wsl_distro: optional(&self.remote_wsl),
-                via_wsl: self.via_wsl,
-                daemon_path,
-                socket,
-            },
-        };
-        DaemonEntry {
-            id,
-            name,
-            transport,
-            auto_connect: self.auto_connect,
-        }
-    }
-}
+/// Lists the fingerprints of the host keys of the computer it runs in.
+const SHOW_HOST_KEYS: &str = "ssh-keyscan localhost | ssh-keygen -lf -";
 
 pub struct DaemonsPanel {
     daemons: DaemonManager,
@@ -209,20 +61,21 @@ impl DaemonsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let form = DaemonForm::new(entry, window, cx);
+        let has_password = entry.is_some_and(|entry| self.daemons.has_password(&entry.id));
+        let form = DaemonForm::new(entry, has_password, window, cx);
         form.name.update(cx, |name, cx| name.focus(window, cx));
         self.form = Some(form);
         cx.notify();
     }
 
-    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
         self.focus.focus(window, cx);
         cx.notify();
     }
 
     /// Applies `edit` to the open form, whose last error no longer holds.
-    fn edit_form(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut DaemonForm)) {
+    pub fn edit_form(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut DaemonForm)) {
         if let Some(form) = &mut self.form {
             edit(form);
             form.error = None;
@@ -230,26 +83,71 @@ impl DaemonsPanel {
         }
     }
 
-    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else {
             return;
         };
-        let entry = form.build_entry(&self.daemons.entries(), cx);
-        let result = if form.editing_id.is_some() {
-            self.daemons.update_entry(entry)
-        } else {
-            self.daemons.add_entry(entry)
-        };
-        match result {
-            Ok(()) => {
+        let saved = form
+            .build_entry(&self.daemons.entries(), cx)
+            .and_then(|(entry, password)| {
+                if form.is_new() {
+                    self.daemons.add_entry(entry.clone(), password.clone())
+                } else {
+                    self.daemons.update_entry(entry.clone(), password.clone())
+                }
+                .map(|()| (entry, password))
+                .map_err(|err| err.to_string().into())
+            });
+        match saved {
+            Ok((entry, password)) => {
                 self.error = None;
                 self.close_form(window, cx);
+                self.store_password(&entry, password, cx);
             }
             Err(err) => {
-                form.error = Some(err.to_string().into());
+                form.error = Some(err);
                 cx.notify();
             }
         }
+    }
+
+    /// Leaves in the system's credential store what `entry` needs to connect the next time.
+    fn store_password(
+        &self,
+        entry: &DaemonEntry,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let url = credential_url(&entry.id);
+        let stored = match (entry.transport.password_user(), password) {
+            (Some(user), Some(password)) => cx.write_credentials(&url, user, password.as_bytes()),
+            // The one it had is still good.
+            (Some(_), None) => return,
+            (None, _) => return forget_password(&entry.id, cx),
+        };
+        cx.spawn(async move |panel, cx| {
+            if let Err(err) = stored.await {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.error = Some(
+                        format!("the password works until trm closes, but was not saved: {err}")
+                            .into(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_entry(&mut self, id: &DaemonId, cx: &mut Context<Self>) {
+        match self.daemons.remove_entry(id) {
+            Ok(()) => {
+                self.error = None;
+                forget_password(id, cx);
+            }
+            Err(err) => self.error = Some(err.to_string().into()),
+        }
+        cx.notify();
     }
 
     /// Keys that no control took. What this lets through is typed into the terminal.
@@ -281,117 +179,6 @@ impl DaemonsPanel {
         keep_control_keys(&self.focus, window, cx);
     }
 
-    fn render_form(&self, form: &DaemonForm, cx: &mut Context<Self>) -> AnyElement {
-        let (title, save) = if form.editing_id.is_some() {
-            ("Edit daemon", "Save changes")
-        } else {
-            ("Add daemon", "Add daemon")
-        };
-        let kinds = TransportKind::ALL.map(|kind| {
-            let button = Button::new(kind.label())
-                .label(kind.label())
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.edit_form(cx, |form| form.kind = kind);
-                    if let Some(form) = &panel.form {
-                        form.target.update(cx, |target, cx| {
-                            target.set_placeholder(kind.target_placeholder(), window, cx);
-                        });
-                    }
-                }));
-            if form.kind == kind {
-                button.primary()
-            } else {
-                button
-            }
-        });
-        let text_field = |label: &'static str, input: &Entity<InputState>| {
-            field()
-                .label(label)
-                .child(Input::new(input).small().aria_label(label))
-        };
-
-        div()
-            .p(px(12.0))
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(div().text_sm().child(title))
-            .child(
-                v_form()
-                    .label_text_size(rems(0.75))
-                    .child(text_field("Name", &form.name))
-                    .child(
-                        field()
-                            .label("Transport")
-                            .child(ButtonGroup::new("daemon-transport").small().children(kinds)),
-                    )
-                    .child(text_field(form.kind.target_label(), &form.target))
-                    .when(form.kind == TransportKind::Ssh, |this| {
-                        this.child(
-                            text_field("Remote WSL distro", &form.remote_wsl)
-                                .description("Only when the SSH host is Windows."),
-                        )
-                        .child(
-                            field().label_indent(false).child(
-                                Checkbox::new("daemon-via-wsl")
-                                    .label("Use WSL ssh (reuse WSL ~/.ssh/config)")
-                                    .small()
-                                    .text_xs()
-                                    .checked(form.via_wsl)
-                                    .on_change(cx.listener(|panel, checked: &bool, _, cx| {
-                                        panel.edit_form(cx, |form| form.via_wsl = *checked);
-                                    })),
-                            ),
-                        )
-                    })
-                    .child(text_field("Daemon binary", &form.daemon_path))
-                    .child(text_field("Socket (optional)", &form.socket))
-                    .child(
-                        field().label_indent(false).child(
-                            Checkbox::new("daemon-auto-connect")
-                                .label("Connect automatically on startup")
-                                .small()
-                                .text_xs()
-                                .checked(form.auto_connect)
-                                .on_change(cx.listener(|panel, checked: &bool, _, cx| {
-                                    panel.edit_form(cx, |form| form.auto_connect = *checked);
-                                })),
-                        ),
-                    ),
-            )
-            .children(
-                form.error
-                    .clone()
-                    .map(|error| Alert::error("daemon-form-error", error).small().text_xs()),
-            )
-            .child(
-                button_row()
-                    .child(
-                        Button::new("daemon-cancel")
-                            .label("Cancel")
-                            .small()
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.close_form(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("daemon-save")
-                            .label(save)
-                            .small()
-                            .primary()
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.save_form(window, cx);
-                            })),
-                    ),
-            )
-            .focus_trap("daemon-form", &form.focus)
-            .into_any_element()
-    }
-
     /// Connection buttons with their label, then the entry's own ones as icons.
     fn render_actions(
         &self,
@@ -415,8 +202,12 @@ impl DaemonsPanel {
             );
             // The way out of a failure stands out; otherwise nothing needs doing.
             let failed = matches!(status, Status::Failed(_));
+            // Without accepting its key first, another attempt ends the same way.
+            let blocked = self.daemons.unknown_host_key(&entry.id).is_some();
             connection = connection
-                .child(if failed { reconnect } else { reconnect.ghost() })
+                .when(!blocked, |this| {
+                    this.child(if failed { reconnect } else { reconnect.ghost() })
+                })
                 .child(
                     labelled("disconnect", IconName::Unplug, "Disconnect")
                         .ghost()
@@ -457,16 +248,44 @@ impl DaemonsPanel {
                         this.child(
                             icon_button("remove", IconName::Trash, "Remove daemon").on_click(
                                 cx.listener(move |panel, _, _, cx| {
-                                    panel.error = panel
-                                        .daemons
-                                        .remove_entry(&removed)
-                                        .err()
-                                        .map(|err| err.to_string().into());
-                                    cx.notify();
+                                    panel.remove_entry(&removed, cx);
                                 }),
                             ),
                         )
                     }),
+            )
+    }
+
+    /// The question `ssh` asks the first time it reaches a computer.
+    fn render_unknown_key(
+        &self,
+        entry: &DaemonEntry,
+        key: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let id = entry.id.clone();
+        let trusted = key.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child("First connection. This is the key of that computer:")
+            .child(div().text_color(theme.warning).child(key))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("If you want to be sure it is the right one, run there: {SHOW_HOST_KEYS}")),
+            )
+            .child(
+                div().flex().child(
+                    text_button("trust", "Trust it")
+                        .primary()
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.daemons.trust_and_connect(&id, trusted.clone());
+                            cx.notify();
+                        })),
+                ),
             )
     }
 
@@ -478,18 +297,28 @@ impl DaemonsPanel {
     ) -> impl IntoElement + use<> {
         let status = self.daemons.status_for(&entry.id);
         let (icon, color, status_text) = connection_status(status.as_ref(), cx);
+        let unknown_key = self.daemons.unknown_host_key(&entry.id);
         let theme = cx.theme();
+        let danger = theme.danger;
         let place: SharedString = match &entry.transport {
             DaemonTransport::Wsl { distro, .. } => match distro {
                 Some(d) if !d.is_empty() => format!("WSL · {d}"),
                 _ => "WSL · default".to_owned(),
             },
             DaemonTransport::Ssh {
-                host, wsl_distro, ..
-            } => match wsl_distro.as_deref().filter(|d| !d.is_empty()) {
-                Some(distro) => format!("SSH · {host} ({distro})"),
-                None => format!("SSH · {host}"),
-            },
+                server, wsl_distro, ..
+            } => {
+                let user = server.user.as_ref().map(|user| format!("{user}@"));
+                let port = server.port.map(|port| format!(":{port}"));
+                let distro = wsl_distro.as_ref().map(|distro| format!(" ({distro})"));
+                format!(
+                    "SSH · {}{}{}{}",
+                    user.unwrap_or_default(),
+                    server.host,
+                    port.unwrap_or_default(),
+                    distro.unwrap_or_default()
+                )
+            }
         }
         .into();
         // Names and hosts are cut to the width of the dock; the tooltip has them whole.
@@ -537,11 +366,12 @@ impl DaemonsPanel {
                             .child(place),
                     ),
             )
-            .when_some(status.as_ref(), |this, status| match status {
-                Status::Failed(message) => {
-                    this.child(div().text_color(theme.danger).child(message.clone()))
+            .children(match (status.as_ref(), unknown_key) {
+                (_, Some(key)) => Some(self.render_unknown_key(entry, key, cx)),
+                (Some(Status::Failed(message)), None) => {
+                    Some(div().text_color(danger).child(message.clone()))
                 }
-                Status::Connected | Status::Connecting => this,
+                _ => None,
             })
             .child(self.render_actions(entry, status.as_ref(), can_remove, cx))
     }
@@ -549,7 +379,7 @@ impl DaemonsPanel {
     fn render_empty(cx: &mut Context<Self>) -> Empty {
         empty_state(
             "No daemons",
-            "Add the WSL distro or SSH host where trm-daemon runs.",
+            "Add the PC or server where trm-daemon runs.",
         )
         .content(
             EmptyContent::new().child(
@@ -563,6 +393,12 @@ impl DaemonsPanel {
             ),
         )
     }
+}
+
+/// Removes the saved password of a daemon that no longer needs one. Most never had it, which the
+/// store reports as an error like any other.
+fn forget_password(id: &DaemonId, cx: &App) {
+    cx.delete_credentials(&credential_url(id)).detach();
 }
 
 impl ToolPanel for DaemonsPanel {
@@ -629,7 +465,7 @@ impl Render for DaemonsPanel {
                     cx.notify();
                 }))
         });
-        let form = self.form.as_ref().map(|form| self.render_form(form, cx));
+        let form = self.form.as_ref().map(|form| form.render(cx));
         let empty = (entries.is_empty() && form.is_none()).then(|| Self::render_empty(cx));
         let cards: Vec<_> = entries
             .iter()
@@ -662,9 +498,14 @@ impl Render for DaemonsPanel {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{TestAppContext, component::Root, size, test::TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, TestAppContext, VisualTestContext, component::Root, size,
+        test::TestWindowExt as _,
+    };
 
     use super::*;
+    use crate::transport::SshAuth;
+    use crate::workbench::controls::test_support::{assert_fit, click, is_shown};
     use crate::workbench::layout_math::{DEFAULT_RIGHT_DOCK_WIDTH, MIN_DOCK_EXTENT};
 
     #[gpui_kit::test]
@@ -705,5 +546,90 @@ mod tests {
                 window.click("daemon-cancel", cx);
             });
         }
+    }
+
+    /// The panel in the narrowest dock, with room for the whole form.
+    fn open_panel(
+        handle: Handle,
+        cx: &mut TestAppContext,
+    ) -> (DaemonManager, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let daemons = DaemonManager::single_for_test(handle);
+        let shown = daemons.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.new(|cx| DaemonsPanel::new(shown, cx));
+            Root::new(panel, window, cx)
+        });
+        cx.simulate_resize(size(px(MIN_DOCK_EXTENT), px(4000.0)));
+        cx.run_until_parked();
+        (daemons, cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_daemon_is_edited_to_sign_in_with_a_password_or_a_key(cx: &mut TestAppContext) {
+        let (daemons, cx) = open_panel(Handle::disconnected_for_test(), cx);
+        let entry = || daemons.entries().remove(0);
+
+        // Not connected, so that saving does not start any `ssh.exe`.
+        daemons.disconnect(&entry().id);
+        click(cx, "edit");
+        assert!(!is_shown(cx, "daemon-with-password"));
+        click(cx, "daemon-other-computer");
+        for id in ["daemon-steps", "daemon-advanced"] {
+            click(cx, id);
+        }
+        assert_fit(
+            cx,
+            [
+                "daemon-this-pc".into(),
+                "daemon-other-computer".into(),
+                "daemon-with-password".into(),
+                "daemon-with-key".into(),
+                "daemon-steps".into(),
+                "daemon-advanced".into(),
+                "daemon-cancel".into(),
+                "daemon-save".into(),
+                ("daemon-step-copy", 0usize).into(),
+            ],
+        );
+
+        // Something is missing: the form stays open and nothing changes.
+        click(cx, "daemon-save");
+        assert!(is_shown(cx, "daemon-save"));
+        assert_eq!(entry().transport.kind_label(), "WSL");
+
+        // The name has the keyboard; the address and then the ways to sign in come after it.
+        cx.simulate_keystrokes("tab tab tab");
+        cx.simulate_input("ana@192.168.0.53");
+        click(cx, "daemon-save");
+        assert!(is_shown(cx, "daemon-save"), "the password is missing");
+        cx.simulate_keystrokes("tab tab tab tab");
+        cx.simulate_input(" s3cret ");
+        click(cx, "daemon-save");
+        assert!(!is_shown(cx, "daemon-save"));
+        assert_eq!(entry().transport.password_user(), Some("ana"));
+        assert!(daemons.has_password(&entry().id));
+
+        click(cx, "edit");
+        click(cx, "daemon-with-key");
+        click(cx, "daemon-via-wsl");
+        click(cx, "daemon-save");
+        assert!(!daemons.has_password(&entry().id));
+        let DaemonTransport::Ssh { server, .. } = entry().transport else {
+            panic!("it is not SSH");
+        };
+        assert_eq!(server.host, "192.168.0.53");
+        assert_eq!(server.auth, SshAuth::Key { via_wsl: true });
+    }
+
+    #[gpui_kit::test]
+    fn an_unknown_computer_is_trusted_only_with_its_button(cx: &mut TestAppContext) {
+        let (_, cx) = open_panel(Handle::unknown_key_for_test("SHA256:abc"), cx);
+        assert_fit(cx, ["trust".into()]);
+        let (_, cx) = open_panel(Handle::disconnected_for_test(), cx);
+        assert!(!is_shown(cx, "trust"));
     }
 }

@@ -51,6 +51,7 @@ trm-ui --stdio--> ssh.exe <host> trm-daemon connect  --> Unix socket (0600) --> 
   - **Trade-off:** Cross-OS build/test workflow (WSL + Windows); mitigated by keeping `trm-proto` platform-neutral and running daemon/protocol E2E natively in WSL.
 - **Decision:** Child-process stdio transport (`wsl.exe` / `ssh.exe` + `trm-daemon connect`), no TCP and no `russh`.
   - **Why:** Windows↔WSL2 `AF_UNIX` does not work (microsoft/WSL#5961), and loopback TCP needs a port and an auth token. Measured on the dev machine (2026-12-19, 64-byte round trip): stdio p50 0.11 ms / p99 0.24 ms, TCP p50 0.12 ms / p99 0.19 ms. OpenSSH already handles keys, agent, host aliases, and host-key verification.
+  - **Passwords and new hosts:** `ssh.exe` has no terminal, so it asks `trm-ui.exe` itself through `SSH_ASKPASS` (`askpass.rs`). The password is stored in the Windows Credential Manager, never in `daemons.json`, and reaches `ssh.exe` in its environment. Password connections use `-F none`, so that a jump host of `~/.ssh/config` cannot receive it. An unknown host key is refused until the user accepts that exact fingerprint in the Daemons panel; `ssh` then keeps it in `known_hosts`.
   - **Revisit if:** Slice 0 finds stdio unreliable for long-lived connections; fall back to `127.0.0.1` + token.
 - **Decision:** Daemon-side headless VT instead of a raw-byte scrollback ring buffer.
   - **Why:** Replaying truncated bytes or dropping frames corrupts full-screen TUIs such as `claude`.

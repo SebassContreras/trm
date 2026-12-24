@@ -9,6 +9,32 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+
+use crate::askpass::Answers;
+
+/// How `ssh` proves who the user is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum SshAuth {
+    /// The password of the account; it is kept apart from this configuration.
+    Password,
+    /// The keys and agent of OpenSSH on Windows, or of the one in WSL.
+    Key { via_wsl: bool },
+}
+
+/// An SSH server and the account to use there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshServer {
+    /// Address or, with a key, also an alias of `~/.ssh/config`.
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub auth: SshAuth,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("cannot start {program}: {source}")]
@@ -23,6 +49,10 @@ pub enum TransportError {
     },
     #[error("invalid SSH host {host:?}: {reason}")]
     InvalidHost { host: String, reason: &'static str },
+    #[error("invalid SSH user {user:?}: {reason}")]
+    InvalidUser { user: String, reason: &'static str },
+    #[error("cannot find this program to answer ssh.exe: {0}")]
+    Askpass(io::Error),
     #[error("invalid remote WSL argument {value:?}: {reason}")]
     InvalidRemoteArg { value: String, reason: &'static str },
 }
@@ -30,6 +60,8 @@ pub enum TransportError {
 /// High-level category for SSH transport failures reported on stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SshFailureKind {
+    /// The host shows another key than the one known for it.
+    HostKeyChanged,
     HostKey,
     Auth,
     DaemonNotFound,
@@ -41,10 +73,10 @@ impl SshFailureKind {
     /// Classifies OpenSSH / remote shell stderr text without modifying any host config.
     pub fn classify(stderr: &str) -> Self {
         let lower = stderr.to_ascii_lowercase();
-        if lower.contains("host key verification failed")
-            || lower.contains("remote host identification has changed")
+        if lower.contains("remote host identification has changed") || lower.contains("offending") {
+            Self::HostKeyChanged
+        } else if lower.contains("host key verification failed")
             || lower.contains("no matching host key")
-            || lower.contains("offending")
         {
             Self::HostKey
         } else if lower.contains("permission denied")
@@ -74,20 +106,29 @@ impl SshFailureKind {
     }
 
     /// Actionable hint shown to the user for SSH failures.
-    pub fn hint(self, host: &str) -> Option<String> {
+    pub fn hint(self, server: &SshServer) -> Option<String> {
+        let host = &server.host;
         match self {
+            Self::HostKeyChanged => Some(format!(
+                "the key of `{host}` is not the one it had before; if that computer was reinstalled, run `ssh-keygen -R {host}` and connect again, otherwise do not trust it"
+            )),
             Self::HostKey => Some(format!(
                 "host key rejected; run `ssh {host}` once in a terminal to verify and accept it"
             )),
-            Self::Auth => Some(format!(
-                "SSH authentication failed; verify your key is loaded in ssh-agent for `{host}`"
-            )),
+            Self::Auth => Some(match server.auth {
+                SshAuth::Password => format!(
+                    "`{host}` did not accept the user and password; edit this daemon to correct them, or use an SSH key if that server does not allow passwords"
+                ),
+                SshAuth::Key { .. } => format!(
+                    "`{host}` did not accept your SSH key; check that it is authorized there and, if it has a passphrase, loaded in ssh-agent"
+                ),
+            }),
             Self::DaemonNotFound => Some(
                 "remote `trm-daemon` was not found; check the Daemon binary path in the Daemons panel"
                     .to_owned(),
             ),
             Self::Unreachable => Some(format!(
-                "could not reach `{host}`; check network connectivity and ~/.ssh/config"
+                "could not reach `{host}`; check the address, that the computer is on, and that its SSH server runs and its firewall lets it through"
             )),
             Self::Unknown => None,
         }
@@ -163,28 +204,52 @@ impl StdioTransport {
         spawn_command("wsl.exe", command)
     }
 
-    /// Spawns `ssh.exe` (or `wsl.exe -e ssh` when `via_wsl` is true) to bridge stdio to a remote
-    /// `trm-daemon connect`.
+    /// Spawns `ssh.exe` (or `wsl.exe -e ssh` for the keys in WSL) to bridge stdio to a remote
+    /// `trm-daemon connect`. `answers` is what `ssh.exe` gets when it asks something.
     /// When `wsl_distro` is `Some`, invokes `wsl.exe -d <distro> -e <daemon_path> connect`
     /// for remote Windows SSH servers running WSL2.
-    /// Relies on OpenSSH config (`~/.ssh/config`), keys, and agent.
     pub fn spawn_ssh(
-        host: &str,
+        server: &SshServer,
+        answers: &Answers,
         wsl_distro: Option<&str>,
-        via_wsl: bool,
         daemon_path: &str,
         socket: Option<&str>,
     ) -> Result<Self, TransportError> {
-        let args = build_ssh_args(host, wsl_distro, daemon_path, socket)?;
-        if via_wsl {
+        let args = build_ssh_args(server, wsl_distro, daemon_path, socket)?;
+        if server.auth == (SshAuth::Key { via_wsl: true }) {
             let mut command = Command::new("wsl.exe");
             command.args(["-e", "ssh"]).args(args);
             spawn_command("wsl.exe", command)
         } else {
             let mut command = Command::new("ssh.exe");
             command.args(args);
+            answers
+                .attach(&mut command)
+                .map_err(TransportError::Askpass)?;
             spawn_command("ssh.exe", command)
         }
+    }
+}
+
+pub fn validate_ssh_server(server: &SshServer) -> Result<(), TransportError> {
+    validate_ssh_host(&server.host)?;
+    let invalid = |user: &str, reason| {
+        Err(TransportError::InvalidUser {
+            user: user.to_owned(),
+            reason,
+        })
+    };
+    match server.user.as_deref() {
+        None if server.auth == SshAuth::Password => {
+            invalid("", "signing in with a password needs a user")
+        }
+        Some(user) if user.is_empty() || user.starts_with('-') => {
+            invalid(user, "it cannot be empty or start with '-'")
+        }
+        Some(user) if user.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+            invalid(user, "it cannot contain whitespace or control characters")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -264,30 +329,52 @@ fn build_wsl_command(distro: Option<&str>, daemon_path: &str, socket: Option<&st
 }
 
 fn build_ssh_args(
-    host: &str,
+    server: &SshServer,
     wsl_distro: Option<&str>,
     daemon_path: &str,
     socket: Option<&str>,
 ) -> Result<Vec<String>, TransportError> {
-    validate_ssh_host(host)?;
+    validate_ssh_server(server)?;
     let remote = match wsl_distro.filter(|d| !d.is_empty()) {
         Some(distro) => build_ssh_wsl_remote_command(distro, daemon_path, socket)?,
         None => build_ssh_remote_command(daemon_path, socket),
     };
-    Ok(vec![
-        "-T".to_owned(),
-        "-o".to_owned(),
-        "BatchMode=yes".to_owned(),
-        "-o".to_owned(),
-        "StrictHostKeyChecking=yes".to_owned(),
-        "-o".to_owned(),
-        "ServerAliveInterval=15".to_owned(),
-        "-o".to_owned(),
-        "ServerAliveCountMax=3".to_owned(),
-        "--".to_owned(),
-        host.to_owned(),
-        remote,
-    ])
+    let mut args = vec!["-T".to_owned()];
+    let options: &[&str] = match server.auth {
+        SshAuth::Password => {
+            // The password is for this server alone: `~/.ssh/config` could add a jump host that
+            // would ask for its own and get this one.
+            args.extend(["-F".to_owned(), "none".to_owned()]);
+            &[
+                "StrictHostKeyChecking=ask",
+                "PubkeyAuthentication=no",
+                "PreferredAuthentications=password,keyboard-interactive",
+                "NumberOfPasswordPrompts=1",
+            ]
+        }
+        SshAuth::Key { via_wsl: false } => &[
+            "StrictHostKeyChecking=ask",
+            "PasswordAuthentication=no",
+            "KbdInteractiveAuthentication=no",
+            "NumberOfPasswordPrompts=1",
+        ],
+        // The `ssh` in WSL cannot ask this program, so it must not ask at all.
+        SshAuth::Key { via_wsl: true } => &["BatchMode=yes", "StrictHostKeyChecking=yes"],
+    };
+    for option in options
+        .iter()
+        .chain(&["ServerAliveInterval=15", "ServerAliveCountMax=3"])
+    {
+        args.extend(["-o".to_owned(), (*option).to_owned()]);
+    }
+    if let Some(user) = &server.user {
+        args.extend(["-l".to_owned(), user.clone()]);
+    }
+    if let Some(port) = server.port {
+        args.extend(["-p".to_owned(), port.to_string()]);
+    }
+    args.extend(["--".to_owned(), server.host.clone(), remote]);
+    Ok(args)
 }
 
 /// Builds a `cmd.exe`-safe remote command targeting WSL2 on a Windows SSH server.
@@ -443,33 +530,67 @@ mod tests {
         );
     }
 
+    fn server(host: &str, auth: SshAuth) -> SshServer {
+        SshServer {
+            host: host.to_owned(),
+            user: Some("ana".to_owned()),
+            port: None,
+            auth,
+        }
+    }
+
     #[test]
-    fn ssh_args_reject_unsafe_hosts() {
-        assert!(build_ssh_args("", None, "trm-daemon", None).is_err());
-        assert!(build_ssh_args("-oProxyCommand=id", None, "trm-daemon", None).is_err());
-        assert!(build_ssh_args("user@host extra", None, "trm-daemon", None).is_err());
-        assert!(build_ssh_args("host\nline", None, "trm-daemon", None).is_err());
-
-        let args = build_ssh_args("dev-server", None, "trm-daemon", None);
-        assert!(args.is_ok());
-        if let Ok(args) = args {
-            assert!(args.contains(&"-T".to_owned()));
-            assert!(args.contains(&"BatchMode=yes".to_owned()));
-            assert!(args.contains(&"StrictHostKeyChecking=yes".to_owned()));
-            assert!(args.contains(&"ServerAliveInterval=15".to_owned()));
-            assert!(args.contains(&"ServerAliveCountMax=3".to_owned()));
-            assert!(args.contains(&"--".to_owned()));
-            assert!(args.contains(&"dev-server".to_owned()));
+    fn ssh_args_reject_unsafe_hosts_and_users() {
+        let key = SshAuth::Key { via_wsl: false };
+        for host in ["", "-oProxyCommand=id", "host extra", "host\nline"] {
+            assert!(build_ssh_args(&server(host, key), None, "trm-daemon", None).is_err());
         }
-
-        let wsl_args = build_ssh_args("srv-des", Some("Debian"), "/usr/local/bin/trm-daemon", None);
-        assert!(wsl_args.is_ok());
-        if let Ok(args) = wsl_args {
-            assert_eq!(
-                args.last().map(String::as_str),
-                Some("wsl.exe -d Debian -e /usr/local/bin/trm-daemon connect")
-            );
+        for user in ["", "-oProxyCommand=id", "ana extra"] {
+            let mut server = server("host", key);
+            server.user = Some(user.to_owned());
+            assert!(build_ssh_args(&server, None, "trm-daemon", None).is_err());
         }
+        let mut nobody = server("host", SshAuth::Password);
+        nobody.user = None;
+        assert!(build_ssh_args(&nobody, None, "trm-daemon", None).is_err());
+        nobody.auth = key;
+        assert!(build_ssh_args(&nobody, None, "trm-daemon", None).is_ok());
+    }
+
+    #[test]
+    fn ssh_args_follow_the_way_to_sign_in() -> Result<(), TransportError> {
+        let args = |auth| build_ssh_args(&server("box", auth), None, "trm-daemon", None);
+
+        let password = args(SshAuth::Password)?.join(" ");
+        assert!(password.contains("-F none"));
+        assert!(password.contains("PubkeyAuthentication=no"));
+        assert!(password.contains("StrictHostKeyChecking=ask"));
+        assert!(!password.contains("BatchMode"));
+
+        let key = args(SshAuth::Key { via_wsl: false })?.join(" ");
+        assert!(!key.contains("-F none"));
+        assert!(key.contains("PasswordAuthentication=no"));
+
+        let wsl = args(SshAuth::Key { via_wsl: true })?.join(" ");
+        assert!(wsl.contains("BatchMode=yes"));
+        assert!(wsl.contains("StrictHostKeyChecking=yes"));
+
+        let mut custom = server("box", SshAuth::Password);
+        custom.port = Some(2222);
+        let custom = build_ssh_args(&custom, Some("Debian"), "/usr/local/bin/trm-daemon", None)?;
+        assert_eq!(
+            custom[custom.len() - 7..],
+            [
+                "-l",
+                "ana",
+                "-p",
+                "2222",
+                "--",
+                "box",
+                "wsl.exe -d Debian -e /usr/local/bin/trm-daemon connect"
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -486,6 +607,12 @@ mod tests {
         assert_eq!(
             SshFailureKind::classify("Host key verification failed."),
             SshFailureKind::HostKey
+        );
+        assert_eq!(
+            SshFailureKind::classify(
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed."
+            ),
+            SshFailureKind::HostKeyChanged
         );
         assert_eq!(
             SshFailureKind::classify("user@host: Permission denied (publickey)."),

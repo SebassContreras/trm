@@ -15,9 +15,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use gpui_kit::App;
+
 use crate::{
+    askpass::Answers,
     client::{Handle, Status},
-    transport::{TransportError, validate_ssh_host},
+    transport::{SshAuth, SshServer, TransportError, validate_ssh_host, validate_ssh_server},
 };
 
 pub const DEFAULT_DAEMON_ID: &str = "workstation";
@@ -74,11 +77,10 @@ pub enum DaemonTransport {
         socket: Option<String>,
     },
     Ssh {
-        host: String,
+        server: SshServer,
+        /// The distro to enter when the SSH server is the one of Windows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wsl_distro: Option<String>,
-        #[serde(default)]
-        via_wsl: bool,
         daemon_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         socket: Option<String>,
@@ -97,6 +99,16 @@ impl DaemonTransport {
             Self::Wsl { socket, .. } | Self::Ssh { socket, .. } => {
                 socket.as_deref().filter(|s| !s.is_empty())
             }
+        }
+    }
+
+    /// The account whose password this connection needs.
+    pub fn password_user(&self) -> Option<&str> {
+        match self {
+            Self::Ssh { server, .. } if server.auth == SshAuth::Password => {
+                Some(server.user.as_deref().unwrap_or_default())
+            }
+            Self::Ssh { .. } | Self::Wsl { .. } => None,
         }
     }
 
@@ -134,6 +146,8 @@ pub enum DaemonConfigError {
     EmptyId,
     #[error("daemon name cannot be empty")]
     EmptyName,
+    #[error("enter the password of that account")]
+    EmptyPassword,
     #[error("daemon binary path cannot be empty")]
     EmptyDaemonPath,
     #[error(transparent)]
@@ -154,14 +168,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Where the system's credential store keeps the password of a daemon.
+pub fn credential_url(id: &DaemonId) -> String {
+    format!("trm://daemon/{id}")
+}
+
+/// The saved passwords of the daemons that sign in with one. The store is local and answers at
+/// once, and the first connections need them, so this waits for it.
+pub fn load_passwords(config: &DaemonsConfig, cx: &App) -> HashMap<DaemonId, String> {
+    let mut passwords = HashMap::new();
+    for entry in &config.daemons {
+        if entry.transport.password_user().is_none() {
+            continue;
+        }
+        let saved = cx.read_credentials(&credential_url(&entry.id));
+        match cx.foreground_executor().block_on(saved) {
+            Ok(Some((_, password))) => {
+                if let Ok(password) = String::from_utf8(password) {
+                    passwords.insert(entry.id.clone(), password);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log_event(&format!("cannot read the password of {}: {e}", entry.id)),
+        }
+    }
+    passwords
+}
+
 struct ManagerInner {
     entries: Vec<DaemonEntry>,
+    passwords: HashMap<DaemonId, String>,
     handles: HashMap<DaemonId, Handle>,
     active: DaemonId,
     config_path: Option<PathBuf>,
     warning: Option<String>,
     default_size: (u16, u16),
     switch_request: Option<DaemonId>,
+}
+
+impl ManagerInner {
+    /// Starts connecting to `entry`, whose SSH host key may have just been accepted.
+    fn open(&mut self, entry: DaemonEntry, trusted_key: Option<String>) {
+        let (cols, rows) = self.default_size;
+        let answers = Answers {
+            password: self.passwords.get(&entry.id).cloned(),
+            trusted_key,
+        };
+        let handle = Handle::start_transport(entry.transport, answers, cols, rows);
+        self.handles.insert(entry.id, handle);
+    }
 }
 
 struct SwitchSignal {
@@ -212,6 +267,7 @@ impl DaemonManager {
     /// Creates a manager from loaded config and connects all `auto_connect` daemons.
     pub fn start(
         config: DaemonsConfig,
+        passwords: HashMap<DaemonId, String>,
         config_path: Option<PathBuf>,
         warning: Option<String>,
         cols: u16,
@@ -222,25 +278,23 @@ impl DaemonManager {
             .first()
             .map(|e| e.id.clone())
             .unwrap_or_else(|| DaemonId(DEFAULT_DAEMON_ID.to_owned()));
-        let mut handles = HashMap::new();
-        for entry in &config.daemons {
-            if entry.auto_connect || entry.id == active {
-                handles.insert(
-                    entry.id.clone(),
-                    Handle::start_transport(entry.transport.clone(), cols, rows),
-                );
+        let mut inner = ManagerInner {
+            entries: config.daemons,
+            passwords,
+            handles: HashMap::new(),
+            active,
+            config_path,
+            warning,
+            default_size: (cols, rows),
+            switch_request: None,
+        };
+        for entry in inner.entries.clone() {
+            if entry.auto_connect || entry.id == inner.active {
+                inner.open(entry, None);
             }
         }
         Self {
-            inner: Arc::new(Mutex::new(ManagerInner {
-                entries: config.daemons,
-                handles,
-                active,
-                config_path,
-                warning: warning.clone(),
-                default_size: (cols, rows),
-                switch_request: None,
-            })),
+            inner: Arc::new(Mutex::new(inner)),
             switch_signal: Arc::new(SwitchSignal::new()),
         }
     }
@@ -262,6 +316,7 @@ impl DaemonManager {
                     },
                     auto_connect: true,
                 }],
+                passwords: HashMap::new(),
                 handles,
                 active: id,
                 config_path: None,
@@ -317,6 +372,15 @@ impl DaemonManager {
         Some(handle.read(|m| m.status.clone()))
     }
 
+    /// Fingerprint of the SSH host key that keeps `id` from connecting until it is accepted.
+    pub fn unknown_host_key(&self, id: &DaemonId) -> Option<String> {
+        self.handle_for(id)?.read(|m| m.unknown_host_key.clone())
+    }
+
+    pub fn has_password(&self, id: &DaemonId) -> bool {
+        lock(&self.inner).passwords.contains_key(id)
+    }
+
     pub fn request_switch(&self, id: &DaemonId) {
         let mut inner = lock(&self.inner);
         if inner.entries.iter().any(|e| &e.id == id) {
@@ -345,6 +409,17 @@ impl DaemonManager {
     }
 
     pub fn connect(&self, id: &DaemonId) {
+        self.connect_with(id, None);
+    }
+
+    /// Connects to `id` accepting the host key with this `fingerprint`, which `ssh` then keeps in
+    /// `known_hosts`. Another key is still refused.
+    pub fn trust_and_connect(&self, id: &DaemonId, fingerprint: String) {
+        self.disconnect(id);
+        self.connect_with(id, Some(fingerprint));
+    }
+
+    fn connect_with(&self, id: &DaemonId, trusted_key: Option<String>) {
         let mut inner = lock(&self.inner);
         if inner.handles.contains_key(id) {
             return;
@@ -352,15 +427,13 @@ impl DaemonManager {
         let Some(entry) = inner.entries.iter().find(|e| &e.id == id).cloned() else {
             return;
         };
-        let (cols, rows) = inner.default_size;
         log_event(&format!(
             "daemon connect id={} name={:?} kind={}",
             entry.id,
             entry.name,
             entry.transport.kind_label()
         ));
-        let handle = Handle::start_transport(entry.transport, cols, rows);
-        inner.handles.insert(id.clone(), handle);
+        inner.open(entry, trusted_key);
         let wake = inner.active == *id;
         if wake {
             inner.switch_request = Some(id.clone());
@@ -384,8 +457,16 @@ impl DaemonManager {
         self.connect(id);
     }
 
-    pub fn add_entry(&self, entry: DaemonEntry) -> Result<(), DaemonConfigError> {
+    /// Adds `entry`, with the `password` of its account if it signs in with one.
+    pub fn add_entry(
+        &self,
+        entry: DaemonEntry,
+        password: Option<String>,
+    ) -> Result<(), DaemonConfigError> {
         let mut inner = lock(&self.inner);
+        if entry.transport.password_user().is_some() && password.is_none() {
+            return Err(DaemonConfigError::EmptyPassword);
+        }
         let mut next = inner.entries.clone();
         next.push(entry.clone());
         let config = DaemonsConfig { daemons: next };
@@ -394,20 +475,30 @@ impl DaemonManager {
             save_to(path, &config)?;
         }
         inner.entries = config.daemons;
+        if let Some(password) = password {
+            inner.passwords.insert(entry.id.clone(), password);
+        }
         if entry.auto_connect {
-            let (cols, rows) = inner.default_size;
-            let handle = Handle::start_transport(entry.transport, cols, rows);
-            inner.handles.insert(entry.id, handle);
+            inner.open(entry, None);
         }
         Ok(())
     }
 
-    pub fn update_entry(&self, entry: DaemonEntry) -> Result<(), DaemonConfigError> {
+    /// Replaces the entry with the same id. Without a `password` it keeps the one it has.
+    pub fn update_entry(
+        &self,
+        entry: DaemonEntry,
+        password: Option<String>,
+    ) -> Result<(), DaemonConfigError> {
         let mut inner = lock(&self.inner);
         let Some(pos) = inner.entries.iter().position(|e| e.id == entry.id) else {
             return Err(DaemonConfigError::UnknownId(entry.id.0));
         };
-        let transport_changed = inner.entries[pos].transport != entry.transport;
+        let needs_password = entry.transport.password_user().is_some();
+        if needs_password && password.is_none() && !inner.passwords.contains_key(&entry.id) {
+            return Err(DaemonConfigError::EmptyPassword);
+        }
+        let reconnect = password.is_some() || inner.entries[pos].transport != entry.transport;
         let mut next = inner.entries.clone();
         next[pos] = entry.clone();
         let config = DaemonsConfig { daemons: next };
@@ -416,16 +507,20 @@ impl DaemonManager {
             save_to(path, &config)?;
         }
         inner.entries = config.daemons;
-        if transport_changed && inner.handles.contains_key(&entry.id) {
+        if let Some(password) = password {
+            inner.passwords.insert(entry.id.clone(), password);
+        } else if !needs_password {
+            inner.passwords.remove(&entry.id);
+        }
+        if reconnect && inner.handles.contains_key(&entry.id) {
             if let Some(old) = inner.handles.remove(&entry.id) {
                 old.disconnect();
             }
-            let (cols, rows) = inner.default_size;
-            let handle = Handle::start_transport(entry.transport, cols, rows);
-            inner.handles.insert(entry.id.clone(), handle);
-            let wake = inner.active == entry.id;
+            let id = entry.id.clone();
+            inner.open(entry, None);
+            let wake = inner.active == id;
             if wake {
-                inner.switch_request = Some(entry.id);
+                inner.switch_request = Some(id);
             }
             drop(inner);
             if wake {
@@ -450,6 +545,7 @@ impl DaemonManager {
             save_to(path, &config)?;
         }
         inner.entries = config.daemons;
+        inner.passwords.remove(id);
         if let Some(old) = inner.handles.remove(id) {
             old.disconnect();
         }
@@ -596,8 +692,8 @@ pub fn validate_entry(entry: &DaemonEntry) -> Result<(), DaemonConfigError> {
     if entry.transport.daemon_path().trim().is_empty() {
         return Err(DaemonConfigError::EmptyDaemonPath);
     }
-    if let DaemonTransport::Ssh { host, wsl_distro, .. } = &entry.transport {
-        validate_ssh_host(host)?;
+    if let DaemonTransport::Ssh { server, wsl_distro, .. } = &entry.transport {
+        validate_ssh_server(server)?;
         if let Some(distro) = wsl_distro.as_deref().filter(|d| !d.is_empty()) {
             validate_ssh_host(distro)?;
         }
@@ -644,6 +740,15 @@ mod tests {
 
     use super::*;
 
+    fn key_server(host: &str, via_wsl: bool) -> SshServer {
+        SshServer {
+            host: host.to_owned(),
+            user: None,
+            port: None,
+            auth: SshAuth::Key { via_wsl },
+        }
+    }
+
     fn temp_config_path(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -671,9 +776,8 @@ mod tests {
                     id: DaemonId("desarrollo".to_owned()),
                     name: "Desarrollo".to_owned(),
                     transport: DaemonTransport::Ssh {
-                        host: "des-srv".to_owned(),
+                        server: key_server("des-srv", true),
                         wsl_distro: Some("Debian".to_owned()),
-                        via_wsl: true,
                         daemon_path: "trm-daemon".to_owned(),
                         socket: Some("/run/user/1000/trm.sock".to_owned()),
                     },
@@ -735,9 +839,8 @@ mod tests {
                 id: DaemonId("bad".to_owned()),
                 name: "Bad".to_owned(),
                 transport: DaemonTransport::Ssh {
-                    host: "-oProxyCommand=id".to_owned(),
+                    server: key_server("-oProxyCommand=id", false),
                     wsl_distro: None,
-                    via_wsl: false,
                     daemon_path: "trm-daemon".to_owned(),
                     socket: None,
                 },
@@ -779,9 +882,8 @@ mod tests {
             id: DaemonId("desarrollo".to_owned()),
             name: "Desarrollo".to_owned(),
             transport: DaemonTransport::Ssh {
-                host: "des".to_owned(),
+                server: key_server("des", false),
                 wsl_distro: None,
-                via_wsl: false,
                 daemon_path: "trm-daemon".to_owned(),
                 socket: None,
             },
@@ -790,6 +892,48 @@ mod tests {
         assert_eq!(slug_for_name("Desarrollo", &existing).as_str(), "desarrollo-2");
         assert_eq!(slug_for_name("Pre Prod!", &existing).as_str(), "pre-prod");
         assert_eq!(slug_for_name("   ", &existing).as_str(), "daemon");
+    }
+
+    #[test]
+    fn a_password_is_required_kept_and_never_written() {
+        let path = temp_config_path("password");
+        let manager = DaemonManager::single_for_test(Handle::disconnected_for_test());
+        lock(&manager.inner).config_path = Some(path.clone());
+        let mut entry = DaemonEntry {
+            id: DaemonId("pc".to_owned()),
+            name: "PC".to_owned(),
+            transport: DaemonTransport::Ssh {
+                server: SshServer {
+                    user: Some("ana".to_owned()),
+                    auth: SshAuth::Password,
+                    ..key_server("192.168.0.53", false)
+                },
+                wsl_distro: None,
+                daemon_path: "trm-daemon".to_owned(),
+                socket: None,
+            },
+            auto_connect: false,
+        };
+        assert!(matches!(
+            manager.add_entry(entry.clone(), None),
+            Err(DaemonConfigError::EmptyPassword)
+        ));
+        assert!(manager.add_entry(entry.clone(), Some("s3cret".to_owned())).is_ok());
+
+        // Saving other changes keeps it, and the file has no trace of it.
+        entry.name = "Other name".to_owned();
+        assert!(manager.update_entry(entry.clone(), None).is_ok());
+        assert!(manager.has_password(&entry.id));
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("Other name") && !text.contains("s3cret"), "{text}");
+
+        // It is forgotten once a key is used instead.
+        if let DaemonTransport::Ssh { server, .. } = &mut entry.transport {
+            server.auth = SshAuth::Key { via_wsl: false };
+        }
+        assert!(manager.update_entry(entry.clone(), None).is_ok());
+        assert!(!manager.has_password(&entry.id));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -808,9 +952,8 @@ mod tests {
             id: DaemonId("desarrollo".to_owned()),
             name: "Desarrollo".to_owned(),
             transport: DaemonTransport::Ssh {
-                host: "srv-des".to_owned(),
+                server: key_server("srv-des", true),
                 wsl_distro: Some("Debian".to_owned()),
-                via_wsl: true,
                 daemon_path: "/usr/local/bin/trm-daemon".to_owned(),
                 socket: None,
             },
@@ -819,6 +962,7 @@ mod tests {
         let manager = DaemonManager {
             inner: Arc::new(Mutex::new(ManagerInner {
                 entries: vec![first, second],
+                passwords: HashMap::new(),
                 handles: HashMap::from([
                     (
                         DaemonId("workstation".to_owned()),
