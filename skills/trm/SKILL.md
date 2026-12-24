@@ -2,9 +2,10 @@
 name: trm
 description: >-
   Use this skill when the user asks to open a pane, column or tab with an agent (claude, agy/antigravity, opencode) or
-  a shell, to hand a task to another agent in its own pane, or to read, wait for or type into another trm pane, with
-  the global `trm` CLI. Triggers: "abre un pane", "en esta tab", "en otro tab", "lanza un claude con este prompt",
-  "open a pane with trm". Never use tmux, screen or wt.exe for this.
+  a shell, to hand a task to another agent in its own pane, to read, wait for, type into or close another trm pane, or
+  to manage trm tabs, projects, scheduled jobs (crons), templates or worktrees, with the global `trm` CLI. Triggers:
+  "abre un pane", "en esta tab", "en otro tab", "lanza un claude con este prompt", "open a pane with trm". Never use
+  tmux, screen or wt.exe for this.
 ---
 
 # Panes with `trm`
@@ -56,17 +57,30 @@ writes to external services). Do not add tasks the user did not ask for.
 
 | Command | Use |
 | :--- | :--- |
-| `trm ls` | List the panes |
+| `trm ls` | List the panes and what runs in them |
 | `trm read PANE --scrollback 200` | Its screen as text |
-| `trm wait PANE --idle 5000 --timeout 600` | Until it prints nothing for 5 s; exit code 4 is a timeout |
+| `trm wait PANE --agent --timeout 600` | Until its agent stops; prints `idle` or `waiting-approval`. Exit code 4 is a timeout |
+| `trm wait PANE --idle 5 --timeout 600` | Until it prints nothing for 5 s, for a shell |
 | `trm send PANE "text" --enter` | Type into it |
 
 After opening a pane, tell the user its id and what you asked the agent, and stop there. Wait for it or read it only if
 the user wants its result. Type only into panes you opened, unless the user names another.
 
+## Everything else
+
+`trm tab`, `trm project`, `trm cron`, `trm template` and `trm worktree` manage the rest; `trm usage` shows
+the plan limits left. `ls` commands take `--json`. See `trm --help` and `trm COMMAND --help`.
+
+- **Agent in its own worktree:** `trm open claude - --cwd "$(trm worktree add NAME)" ...`.
+- **Another project:** `trm open ... --project PROJECT` opens a new tab in it.
+- **`close`, `rm`, `cron kill` and `template save`** need `--yes` here if they end or replace something. Without it
+  they only print what would happen. Add it only if the user asked for that action on that target, or for panes you opened.
+- **`trm cron add`, `edit`, `run`** leave agents working on their own: only if the user asks.
+
 ## If it fails
 
-- **`@self only works inside a trm pane`:** this session runs outside trm. Pick a pane of the right project in `trm ls`
-  and add `--at PANE`.
+- **`@self only works inside a trm pane`:** this session runs outside trm. Find the project in `trm project ls` and add
+  `--project PROJECT`.
 - **`cannot reach the trm daemon`:** trm is not running. Tell the user; do not fall back to another terminal.
+- **`pane N is not running`:** the daemon restarted and no trm window is connected. Tell the user to open trm.
 - **Anything else:** see `trm open --help`.

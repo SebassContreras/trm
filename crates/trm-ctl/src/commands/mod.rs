@@ -1,0 +1,151 @@
+//! Every command of `trm`. A command is a struct with its arguments and a function that runs it
+//! on a [`Conn`]; its line in [`Command`] and in [`Command::run`] is all there is to add.
+
+mod agent;
+mod cron;
+mod launch;
+mod open;
+mod pane;
+mod project;
+mod statusline;
+mod tab;
+mod template;
+mod wait;
+mod worktree;
+
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+};
+
+use clap::Subcommand;
+use jiff::tz::TimeZone;
+use trm_proto::{ClientMessage, ServerMessage};
+
+use crate::{Conn, CtlError, answer, report};
+
+#[derive(Subcommand)]
+pub enum Command {
+    #[command(flatten)]
+    Control(Control),
+    /// Report an agent lifecycle hook event to the daemon (always exits 0).
+    #[command(hide = true)]
+    Hook {
+        /// What happened, such as `Stop` or `agy:working`.
+        event: String,
+    },
+    /// Report agent status-line telemetry to the daemon and optionally wrap an existing command.
+    #[command(hide = true)]
+    Statusline(statusline::Statusline),
+}
+
+impl Command {
+    pub fn run(self, socket: Option<PathBuf>) -> Result<(), CtlError> {
+        match self {
+            Self::Control(command) => command.run(Conn::connect(socket)?),
+            Self::Hook { event } => {
+                report::send(socket, |session, token| ClientMessage::AgentHook {
+                    session,
+                    token,
+                    event,
+                });
+                Ok(())
+            }
+            Self::Statusline(args) => {
+                statusline::run(socket, args);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The commands people and agents use.
+#[derive(Subcommand)]
+pub enum Control {
+    /// List every pane and what runs in it.
+    Ls(pane::Ls),
+    /// Open a pane with an agent or a shell, and print its id.
+    Open(open::Open),
+    /// Type text into a pane. TEXT of `-` reads stdin.
+    Send(pane::Send),
+    /// Print the current screen of a pane as text.
+    Read(pane::Read),
+    /// Block until a condition holds.
+    Wait(wait::Wait),
+    /// Close a pane and end what runs in it.
+    Close(pane::Close),
+    /// List, rename and close tabs. `trm open --new-tab` opens one.
+    #[command(subcommand)]
+    Tab(tab::Tab),
+    /// List, add, close and remove projects.
+    #[command(subcommand)]
+    Project(project::Project),
+    /// Manage scheduled jobs and see their runs.
+    #[command(subcommand)]
+    Cron(cron::Cron),
+    /// Copy the tabs and panes of a project to another one.
+    #[command(subcommand)]
+    Template(template::Template),
+    /// Create git worktrees where trm keeps them.
+    #[command(subcommand)]
+    Worktree(worktree::Worktree),
+    /// Show how much is left of the plan limits of the agents.
+    Usage(agent::Usage),
+}
+
+impl Control {
+    fn run(self, mut conn: Conn) -> Result<(), CtlError> {
+        let c = &mut conn;
+        match self {
+            Self::Ls(args) => pane::ls(c, args),
+            Self::Open(args) => open::run(c, args),
+            Self::Send(args) => pane::send(c, args),
+            Self::Read(args) => pane::read(c, args),
+            Self::Wait(args) => wait::run(conn, args),
+            Self::Close(args) => pane::close(c, args),
+            Self::Tab(command) => tab::run(c, command),
+            Self::Project(command) => project::run(c, command),
+            Self::Cron(command) => cron::run(c, command),
+            Self::Template(command) => template::run(c, command),
+            Self::Worktree(command) => worktree::run(c, command),
+            Self::Usage(args) => agent::usage(c, args),
+        }
+    }
+}
+
+impl Conn {
+    /// The zone the user reads times in; schedules are in it too.
+    fn timezone(&mut self) -> Result<TimeZone, CtlError> {
+        let name = self.request(
+            &ClientMessage::GetTimezone,
+            answer!(ServerMessage::Timezone { name } => name),
+        )?;
+        Ok(TimeZone::get(&name).unwrap_or(TimeZone::UTC))
+    }
+}
+
+fn text_or_stdin(text: String) -> Result<String, CtlError> {
+    if text != "-" {
+        return Ok(text);
+    }
+    String::from_utf8(read_stdin()?)
+        .map_err(|e| CtlError::Usage(format!("stdin is not UTF-8: {e}")))
+}
+
+fn read_stdin() -> Result<Vec<u8>, CtlError> {
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .map_err(|e| CtlError::Usage(format!("cannot read stdin: {e}")))?;
+    Ok(buf)
+}
+
+/// The daemon runs elsewhere, so a relative folder means nothing to it.
+fn absolute(argument: &str, dir: &Path) -> Result<String, CtlError> {
+    let bad = |reason: String| CtlError::Usage(format!("{argument} {}: {reason}", dir.display()));
+    dir.canonicalize()
+        .map_err(|e| bad(e.to_string()))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| bad("the path is not UTF-8".to_owned()))
+}

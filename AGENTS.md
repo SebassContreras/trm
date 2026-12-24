@@ -14,6 +14,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
   - `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings`
 - **Install, update or relaunch trm (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release` for daily use, `--ui` for only the UI, `--reset-db`)
 - **Binaries for a remote node:** `cargo build --release --locked --target x86_64-unknown-linux-musl -p trm-daemon -p trm-ctl` (static, so they do not depend on its glibc); copy `trm-daemon` and `trm` to the same folder there.
+- **CLI reference (after changing a command):** `TRM_UPDATE_DOCS=1 cargo test -p trm-ctl --test cli_docs`; without the variable it fails if `crates/trm-ctl/README.md` or `skills/trm/SKILL.md` do not match the commands.
 - **Dependency hygiene (on-demand):** `cargo machete`
 - **Git hooks (once per clone):** `git config core.hooksPath .githooks`
 
@@ -21,7 +22,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
 
 - `crates/trm-proto/` — OS-free, UI-free `postcard` wire protocol (`u32` BE length prefix + `Hello` handshake), IDs, limits and RPC types.
 - `crates/trm-daemon/` — WSL2/Linux headless daemon: `serve.rs` (socket RPC + `SlowRpc`), `connect.rs` (stdio↔Unix socket bridge), `session.rs` (`openpty`, headless `alacritty_terminal` with 10k scrollback, 4–8 ms batching), `storage.rs` (SQLite, single schema — recreated cleanly on version bump, no migrations), `agents.rs` (`claude`/`agy` hooks + heuristics), `opencode.rs` (OpenCode TUI plugin + heuristics), `usage.rs` (plan limits of `claude`/`agy`), `cron/`, `files.rs` (project-confined FS + `notify`), `git.rs` (subprocess RPCs), `reaper.rs`, `snapshot.rs`. E2E suites in `crates/trm-daemon/tests/`.
-- `crates/trm-ctl/` — CLI binary `trm` (`statusline`, control commands); depends **only** on `trm-proto`.
+- `crates/trm-ctl/` — CLI binary `trm`; depends **only** on `trm-proto`. `commands/` (one file per group of commands, listed in `commands/mod.rs`) builds on shared modules, so no command does these on its own: `client.rs` (`Conn::request` + `answer!`), `select.rs` (find a pane, tab, project or job), `confirm.rs` (ask before ending or deleting), `output.rs` (all stdout), `report.rs` (what agents send), `error.rs` (exit codes). `README.md` documents every command: its reference is generated, never edited by hand.
 - `skills/trm/` — skill that teaches agents of any project to use the `trm` CLI; the user links it into their global skills. Update it with the CLI.
 - `crates/trm-ui/` — Windows native GPUI client: `transport.rs`, `client.rs`, pure helpers (`blocks.rs`, `changes.rs`, `palette.rs`, etc.), `theme.rs` (the only file that defines app colors), `icons.rs` (embedded icons), `main.rs` (`TerminalView`, chrome/PTY canvas), and `workbench/` (`DockArea` panels, `controls.rs` shared controls, `floating_panel.rs`, `catalogue.rs`, `layout_math.rs`, `layout_persistence.rs`).
 

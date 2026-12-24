@@ -6,20 +6,29 @@ use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::sync_channel,
-    thread,
-    time::Duration,
 };
 
+use clap::Args;
 use serde_json::Value;
 use trm_proto::{
-    AgentStatusLine, ClientMessage, SessionId, UsageGroup, UsageWindow, UsageWindowKind,
+    AgentStatusLine, ClientMessage, UsageGroup, UsageWindow, UsageWindowKind,
     is_valid_agent_session_id,
 };
 
-use crate::{Conn, socket_path};
+use crate::report;
 
-pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<String>) {
+#[derive(Args)]
+pub struct Statusline {
+    /// Agent whose JSON comes on stdin.
+    #[arg(long)]
+    agent: Option<String>,
+    /// Command that prints the status line; it gets the same JSON.
+    #[arg(long)]
+    wrap: Option<String>,
+}
+
+pub fn run(socket: Option<PathBuf>, args: Statusline) {
+    let Statusline { agent, wrap } = args;
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
     let input = String::from_utf8_lossy(&raw);
@@ -28,7 +37,11 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
     if agent.as_deref() == Some("agy")
         && let Some(event) = parse_agy_hook_event_value(&value)
     {
-        send_hook_event(socket_arg.clone(), event);
+        report::send(socket.clone(), |session, token| ClientMessage::AgentHook {
+            session,
+            token,
+            event: event.to_owned(),
+        });
     }
 
     let fallback_effort = match agent.as_deref() {
@@ -44,7 +57,13 @@ pub fn run(socket_arg: Option<PathBuf>, agent: Option<String>, wrap: Option<Stri
         _ => Vec::new(),
     };
     if info.is_some() || session_id.is_some() || !usage.is_empty() {
-        send_status_line(socket_arg, info, session_id, usage);
+        report::send(socket, |session, token| ClientMessage::AgentStatusLine {
+            session,
+            token,
+            status_line: info,
+            session_id,
+            usage,
+        });
     }
 
     if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -230,61 +249,6 @@ fn read_claude_effort_fallback() -> Option<String> {
     let raw = std::fs::read_to_string(Path::new(&home).join(".claude/settings.json")).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     str_at(&value, &["effortLevel"]).map(str::to_owned)
-}
-
-fn send_hook_event(socket_arg: Option<PathBuf>, event: &'static str) {
-    send_daemon_message(socket_arg, move |session, token| ClientMessage::AgentHook {
-        session,
-        token,
-        event: event.to_owned(),
-    });
-}
-
-fn send_status_line(
-    socket_arg: Option<PathBuf>,
-    status_line: Option<AgentStatusLine>,
-    session_id: Option<String>,
-    usage: Vec<UsageGroup>,
-) {
-    send_daemon_message(socket_arg, move |session, token| {
-        ClientMessage::AgentStatusLine {
-            session,
-            token,
-            status_line,
-            session_id,
-            usage,
-        }
-    });
-}
-
-fn send_daemon_message(
-    socket_arg: Option<PathBuf>,
-    build: impl FnOnce(SessionId, String) -> ClientMessage,
-) {
-    let Some(pane_id) = std::env::var("TRM_PANE_ID")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-    else {
-        return;
-    };
-    let Some(token) = std::env::var("TRM_SESSION_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-    else {
-        return;
-    };
-    let Ok(socket) = socket_path(socket_arg) else {
-        return;
-    };
-    let message = build(SessionId(pane_id), token);
-    let (done_tx, done_rx) = sync_channel(1);
-    thread::spawn(move || {
-        if let Ok(mut conn) = Conn::open(&socket) {
-            let _ = conn.send(&message);
-        }
-        let _ = done_tx.send(());
-    });
-    let _ = done_rx.recv_timeout(Duration::from_millis(800));
 }
 
 fn run_wrapped(cmd: &str, raw_stdin: &[u8]) {

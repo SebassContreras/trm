@@ -1,187 +1,14 @@
-//! Slice 3b E2E: the `trm` CLI against a real daemon with real PTYs, from outside and from
-//! inside a pane.
+//! The commands that act on one pane, from outside and from inside another one.
 
 use std::{
-    error::Error,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use tempfile::TempDir;
-use trm_ctl::Conn;
-use trm_proto::{
-    ClientMessage, Layout, ProjectId, ServerMessage, SessionId, SplitAxis, TabId, TabInfo,
-};
+use trm_proto::{Layout, SplitAxis};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-const TIMEOUT: Duration = Duration::from_secs(30);
-const TRM: &str = env!("CARGO_BIN_EXE_trm");
-
-/// Kills the daemon when dropped, even if setup fails halfway.
-struct DaemonGuard(Child);
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        // Best effort: the daemon is ours and its temp dir goes away next.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-struct Fixture {
-    _daemon: DaemonGuard,
-    socket: PathBuf,
-    dir: TempDir,
-    /// Kept open: panes are daemon-owned, but this connection created them.
-    conn: Conn,
-}
-
-/// `trm-daemon` is a different package, so cargo does not hand its path to this test. It is
-/// built here, next to `trm`.
-fn daemon_binary() -> Result<PathBuf, Box<dyn Error>> {
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "trm-daemon"])
-        .status()?;
-    if !status.success() {
-        return Err("cannot build trm-daemon".into());
-    }
-    let dir = Path::new(TRM).parent().ok_or("trm has no parent dir")?;
-    Ok(dir.join("trm-daemon"))
-}
-
-/// An agent that prints its last argument, the prompt, and stays open.
-fn fake_agent(dir: &Path, name: &str) -> TestResult {
-    let file = dir.join(name);
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(
-        &file,
-        "#!/bin/sh\nfor last; do :; done\necho \"PROMPT:$last:$PWD\"\nexec cat\n",
-    )?;
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
-    Ok(())
-}
-
-impl Fixture {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        let dir = tempfile::tempdir()?;
-        let socket = dir.path().join("state/daemon.sock");
-        let bin_dir = Path::new(TRM).parent().ok_or("trm has no parent dir")?;
-        let agents = dir.path().join("agents");
-        fake_agent(&agents, "claude")?;
-        let path = format!(
-            "{}:{}:{}",
-            agents.display(),
-            bin_dir.display(),
-            std::env::var("PATH")?
-        );
-        let mut daemon = Command::new(daemon_binary()?);
-        daemon
-            .args(["serve", "--socket"])
-            .arg(&socket)
-            .env("HOME", dir.path())
-            .env("SHELL", "/bin/sh")
-            .env("PATH", path)
-            .stdin(Stdio::null());
-        let daemon = DaemonGuard(daemon.spawn()?);
-        let deadline = Instant::now() + TIMEOUT;
-        let conn = loop {
-            match Conn::open(&socket) {
-                Ok(conn) => break conn,
-                Err(e) if Instant::now() > deadline => return Err(e.into()),
-                Err(_) => thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        Ok(Self {
-            _daemon: daemon,
-            socket,
-            dir,
-            conn,
-        })
-    }
-
-    fn project(&mut self, name: &str) -> Result<(ProjectId, TabId), Box<dyn Error>> {
-        let root = self.dir.path().canonicalize()?;
-        let ServerMessage::ProjectCreated { project } =
-            self.conn.call(&ClientMessage::CreateProject {
-                name: name.to_owned(),
-                root: root.to_string_lossy().into_owned(),
-            })?
-        else {
-            return Err("no ProjectCreated".into());
-        };
-        let ServerMessage::TabCreated { tab } = self.conn.call(&ClientMessage::CreateTab {
-            project: project.id,
-            title: "main".to_owned(),
-        })?
-        else {
-            return Err("no TabCreated".into());
-        };
-        Ok((project.id, tab.id))
-    }
-
-    fn pane(&mut self, tab: TabId, name: &str) -> Result<SessionId, Box<dyn Error>> {
-        let ServerMessage::PaneCreated { pane, .. } =
-            self.conn.call(&ClientMessage::CreatePane {
-                tab,
-                name: Some(name.to_owned()),
-                cols: 100,
-                rows: 30,
-                placement: trm_proto::Placement::Beside,
-                command: None,
-                cwd: None,
-            })?
-        else {
-            return Err("no PaneCreated".into());
-        };
-        Ok(pane.id)
-    }
-
-    fn tabs(&mut self) -> Result<Vec<TabInfo>, Box<dyn Error>> {
-        match self.conn.call(&ClientMessage::ListTabs)? {
-            ServerMessage::Tabs { tabs } => Ok(tabs),
-            other => Err(format!("no Tabs: {other:?}").into()),
-        }
-    }
-
-    /// Runs `trm` from outside any pane.
-    fn trm(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-        let mut command = Command::new(TRM);
-        command
-            .arg("--socket")
-            .arg(&self.socket)
-            .args(args)
-            .env_remove("TRM_PANE_ID")
-            .env_remove("TRM_SOCKET");
-        Ok(command.output()?)
-    }
-
-    fn read(&self, pane: &str) -> Result<String, Box<dyn Error>> {
-        let out = self.trm(&["read", pane, "--scrollback", "200"])?;
-        Ok(String::from_utf8(out.stdout)?)
-    }
-
-    fn wait_for(&self, pane: &str, needle: &str) -> TestResult {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let screen = self.read(pane)?;
-            if screen.contains(needle) {
-                return Ok(());
-            }
-            if Instant::now() > deadline {
-                return Err(format!("{needle:?} never appeared in {pane}:\n{screen}").into());
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-fn code(out: &Output) -> Option<i32> {
-    out.status.code()
-}
+use crate::fixture::{Fixture, TIMEOUT, TRM, TestResult, code};
 
 #[test]
 fn ls_send_read_and_wait_work_from_outside() -> TestResult {
@@ -220,7 +47,7 @@ fn ls_send_read_and_wait_work_from_outside() -> TestResult {
     assert_eq!(code(&missed), Some(4));
 
     // A quiet pane is idle.
-    let idle = fx.trm(&["wait", "beta", "--idle", "300", "--timeout", "10"])?;
+    let idle = fx.trm(&["wait", "beta", "--idle", "0.3", "--timeout", "10"])?;
     assert_eq!(code(&idle), Some(0));
 
     // --raw sends control bytes; \x03 interrupts a running command.
@@ -252,6 +79,62 @@ fn unknown_and_ambiguous_panes_have_their_own_exit_codes() -> TestResult {
     assert_eq!(code(&fx.trm(&["send", "999", "x"])?), Some(3));
     assert_eq!(code(&fx.trm(&["read", "twin"])?), Some(1));
     assert_eq!(code(&fx.trm(&["read", "@self"])?), Some(2));
+    Ok(())
+}
+
+/// Like `trm ls | head`, when `head` ends before `trm` writes.
+#[test]
+fn a_reader_that_closes_the_pipe_early_is_not_an_error() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (_, tab) = fx.project("proj")?;
+    fx.pane(tab, "alpha")?;
+    fx.trm(&["send", "alpha", "echo some-output", "--enter"])?;
+    fx.wait_for("alpha", "some-output")?;
+
+    for args in [
+        &["ls"][..],
+        &["ls", "--json"],
+        &["read", "alpha"],
+        &["read", "alpha", "--json"],
+    ] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let out = Command::new(TRM)
+            .arg("--socket")
+            .arg(&fx.socket)
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()?
+            .wait_with_output()?;
+        let stderr = String::from_utf8(out.stderr.clone())?;
+        assert_eq!((code(&out), stderr.as_str()), (Some(0), ""), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn no_command_starts_a_stopped_pane() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (_, tab) = fx.project("proj")?;
+    fx.pane(tab, "alpha")?;
+    fx.restart_daemon()?;
+
+    for args in [
+        &["read", "alpha"][..],
+        &["send", "alpha", "x"],
+        &["wait", "alpha", "--idle", "0.1", "--timeout", "5"],
+        &["wait", "alpha", "--match", "x", "--timeout", "5"],
+    ] {
+        let out = fx.trm(args)?;
+        assert_eq!(code(&out), Some(1), "{args:?}: {out:?}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(stderr.contains("not running"), "{args:?}: {stderr}");
+    }
+    // Its shell already ended, which is what this one waits for.
+    let ended = fx.trm(&["wait", "alpha", "--exit", "--timeout", "5"])?;
+    assert_eq!(code(&ended), Some(0), "{ended:?}");
+    assert!(!fx.conn.resolve("alpha")?.pane.running);
     Ok(())
 }
 
@@ -336,7 +219,7 @@ fn open_can_use_a_new_tab_and_leaves_none_behind_when_it_fails() -> TestResult {
     let (project, tab) = fx.project("proj")?;
     fx.pane(tab, "caller")?;
 
-    let opened = fx.trm(&["open", "claude", "hello", "--new-tab", "--at", "caller"])?;
+    let opened = fx.trm(&["open", "claude", "hello", "--new-tab", "--project", "proj"])?;
     assert_eq!(code(&opened), Some(0), "{opened:?}");
     let id = String::from_utf8(opened.stdout)?;
     fx.wait_for(id.trim(), "PROMPT:hello:")?;
@@ -352,20 +235,15 @@ fn open_can_use_a_new_tab_and_leaves_none_behind_when_it_fails() -> TestResult {
     fx.wait_for(id.trim(), "sum-42")?;
 
     // Outside the project: refused, without an empty tab left over.
-    let refused = fx.trm(&[
-        "open",
-        "claude",
-        "--new-tab",
-        "--at",
-        "caller",
-        "--cwd",
-        "/",
-    ])?;
+    let refused = fx.trm(&["open", "claude", "--project", "proj", "--cwd", "/"])?;
     assert_eq!(code(&refused), Some(1), "{refused:?}");
     assert_eq!(fx.tabs()?.len(), 2);
 
     // Outside a pane there is no tab to default to.
     assert_eq!(code(&fx.trm(&["open", "shell"])?), Some(2));
+    // One place only.
+    let two = fx.trm(&["open", "shell", "--at", "caller", "--new-tab"])?;
+    assert_eq!(code(&two), Some(2));
     Ok(())
 }
 
