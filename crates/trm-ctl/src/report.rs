@@ -7,20 +7,71 @@ use trm_proto::{ClientMessage, SessionId};
 
 use crate::{Conn, client::socket_path};
 
-/// The permission mode in the Claude hook payload on stdin, if it has one.
-pub fn permission_mode_from_stdin() -> Option<String> {
-    let mut raw = Vec::new();
-    std::io::stdin().read_to_end(&mut raw).ok()?;
-    parse_permission_mode(&raw)
+/// Structured metadata extracted from a Claude hook JSON payload on stdin.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HookPayload {
+    pub permission_mode: Option<String>,
+    pub error: Option<String>,
 }
 
-/// Skips payloads with an `agent_id`: a subagent's mode is not the mode of the pane.
-fn parse_permission_mode(raw: &[u8]) -> Option<String> {
-    let payload: Value = serde_json::from_slice(raw).ok()?;
-    if payload.get("agent_id").is_some_and(|id| !id.is_null()) {
-        return None;
+/// Reads the Claude hook JSON payload from stdin, if present.
+pub fn hook_payload_from_stdin() -> HookPayload {
+    let mut raw = Vec::new();
+    if std::io::stdin().read_to_end(&mut raw).is_err() {
+        return HookPayload::default();
     }
-    Some(payload.get("permission_mode")?.as_str()?.to_owned())
+    parse_hook_payload(&raw)
+}
+
+/// Skips payloads with an `agent_id`: a subagent's mode or error is not the pane's.
+fn parse_hook_payload(raw: &[u8]) -> HookPayload {
+    let Ok(payload) = serde_json::from_slice::<Value>(raw) else {
+        return HookPayload::default();
+    };
+    if payload.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return HookPayload::default();
+    }
+    let permission_mode = payload
+        .get("permission_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let error = extract_error(&payload);
+    HookPayload {
+        permission_mode,
+        error,
+    }
+}
+
+/// Extracts an error code or message from a hook payload (such as Claude `StopFailure`).
+fn extract_error(payload: &Value) -> Option<String> {
+    let from_str = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(err) = payload.get("error") {
+        if let Some(s) = from_str(err) {
+            return Some(s);
+        }
+        if let Some(obj) = err.as_object() {
+            let ty = obj.get("type").and_then(from_str);
+            let msg = obj.get("message").and_then(from_str);
+            match (ty, msg) {
+                (Some(t), Some(m)) => return Some(format!("{t}: {m}")),
+                (Some(s), None) | (None, Some(s)) => return Some(s),
+                (None, None) => {}
+            }
+        }
+    }
+    for key in ["error_type", "error_message", "stop_reason", "reason"] {
+        if let Some(s) = payload.get(key).and_then(from_str) {
+            return Some(s);
+        }
+    }
+    None
 }
 
 /// Sends what `build` makes of the pane's id and token. The agent waits for this command, so it
@@ -54,17 +105,37 @@ pub fn send(socket: Option<PathBuf>, build: impl FnOnce(SessionId, String) -> Cl
 
 #[cfg(test)]
 mod tests {
-    use super::parse_permission_mode;
+    use super::{HookPayload, parse_hook_payload};
 
     #[test]
-    fn reads_the_mode_of_the_pane_but_not_of_a_subagent() {
-        let parse = |raw: &str| parse_permission_mode(raw.as_bytes());
+    fn reads_the_mode_and_error_of_the_pane_but_not_of_a_subagent() {
+        let parse = |raw: &str| parse_hook_payload(raw.as_bytes());
         assert_eq!(
-            parse(r#"{"permission_mode":"plan"}"#).as_deref(),
-            Some("plan")
+            parse(r#"{"permission_mode":"plan"}"#),
+            HookPayload {
+                permission_mode: Some("plan".to_owned()),
+                error: None,
+            }
         );
-        assert_eq!(parse(r#"{"permission_mode":"plan","agent_id":"a1"}"#), None);
-        assert_eq!(parse(r#"{"prompt":"hi"}"#), None);
-        assert_eq!(parse("not json"), None);
+        assert_eq!(
+            parse(r#"{"error":"rate_limit","permission_mode":"auto"}"#),
+            HookPayload {
+                permission_mode: Some("auto".to_owned()),
+                error: Some("rate_limit".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"error":{"type":"rate_limit_error","message":"limit reached"}}"#),
+            HookPayload {
+                permission_mode: None,
+                error: Some("rate_limit_error: limit reached".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"permission_mode":"plan","error":"rate_limit","agent_id":"a1"}"#),
+            HookPayload::default()
+        );
+        assert_eq!(parse(r#"{"prompt":"hi"}"#), HookPayload::default());
+        assert_eq!(parse("not json"), HookPayload::default());
     }
 }

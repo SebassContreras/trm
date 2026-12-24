@@ -258,6 +258,7 @@ time.sleep(0.15)
         token: "wrong-token".to_owned(),
         event: "Stop".to_owned(),
         permission_mode: None,
+        error: None,
     })?;
     assert!(matches!(
         err,
@@ -1061,5 +1062,127 @@ for step in sys.stdin:
             "subagent mode leaked: {seen:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn structured_rate_limit_reports_from_claude_and_agy_avoid_chat_false_positives() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    write_executable(
+        &bin_dir.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+def run_hook(name, payload):
+    cmd = settings["hooks"][name][0]["hooks"][0]["command"]
+    subprocess.run(cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+
+# Normal turn ending in Stop whose reply quotes a rate-limit string: must stay Idle.
+run_hook("UserPromptSubmit", {"permission_mode": "default"})
+print("  You've hit your limit · resets 5pm", flush=True)
+time.sleep(0.2)
+run_hook("Stop", {"permission_mode": "default"})
+time.sleep(0.6)
+
+# Structured StopFailure with rate_limit_error must immediately emit RateLimited.
+run_hook("StopFailure", {"error": "rate_limit_error", "permission_mode": "default"})
+time.sleep(60)
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("agy"),
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+sl_cmd = settings["statusLine"]["command"]
+def send(payload):
+    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+
+# Idle with healthy Gemini quota while chat quotes a limit string: must stay Idle.
+print("  You've hit your limit · resets 5pm", flush=True)
+send({
+    "agent_state": "idle",
+    "model": {"display_name": "Gemini Neon (High)"},
+    "quota": {"gemini-5h": {"remaining_fraction": 0.9}, "3p-5h": {"remaining_fraction": 0.0}},
+})
+time.sleep(0.6)
+
+# Active model's quota hits 0: must immediately emit RateLimited.
+send({
+    "agent_state": "idle",
+    "model": {"display_name": "Gemini Neon (High)"},
+    "quota": {"gemini-5h": {"remaining_fraction": 0.0}, "3p-5h": {"remaining_fraction": 0.5}},
+})
+time.sleep(60)
+"#,
+    )?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "limits")?;
+
+    let open = |client: &mut Client, bin: &str| -> Result<SessionId, Box<dyn Error>> {
+        match client.call(&ClientMessage::CreatePane {
+            tab,
+            name: Some(bin.to_owned()),
+            cols: 100,
+            rows: 24,
+            placement: Placement::ColumnsEqual,
+            command: Some(vec![bin.to_owned()]),
+            cwd: None,
+        })? {
+            ServerMessage::PaneCreated { pane, .. } => Ok(pane.id),
+            other => Err(format!("expected PaneCreated, got {other:?}").into()),
+        }
+    };
+
+    let p_claude = open(&mut client, "claude")?;
+    let mut claude_events = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        let status = client.next_agent_status(p_claude)?;
+        claude_events.push(status);
+        if status == (AgentKind::Claude, AgentStatus::RateLimited) {
+            break;
+        }
+    }
+    assert!(
+        claude_events.contains(&(AgentKind::Claude, AgentStatus::Idle)),
+        "expected Idle after normal Stop: {claude_events:?}"
+    );
+    assert_eq!(
+        claude_events.last(),
+        Some(&(AgentKind::Claude, AgentStatus::RateLimited)),
+        "expected structured RateLimited after StopFailure: {claude_events:?}"
+    );
+
+    let p_agy = open(&mut client, "agy")?;
+    let mut agy_events = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        let status = client.next_agent_status(p_agy)?;
+        agy_events.push(status);
+        if status == (AgentKind::Agy, AgentStatus::RateLimited) {
+            break;
+        }
+    }
+    assert!(
+        agy_events.contains(&(AgentKind::Agy, AgentStatus::Idle)),
+        "expected Idle while Gemini quota remained: {agy_events:?}"
+    );
+    assert_eq!(
+        agy_events.last(),
+        Some(&(AgentKind::Agy, AgentStatus::RateLimited)),
+        "expected structured RateLimited when Gemini quota hit 0: {agy_events:?}"
+    );
     Ok(())
 }

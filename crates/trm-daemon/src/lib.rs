@@ -6,7 +6,6 @@ pub mod cron;
 pub mod error;
 pub mod files;
 pub mod git;
-pub mod opencode;
 pub mod paths;
 pub mod reaper;
 pub mod serve;
@@ -14,3 +13,5 @@ pub mod session;
 pub mod snapshot;
 pub mod storage;
 pub mod usage;
+
+pub use agents::opencode;

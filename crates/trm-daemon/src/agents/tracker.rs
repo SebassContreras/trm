@@ -1,0 +1,420 @@
+//! Lifecycle state machine reconciling structured agent hooks with passive screen polling.
+
+use std::time::{Duration, Instant};
+
+use trm_proto::{AgentKind, AgentStatus};
+
+use super::screen::is_rate_limit_error;
+
+/// How long the screen heuristic must contradict a hook state before correcting it.
+const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
+
+/// Maps an agent lifecycle hook event name (and optional error payload) to its agent kind and
+/// status.
+pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, AgentStatus)> {
+    match event {
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            Some((AgentKind::Claude, AgentStatus::Working))
+        }
+        "PermissionRequest" | "AskUserQuestion" => {
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        }
+        "Stop" => Some((AgentKind::Claude, AgentStatus::Idle)),
+        "StopFailure" => {
+            let status = if error.is_some_and(is_rate_limit_error) {
+                AgentStatus::RateLimited
+            } else {
+                AgentStatus::Idle
+            };
+            Some((AgentKind::Claude, status))
+        }
+        "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
+        "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
+        "agy:rate_limited" => Some((AgentKind::Agy, AgentStatus::RateLimited)),
+        "agy:error" => {
+            let status = if error.is_some_and(is_rate_limit_error) {
+                AgentStatus::RateLimited
+            } else {
+                AgentStatus::Idle
+            };
+            Some((AgentKind::Agy, status))
+        }
+        "agy:idle" => Some((AgentKind::Agy, AgentStatus::Idle)),
+        "opencode:working" => Some((AgentKind::Opencode, AgentStatus::Working)),
+        "opencode:waiting_approval" => Some((AgentKind::Opencode, AgentStatus::WaitingApproval)),
+        "opencode:rate_limited" => Some((AgentKind::Opencode, AgentStatus::RateLimited)),
+        "opencode:idle" => Some((AgentKind::Opencode, AgentStatus::Idle)),
+        _ => None,
+    }
+}
+
+/// Authoritative lifecycle state last reported by an agent hook or status-line callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HookState {
+    kind: AgentKind,
+    status: AgentStatus,
+    /// True right after Claude's `StopFailure` without a machine-readable rate-limit error,
+    /// allowing a strict CLI error banner on screen to promote to `RateLimited` without risking
+    /// false positives on normal `Stop` turns.
+    after_stop_failure: bool,
+}
+
+/// Turns what is observed on each poll or hook event into the state transitions to announce.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    current: Option<(AgentKind, AgentStatus)>,
+    hook: Option<HookState>,
+    contradicted_since: Option<Instant>,
+}
+
+impl Tracker {
+    pub fn current(&self) -> Option<(AgentKind, AgentStatus)> {
+        self.current
+    }
+
+    /// Applies an authoritative lifecycle hook event.
+    pub fn apply_hook(
+        &mut self,
+        event: &str,
+        error: Option<&str>,
+    ) -> Option<(AgentKind, AgentStatus)> {
+        let (kind, status) = hook_status(event, error)?;
+        let prev_hook = self.hook;
+        let next_hook = HookState {
+            kind,
+            status,
+            after_stop_failure: event == "StopFailure" && status == AgentStatus::Idle,
+        };
+        self.hook = Some(next_hook);
+        self.contradicted_since = None;
+
+        // `agy` reports `tool_use` without `tool_confirmation_pending` while `ask_question`
+        // is open on screen. When repeated `agy:tool_use`/`agy:working` updates arrive while
+        // the screen has promoted the pane to `WaitingApproval`, keep `WaitingApproval` until
+        // the hook itself transitions or the screen clears the prompt.
+        if kind == AgentKind::Agy
+            && prev_hook.is_some_and(|p| p.kind == kind && p.status == status)
+            && self.current == Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        {
+            return None;
+        }
+
+        self.transition((kind, status))
+    }
+
+    /// `None` means no agent is running in the pane. Returns the event to announce, if the
+    /// state changed.
+    pub fn observe(
+        &mut self,
+        seen: Option<(AgentKind, AgentStatus)>,
+    ) -> Option<(AgentKind, AgentStatus)> {
+        let Some(next) = seen else {
+            self.hook = None;
+            self.contradicted_since = None;
+            if let Some((kind, _)) = self.current.take() {
+                return Some((kind, AgentStatus::Done));
+            }
+            return None;
+        };
+
+        if let Some(hook) = self.hook
+            && hook.kind == next.0
+        {
+            return match hook.kind {
+                AgentKind::Claude => self.observe_claude_with_hook(hook, next.1),
+                AgentKind::Agy => self.observe_agy_with_hook(hook.status, next.1),
+                // The plugin reads OpenCode's own state, so the screen never overrules it.
+                AgentKind::Opencode => self.transition((AgentKind::Opencode, hook.status)),
+            };
+        }
+
+        self.transition(next)
+    }
+
+    fn observe_claude_with_hook(
+        &mut self,
+        hook: HookState,
+        screen_status: AgentStatus,
+    ) -> Option<(AgentKind, AgentStatus)> {
+        if hook.status == AgentStatus::RateLimited {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::RateLimited));
+        }
+
+        // Interactive prompts on screen (e.g. `AskUserQuestion`, trust dialog, or MCP
+        // elicitation when no hook fired) promote immediately instead of waiting 5 seconds.
+        if screen_status == AgentStatus::WaitingApproval
+            && hook.status != AgentStatus::WaitingApproval
+        {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::WaitingApproval));
+        }
+
+        // After `StopFailure` without a structured error payload, a strict rate-limit banner
+        // on screen may still promote immediately. Normal `Stop` turns never promote from text.
+        if hook.after_stop_failure && screen_status == AgentStatus::RateLimited {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::RateLimited));
+        }
+
+        // Ignore screen-guessed `RateLimited` while structured hooks say Idle/Working.
+        let effective_screen = if screen_status == AgentStatus::RateLimited {
+            AgentStatus::Idle
+        } else {
+            screen_status
+        };
+
+        // If the screen had promoted to `WaitingApproval` and the prompt just closed while
+        // the hook state is still `Working`/`Idle`, reconcile back immediately.
+        if effective_screen == hook.status {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, hook.status));
+        }
+
+        let next = (AgentKind::Claude, effective_screen);
+        if self.current == Some(next) {
+            self.contradicted_since = None;
+            return None;
+        }
+        let since = *self.contradicted_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < HOOK_STALE_CORRECTION {
+            return None;
+        }
+        self.hook = None;
+        self.contradicted_since = None;
+        self.current = Some(next);
+        Some(next)
+    }
+
+    fn observe_agy_with_hook(
+        &mut self,
+        hook_status: AgentStatus,
+        screen_status: AgentStatus,
+    ) -> Option<(AgentKind, AgentStatus)> {
+        // Explicit `tool_confirmation_pending` / `reviewing` is authoritative.
+        if hook_status == AgentStatus::WaitingApproval {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::WaitingApproval));
+        }
+
+        // Interactive screen prompts (e.g. `ask_question`, where `agy` emits `tool_use`
+        // without `tool_confirmation_pending`) promote immediately to `WaitingApproval`.
+        if screen_status == AgentStatus::WaitingApproval {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::WaitingApproval));
+        }
+
+        // Structured quota / error rate-limit from `trm statusline` is authoritative.
+        if hook_status == AgentStatus::RateLimited {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::RateLimited));
+        }
+
+        // Authoritative `Working` (including background commands with `task_count > 0` or
+        // running subagents, where no spinner is shown on screen) must never be downgraded
+        // to `Idle` by screen polling.
+        if hook_status == AgentStatus::Working {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::Working));
+        }
+
+        // Hook says `Idle`. If screen shows `Working` continuously for `HOOK_STALE_CORRECTION`
+        // (e.g. user ran `/statusline off`), drop the stale hook and fall back to screen.
+        // Screen-guessed `RateLimited` never overrides structured `agy:idle`.
+        if screen_status == AgentStatus::Working {
+            let since = *self.contradicted_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < HOOK_STALE_CORRECTION {
+                return self.transition((AgentKind::Agy, AgentStatus::Idle));
+            }
+            self.hook = None;
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::Working));
+        }
+
+        self.contradicted_since = None;
+        self.transition((AgentKind::Agy, AgentStatus::Idle))
+    }
+
+    fn transition(&mut self, next: (AgentKind, AgentStatus)) -> Option<(AgentKind, AgentStatus)> {
+        if self.current == Some(next) {
+            None
+        } else {
+            self.current = Some(next);
+            Some(next)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_agy_hooks_preserve_working_across_idle_screen_and_promote_ask_question() {
+        let mut tracker = Tracker::default();
+
+        assert_eq!(
+            tracker.apply_hook("agy:idle", None),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
+        assert_eq!(
+            tracker.apply_hook("agy:working", None),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::Idle))),
+            None
+        );
+        assert_eq!(
+            tracker.current(),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+
+        assert_eq!(tracker.apply_hook("agy:tool_use", None), None);
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::WaitingApproval))),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(tracker.apply_hook("agy:tool_use", None), None);
+        assert_eq!(
+            tracker.current(),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::Working))),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+
+        assert_eq!(
+            tracker.apply_hook("agy:waiting_approval", None),
+            Some((AgentKind::Agy, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Agy, AgentStatus::Idle))),
+            None
+        );
+
+        assert_eq!(
+            tracker.apply_hook("agy:idle", None),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
+        assert_eq!(
+            tracker.observe(None),
+            Some((AgentKind::Agy, AgentStatus::Done))
+        );
+    }
+
+    #[test]
+    fn tracker_claude_hooks_cover_failures_and_promote_ask_question_immediately() {
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.apply_hook("UserPromptSubmit", None),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        assert_eq!(
+            tracker.apply_hook("PermissionRequest", None),
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(
+            tracker.apply_hook("PostToolUseFailure", None),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Claude, AgentStatus::WaitingApproval))),
+            Some((AgentKind::Claude, AgentStatus::WaitingApproval))
+        );
+        assert_eq!(
+            tracker.observe(Some((AgentKind::Claude, AgentStatus::Working))),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        assert_eq!(
+            tracker.apply_hook("StopFailure", None),
+            Some((AgentKind::Claude, AgentStatus::Idle))
+        );
+    }
+
+    #[test]
+    fn tracker_reports_only_changes_and_ends_with_done() {
+        let mut tracker = Tracker::default();
+        let working = Some((AgentKind::Claude, AgentStatus::Working));
+        assert_eq!(tracker.observe(None), None);
+        assert_eq!(tracker.observe(working), working);
+        assert_eq!(tracker.observe(working), None);
+        let waiting = Some((AgentKind::Claude, AgentStatus::WaitingApproval));
+        assert_eq!(tracker.observe(waiting), waiting);
+        assert_eq!(
+            tracker.observe(None),
+            Some((AgentKind::Claude, AgentStatus::Done))
+        );
+        assert_eq!(tracker.observe(None), None);
+        assert_eq!(tracker.current(), None);
+    }
+
+    #[test]
+    fn structured_rate_limits_win_and_screen_text_does_not_override_healthy_hooks() {
+        // Claude StopFailure with rate_limit error transitions immediately via hook.
+        let mut claude = Tracker::default();
+        assert_eq!(
+            claude.apply_hook("StopFailure", Some("rate_limit_error")),
+            Some((AgentKind::Claude, AgentStatus::RateLimited))
+        );
+        // Idle screen does not clear structured RateLimited until a new hook arrives.
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::Idle))),
+            None
+        );
+        assert_eq!(
+            claude.apply_hook("UserPromptSubmit", None),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        // Normal Stop must NOT be overridden by RateLimited screen text.
+        assert_eq!(
+            claude.apply_hook("Stop", None),
+            Some((AgentKind::Claude, AgentStatus::Idle))
+        );
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
+            None
+        );
+        // StopFailure without error detail still allows a strict screen banner to promote.
+        assert_eq!(claude.apply_hook("StopFailure", None), None);
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
+            Some((AgentKind::Claude, AgentStatus::RateLimited))
+        );
+
+        // Agy uses structured statusline events; screen RateLimited does not override agy:idle.
+        let mut agy = Tracker::default();
+        assert_eq!(
+            agy.apply_hook("agy:idle", None),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
+        assert_eq!(
+            agy.observe(Some((AgentKind::Agy, AgentStatus::RateLimited))),
+            None
+        );
+        assert_eq!(
+            agy.apply_hook("agy:rate_limited", None),
+            Some((AgentKind::Agy, AgentStatus::RateLimited))
+        );
+        assert_eq!(
+            agy.apply_hook("agy:error", Some("RESOURCE_EXHAUSTED")),
+            None
+        );
+        assert_eq!(
+            agy.apply_hook("agy:working", None),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+
+        // OpenCode plugin rate_limited is authoritative.
+        let mut oc = Tracker::default();
+        assert_eq!(
+            oc.apply_hook("opencode:rate_limited", None),
+            Some((AgentKind::Opencode, AgentStatus::RateLimited))
+        );
+        assert_eq!(
+            oc.observe(Some((AgentKind::Opencode, AgentStatus::Idle))),
+            None
+        );
+    }
+}

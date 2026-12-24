@@ -47,9 +47,13 @@ use trm_proto::{
 };
 
 use crate::{
-    agents::{self, Tracker},
+    agents::{
+        self, Tracker,
+        launch::{self, restart_command},
+        opencode,
+    },
     cron::unix_now,
-    git, opencode,
+    git,
     reaper::{self, Marker},
     snapshot,
     storage::{PaneRecord, Store},
@@ -566,13 +570,14 @@ impl Session {
         token: &str,
         event: &str,
         permission_mode: Option<&str>,
+        error: Option<&str>,
     ) -> Result<(), ProtocolError> {
         if token != self.token {
             return Err(ProtocolError::InvalidCommand {
                 reason: "invalid session token".to_owned(),
             });
         }
-        if let Some((agent, status)) = lock(&self.agent).apply_hook(event) {
+        if let Some((agent, status)) = lock(&self.agent).apply_hook(event, error) {
             let message = ServerMessage::AgentStatus {
                 session: self.id,
                 agent,
@@ -615,9 +620,21 @@ impl Session {
     }
 
     /// Broadcasts updated status-line telemetry from an agent running in this session.
-    /// Claude does not send its mode here, so the known one stays.
-    fn set_hook_status_line(&self, mut status_line: trm_proto::AgentStatusLine) {
-        let is_claude = matches!(lock(&self.agent).current(), Some((AgentKind::Claude, _)));
+    /// Claude does not send its mode here, so the known one stays, and its default `effortLevel`
+    /// from `~/.claude/settings.json` fills in when the statusline payload omits effort.
+    fn set_hook_status_line(
+        &self,
+        agent: Option<AgentKind>,
+        mut status_line: trm_proto::AgentStatusLine,
+    ) {
+        let resolved_agent = agent.or_else(|| lock(&self.agent).current().map(|(k, _)| k));
+        let is_claude = resolved_agent == Some(AgentKind::Claude);
+        if is_claude
+            && status_line.effort.is_none()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            status_line.effort = agents::read_claude_settings_effort(&home);
+        }
         *lock(&self.status_line_from_hook) = true;
         {
             let mut slot = lock(&self.status_line);
@@ -794,6 +811,7 @@ impl Sessions {
         &self,
         id: SessionId,
         token: &str,
+        agent: Option<AgentKind>,
         status_line: Option<trm_proto::AgentStatusLine>,
         session_id: Option<String>,
         usage: Vec<UsageGroup>,
@@ -804,22 +822,41 @@ impl Sessions {
             self.persist_agent_session_id(id, &session, new_id);
         }
         if let Some(status_line) = status_line {
-            session.set_hook_status_line(status_line);
+            session.set_hook_status_line(agent, status_line);
         }
-        // Only agy sends its limits this way.
+        let usage_agent = agent
+            .or_else(|| lock(&session.agent).current().map(|(k, _)| k))
+            .unwrap_or(AgentKind::Agy);
         if !usage.is_empty()
-            && self.usage.record(
-                AgentKind::Agy,
-                usage,
-                jiff::Timestamp::now().as_second(),
-            )
+            && self
+                .usage
+                .record(usage_agent, usage, jiff::Timestamp::now().as_second())
         {
             let message = ServerMessage::AgentUsage {
                 usage: self.usage.latest(),
             };
-            Session::broadcast(&mut lock(&session.subscribers), &message);
+            self.broadcast_all(&message);
         }
         Ok(())
+    }
+
+    /// Sends an account-wide message (such as [`ServerMessage::AgentUsage`]) once to every
+    /// client subscribed to any running session.
+    fn broadcast_all(&self, message: &ServerMessage) {
+        let sessions: Vec<Arc<Session>> = lock(&self.map).values().cloned().collect();
+        let mut seen = HashSet::new();
+        for session in sessions {
+            let mut subscribers = lock(&session.subscribers);
+            subscribers.retain(|sub| {
+                if !seen.insert(sub.connection) {
+                    return true;
+                }
+                match sub.queue.try_send(message.clone()) {
+                    Ok(()) | Err(TrySendError::Full(_)) => true,
+                    Err(TrySendError::Disconnected(_)) => false,
+                }
+            });
+        }
     }
 
     /// Like [`Self::get`], but a pane that exists in the workspace without a running shell
@@ -1787,69 +1824,6 @@ pub(crate) fn leave_pane(command: &mut Command) {
     }
 }
 
-/// After a daemon restart, only `claude`, `agy` and `opencode` are started again, preserving
-/// safe interactive mode/model flags while dropping one-shot prompts and previous resume flags.
-/// When a validated `agent_session_id` was persisted, the agent is launched with its resume flag.
-/// Returns `(command, resumed_agent)`. Any other stored command opens a plain shell so side
-/// effects are never repeated.
-fn restart_command(
-    command: Option<Vec<String>>,
-    agent_session_id: Option<&str>,
-) -> (Option<Vec<String>>, bool) {
-    let Some(argv) = command else {
-        return (None, false);
-    };
-    let Some(first) = argv.first() else {
-        return (None, false);
-    };
-    let program = first.rsplit('/').next().unwrap_or(first);
-    let (resume_flag, value_flags, bool_flags): (&str, &[&str], &[&str]) = match program {
-        "claude" => (
-            "--resume",
-            &["--permission-mode", "--model", "--effort", "--agent"],
-            &["--dangerously-skip-permissions"],
-        ),
-        "agy" => (
-            "--resume",
-            &["--mode", "--model", "--effort", "--agent"],
-            &["--dangerously-skip-permissions", "--sandbox"],
-        ),
-        "opencode" => ("--session", &[], &["--auto", "--standalone"]),
-        _ => return (None, false),
-    };
-    let mut restarted = vec![first.clone()];
-    let rest = &argv[1..];
-    let mut i = 0;
-    while i < rest.len() {
-        let arg = &rest[i];
-        if arg == "--" {
-            break;
-        }
-        if value_flags.contains(&arg.as_str()) {
-            if let Some(val) = rest.get(i + 1) {
-                restarted.push(arg.clone());
-                restarted.push(val.clone());
-                i += 2;
-                continue;
-            }
-        } else if value_flags
-            .iter()
-            .any(|flag| arg.strip_prefix(flag).is_some_and(|s| s.starts_with('=')))
-            || bool_flags.contains(&arg.as_str())
-        {
-            restarted.push(arg.clone());
-        }
-        i += 1;
-    }
-    if let Some(id) = agent_session_id.filter(|id| trm_proto::is_valid_agent_session_id(id)) {
-        restarted.push(resume_flag.to_owned());
-        restarted.push(id.to_owned());
-        (Some(restarted), true)
-    } else {
-        (Some(restarted), false)
-    }
-}
-
 fn trm_ctl_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("trm");
@@ -1867,40 +1841,12 @@ fn spawn_shell(
     let mut command = Command::new(login_shell());
     if let Some(argv) = &pane.command {
         let mut args = argv.clone();
-        let program = args.first().and_then(|p| p.rsplit('/').next());
-        let is_claude = program == Some("claude");
-        let is_agy = program == Some("agy");
-        if (is_claude || is_agy)
-            && let Some(trm) = trm_ctl_exe()
-        {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let settings = if is_claude {
-                let orig = home
-                    .as_ref()
-                    .and_then(|h| agents::read_statusline_command(&h.join(".claude/settings.json")));
-                agents::claude_hooks_settings(&trm, orig.as_deref())
-            } else {
-                let orig = home.as_ref().and_then(|h| {
-                    agents::read_statusline_command(&h.join(".gemini/antigravity-cli/settings.json"))
-                });
-                agents::agy_statusline_settings(&trm, orig.as_deref())
-            };
-            // Insert right after the binary so any trailing positional prompt (e.g. `claude "..."`) stays intact.
-            args.splice(1..1, ["--settings".to_owned(), settings]);
-        }
-        if opencode::is_tui(&args) {
-            opencode::use_private_server(&mut args);
-            if let (Some(trm), Some(state_dir)) = (trm_ctl_exe(), pane_env.socket.parent()) {
-                match opencode::cli_config(state_dir, &trm) {
-                    Ok(config) => {
-                        command.env(opencode::CLI_CONFIG_VAR, config);
-                    }
-                    Err(e) => eprintln!(
-                        "trm-daemon: opencode starts without the trm plugin, status comes from its screen: {e}"
-                    ),
-                }
-            }
-        }
+        launch::prepare_pane_launch(
+            &mut args,
+            &mut command,
+            trm_ctl_exe().as_deref(),
+            pane_env.socket.parent(),
+        );
         command.args(["-lc", "exec \"$@\"", "trm"]).args(&args);
     } else {
         command.arg("-l");

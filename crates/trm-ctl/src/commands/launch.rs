@@ -109,26 +109,23 @@ impl AgentOptions {
         if let Some(mode) = self.mode {
             spec.permission = mode.permission();
         }
-        if spec.agent != AgentKind::Opencode {
+        let unsupported = (spec.model.is_some() && !spec.agent.supports_model(mode))
+            || (spec.effort.is_some() && !spec.agent.supports_effort(mode))
+            || !spec
+                .agent
+                .supported_permissions(mode)
+                .contains(&spec.permission);
+        if !unsupported {
             return Ok(());
         }
-        let refused = match mode {
-            CronMode::PersistentPane
-                if spec.model.is_some()
-                    || spec.effort.is_some()
-                    || !matches!(
-                        spec.permission,
-                        CronPermission::Standard | CronPermission::Auto
-                    ) =>
-            {
+        let refused = match (spec.agent, mode) {
+            (AgentKind::Opencode, CronMode::PersistentPane) => {
                 "in a pane, opencode takes no --model or --effort, and only --mode auto"
             }
-            CronMode::Background
-                if spec.effort.is_some() || spec.permission == CronPermission::AcceptEdits =>
-            {
+            (AgentKind::Opencode, CronMode::Background) => {
                 "opencode takes no --effort or --mode accept-edits"
             }
-            _ => return Ok(()),
+            _ => "this agent does not support the requested option in this mode",
         };
         Err(CtlError::Usage(refused.to_owned()))
     }

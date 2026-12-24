@@ -47,12 +47,17 @@ impl Command {
         match self {
             Self::Control(command) => command.run(Conn::connect(socket)?),
             Self::Hook { event, stdin } => {
-                let permission_mode = stdin.then(report::permission_mode_from_stdin).flatten();
+                let payload = if stdin {
+                    report::hook_payload_from_stdin()
+                } else {
+                    report::HookPayload::default()
+                };
                 report::send(socket, |session, token| ClientMessage::AgentHook {
                     session,
                     token,
                     event,
-                    permission_mode,
+                    permission_mode: payload.permission_mode,
+                    error: payload.error,
                 });
                 Ok(())
             }

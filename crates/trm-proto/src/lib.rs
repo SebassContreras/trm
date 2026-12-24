@@ -2,6 +2,7 @@
 //!
 //! A frame is a `u32` big-endian payload length followed by a `postcard`-encoded message.
 
+pub mod agent;
 pub mod schedule;
 
 use std::io::{self, Read, Write};
@@ -9,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -277,9 +278,11 @@ impl CronCommand {
                     check_field(opt)?;
                 }
                 // Dropping `Plan` silently would let a read-only job edit files.
-                if spec.agent == AgentKind::Opencode
-                    && mode == CronMode::PersistentPane
-                    && (spec.model.is_some() || spec.permission == CronPermission::Plan)
+                if (!spec.agent.supports_model(mode) && spec.model.is_some())
+                    || !spec
+                        .agent
+                        .supported_permissions(mode)
+                        .contains(&spec.permission)
                 {
                     return Err(
                         "opencode takes a model or plan mode only in background jobs".to_owned(),
@@ -1181,6 +1184,8 @@ pub enum ClientMessage {
         event: String,
         /// Permission mode Claude reports in its hook payload, as Claude spells it.
         permission_mode: Option<String>,
+        /// Error or failure reason reported by the hook payload (e.g. `StopFailure`).
+        error: Option<String>,
     },
     /// Translates a Windows path (e.g. `C:\repo`) into a canonical Linux path via `wslpath`.
     ResolveWindowsPath {
@@ -1233,6 +1238,8 @@ pub enum ClientMessage {
     AgentStatusLine {
         session: SessionId,
         token: String,
+        /// Agent that emitted this status-line report, if known.
+        agent: Option<AgentKind>,
         /// Structured model/effort/mode telemetry, if the payload carried any.
         status_line: Option<AgentStatusLine>,
         /// Active agent conversation/session ID reported by the agent (`claude`, `agy`, `opencode`).
@@ -1949,9 +1956,17 @@ mod tests {
                 cols: 80,
                 rows: 24,
             },
+            ClientMessage::AgentHook {
+                session,
+                token: "tok-1".to_owned(),
+                event: "StopFailure".to_owned(),
+                permission_mode: Some("auto".to_owned()),
+                error: Some("rate_limit_error".to_owned()),
+            },
             ClientMessage::AgentStatusLine {
                 session,
                 token: "tok-1".to_owned(),
+                agent: Some(AgentKind::Agy),
                 status_line: Some(AgentStatusLine {
                     model: Some("Opus".to_owned()),
                     effort: Some("high".to_owned()),
@@ -1970,6 +1985,7 @@ mod tests {
             ClientMessage::AgentStatusLine {
                 session,
                 token: "tok-1".to_owned(),
+                agent: Some(AgentKind::Opencode),
                 status_line: None,
                 session_id: Some("ses_abc".to_owned()),
                 usage: Vec::new(),

@@ -493,10 +493,11 @@ fn serve_requests(
                 token,
                 event,
                 permission_mode,
+                error,
             } => {
-                let res = sessions
-                    .get(session)
-                    .and_then(|s| s.apply_hook(&token, &event, permission_mode.as_deref()));
+                let res = sessions.get(session).and_then(|s| {
+                    s.apply_hook(&token, &event, permission_mode.as_deref(), error.as_deref())
+                });
                 if let Err(e) = res {
                     send(queue, ServerMessage::Error(e))?;
                 }
@@ -504,13 +505,19 @@ fn serve_requests(
             ClientMessage::AgentStatusLine {
                 session,
                 token,
+                agent,
                 status_line,
                 session_id,
                 usage,
             } => {
-                if let Err(e) =
-                    sessions.apply_status_line(session, &token, status_line, session_id, usage)
-                {
+                if let Err(e) = sessions.apply_status_line(
+                    session,
+                    &token,
+                    agent,
+                    status_line,
+                    session_id,
+                    usage,
+                ) {
                     send(queue, ServerMessage::Error(e))?;
                 }
             }

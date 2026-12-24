@@ -1,17 +1,18 @@
-//! Implements `trm statusline`: parses status-line JSON from `claude`, `agy` or `opencode`,
-//! forwards model/effort/cycle-mode telemetry and plan limits to `trm-daemon`, and optionally
+//! Implements `trm statusline`: thin adapter that parses status-line JSON from `claude`, `agy`
+//! or `opencode`, forwards structured telemetry and plan limits to `trm-daemon`, and optionally
 //! wraps the user's existing command so their terminal status line remains unchanged.
 
 use std::{
     io::{Read as _, Write as _},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
 };
 
 use clap::Args;
 use serde_json::Value;
 use trm_proto::{
-    AgentStatusLine, ClientMessage, UsageGroup, UsageWindow, UsageWindowKind,
+    AgentKind, AgentStatusLine, ClientMessage, UsageGroup, UsageWindow, UsageWindowKind,
+    agent::{normalize_effort, strip_effort_suffix},
     is_valid_agent_session_id,
 };
 
@@ -29,38 +30,35 @@ pub struct Statusline {
 
 pub fn run(socket: Option<PathBuf>, args: Statusline) {
     let Statusline { agent, wrap } = args;
+    let kind = agent.as_deref().and_then(AgentKind::from_name);
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
     let input = String::from_utf8_lossy(&raw);
     let value: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
-    if agent.as_deref() == Some("agy")
-        && let Some(event) = parse_agy_hook_event_value(&value)
+    if kind == Some(AgentKind::Agy)
+        && let Some((event, error)) = parse_agy_hook_event_value(&value)
     {
         report::send(socket.clone(), |session, token| ClientMessage::AgentHook {
             session,
             token,
             event: event.to_owned(),
             permission_mode: None,
+            error,
         });
     }
 
-    let fallback_effort = match agent.as_deref() {
-        Some("claude") => read_claude_effort_fallback(),
-        Some("agy") => Some("medium".to_owned()),
-        _ => None,
-    };
-
-    let info = parse_status_line_value(&value, agent.as_deref(), fallback_effort.as_deref());
+    let info = parse_status_line_value(&value);
     let session_id = parse_session_id_value(&value);
-    let usage = match agent.as_deref() {
-        Some("agy") => parse_agy_quota(&value),
+    let usage = match kind {
+        Some(AgentKind::Agy) => parse_agy_quota(&value),
         _ => Vec::new(),
     };
     if info.is_some() || session_id.is_some() || !usage.is_empty() {
         report::send(socket, |session, token| ClientMessage::AgentStatusLine {
             session,
             token,
+            agent: kind,
             status_line: info,
             session_id,
             usage,
@@ -72,14 +70,15 @@ pub fn run(socket: Option<PathBuf>, args: Statusline) {
     }
 }
 
-/// Derives a lifecycle hook event for `agy` from the JSON state payload piped to `statusLine`.
-fn parse_agy_hook_event_value(value: &Value) -> Option<&'static str> {
+/// Derives a lifecycle hook event (and optional error detail) for `agy` from the JSON state
+/// payload piped to `statusLine`.
+fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<String>)> {
     if value
         .get("tool_confirmation_pending")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return Some("agy:waiting_approval");
+        return Some(("agy:waiting_approval", None));
     }
 
     let state = value
@@ -87,9 +86,10 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<&'static str> {
         .and_then(Value::as_str)
         .map(str::trim);
     match state {
-        Some("reviewing") => return Some("agy:waiting_approval"),
-        Some("tool_use") => return Some("agy:tool_use"),
-        Some("working" | "thinking") => return Some("agy:working"),
+        Some("reviewing") => return Some(("agy:waiting_approval", None)),
+        Some("tool_use") => return Some(("agy:tool_use", None)),
+        Some("working" | "thinking") => return Some(("agy:working", None)),
+        Some("rate_limited" | "quota_exceeded") => return Some(("agy:rate_limited", None)),
         _ => {}
     }
 
@@ -112,49 +112,87 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<&'static str> {
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0);
     if has_running_tasks || has_running_subagents || has_pending_input {
-        return Some("agy:working");
+        return Some(("agy:working", None));
+    }
+
+    if agy_active_quota_exhausted(value) {
+        return Some(("agy:rate_limited", None));
     }
 
     match state {
-        Some("idle" | "error" | "authenticating" | "initializing") => Some("agy:idle"),
+        Some("error") => Some(("agy:error", agy_error_detail(value))),
+        Some("idle" | "authenticating" | "initializing") => Some(("agy:idle", None)),
         _ => None,
     }
 }
 
-fn parse_status_line_value(
-    value: &Value,
-    agent: Option<&str>,
-    fallback_effort: Option<&str>,
-) -> Option<AgentStatusLine> {
+/// Returns whether the quota bucket for the active `agy` model is exhausted (`0.0`).
+fn agy_active_quota_exhausted(value: &Value) -> bool {
+    let Some(buckets) = value.get("quota").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(model) = str_at(value, &["model", "display_name"]) else {
+        return false;
+    };
+    let lower = model.to_ascii_lowercase();
+    let family = if lower.starts_with("gemini") {
+        "gemini"
+    } else if lower.starts_with("claude")
+        || lower.starts_with("opus")
+        || lower.starts_with("sonnet")
+        || lower.starts_with("haiku")
+        || lower.starts_with("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        "3p"
+    } else {
+        return false;
+    };
+    ["-5h", "-weekly"].into_iter().any(|suffix| {
+        let key = format!("{family}{suffix}");
+        buckets.get(&key).is_some_and(|bucket| {
+            bucket.get("disabled").and_then(Value::as_bool) != Some(true)
+                && bucket
+                    .get("remaining_fraction")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|f| f <= 0.0)
+        })
+    })
+}
+
+fn agy_error_detail(value: &Value) -> Option<String> {
+    str_at(value, &["error"])
+        .or_else(|| str_at(value, &["error", "type"]))
+        .or_else(|| str_at(value, &["error", "message"]))
+        .or_else(|| str_at(value, &["error_message"]))
+        .or_else(|| str_at(value, &["error_type"]))
+        .map(str::to_owned)
+}
+
+fn parse_status_line_value(value: &Value) -> Option<AgentStatusLine> {
     let raw_model = str_at(value, &["model", "display_name"]);
-    let raw_effort = str_at(value, &["model", "effort"]).or_else(|| str_at(value, &["effort", "level"]));
+    let raw_effort = str_at(value, &["model", "effort"])
+        .or_else(|| str_at(value, &["effort", "level"]))
+        .and_then(normalize_effort);
     let cycle_mode = str_at(value, &["cycle_mode"]).map(str::to_owned);
-    if raw_model.is_none() && raw_effort.is_none() && cycle_mode.is_none() {
+
+    let (model, suffix_effort) = match raw_model {
+        Some(raw) => match strip_effort_suffix(raw) {
+            Some((name, effort)) => (Some(name.to_owned()), Some(effort)),
+            None => (Some(raw.to_owned()), None),
+        },
+        None => (None, None),
+    };
+    let effort = raw_effort.or(suffix_effort).map(str::to_owned);
+
+    if model.is_none() && effort.is_none() && cycle_mode.is_none() {
         return None;
     }
 
-    let default_model = match agent {
-        Some("agy") => "AGY",
-        Some("opencode") => "OpenCode",
-        Some("claude") => "Claude",
-        _ => "Agent",
-    };
-
-    let mut model = raw_model.unwrap_or(default_model).to_owned();
-    let mut effort = raw_effort.map(str::to_owned);
-
-    if let Some((stripped, suffix_effort)) = strip_effort_suffix(&model) {
-        model = stripped.to_owned();
-        if effort.is_none() {
-            effort = Some(suffix_effort.to_owned());
-        }
-    }
-    if effort.is_none() {
-        effort = fallback_effort.map(str::to_owned);
-    }
-
     Some(AgentStatusLine {
-        model: Some(model),
+        model,
         effort,
         cycle_mode,
     })
@@ -229,29 +267,6 @@ fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     cur.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn strip_effort_suffix(model: &str) -> Option<(&str, &'static str)> {
-    let trimmed = model.trim_end();
-    let open = trimmed.rfind(" (")?;
-    let rest = trimmed.get(open + 2..)?;
-    let inner = rest.strip_suffix(')')?;
-    let normalized = match inner.to_ascii_lowercase().as_str() {
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" => "xhigh",
-        "max" => "max",
-        _ => return None,
-    };
-    Some((trimmed[..open].trim_end(), normalized))
-}
-
-fn read_claude_effort_fallback() -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let raw = std::fs::read_to_string(Path::new(&home).join(".claude/settings.json")).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    str_at(&value, &["effortLevel"]).map(str::to_owned)
-}
-
 fn run_wrapped(cmd: &str, raw_stdin: &[u8]) {
     let Ok(mut child) = Command::new("sh")
         .args(["-c", cmd])
@@ -272,16 +287,12 @@ fn run_wrapped(cmd: &str, raw_stdin: &[u8]) {
 mod tests {
     use super::*;
 
-    fn parse_status_line(
-        input: &str,
-        agent: Option<&str>,
-        fallback_effort: Option<&str>,
-    ) -> Option<AgentStatusLine> {
+    fn parse_status_line(input: &str) -> Option<AgentStatusLine> {
         let value: Value = serde_json::from_str(input).unwrap_or(Value::Null);
-        parse_status_line_value(&value, agent, fallback_effort)
+        parse_status_line_value(&value)
     }
 
-    fn parse_agy_hook_event(input: &str) -> Option<&'static str> {
+    fn parse_agy_hook_event(input: &str) -> Option<(&'static str, Option<String>)> {
         let value: Value = serde_json::from_str(input).ok()?;
         parse_agy_hook_event_value(&value)
     }
@@ -292,18 +303,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_claude_status_line_fields() {
+    fn parses_claude_status_line_fields_without_fabricating_defaults() {
         let json = r#"{
             "model": {"display_name": "Opus 4.6"},
-            "effort": {"level": "high"}
+            "effort": {"level": "Extra-High"}
         }"#;
-        let info = parse_status_line(json, Some("claude"), Some("low"));
         assert_eq!(
-            info,
+            parse_status_line(json),
             Some(AgentStatusLine {
                 model: Some("Opus 4.6".to_owned()),
-                effort: Some("high".to_owned()),
+                effort: Some("xhigh".to_owned()),
                 cycle_mode: None,
+            })
+        );
+        // Missing model stays None instead of fabricating a placeholder name.
+        assert_eq!(
+            parse_status_line(r#"{"cycle_mode":"plan"}"#),
+            Some(AgentStatusLine {
+                model: None,
+                effort: None,
+                cycle_mode: Some("plan".to_owned()),
             })
         );
     }
@@ -314,9 +333,8 @@ mod tests {
             "model": {"display_name": "Gemini Helium (Medium)"},
             "cycle_mode": "accept-edits"
         }"#;
-        let info = parse_status_line(json, Some("agy"), Some("low"));
         assert_eq!(
-            info,
+            parse_status_line(json),
             Some(AgentStatusLine {
                 model: Some("Gemini Helium".to_owned()),
                 effort: Some("medium".to_owned()),
@@ -327,7 +345,6 @@ mod tests {
 
     #[test]
     fn parses_agy_quota_with_its_own_models_first() -> Result<(), Box<dyn std::error::Error>> {
-        // As sent by agy 1.6.4.
         let value: Value = serde_json::from_str(
             r#"{"quota":{
                 "3p-5h":{"remaining_fraction":1},
@@ -380,61 +397,73 @@ mod tests {
 
     #[test]
     fn session_id_only_payload_does_not_fabricate_status_line() {
-        assert_eq!(
-            parse_status_line(r#"{"session_id":"ses_123"}"#, Some("opencode"), None),
-            None
-        );
+        assert_eq!(parse_status_line(r#"{"session_id":"ses_123"}"#), None);
     }
 
     #[test]
-    fn parses_agy_hook_events_across_states_and_background_tasks() {
+    fn parses_agy_hook_events_across_states_quota_and_background_tasks() {
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"idle"}"#),
-            Some("agy:idle")
+            Some(("agy:idle", None))
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"working"}"#),
-            Some("agy:working")
+            Some(("agy:working", None))
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"thinking"}"#),
-            Some("agy:working")
+            Some(("agy:working", None))
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"tool_use"}"#),
-            Some("agy:tool_use")
+            Some(("agy:tool_use", None))
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"reviewing"}"#),
-            Some("agy:waiting_approval")
+            Some(("agy:waiting_approval", None))
         );
-        // Tool confirmation takes precedence over agent_state="tool_use".
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"tool_use","tool_confirmation_pending":true}"#),
-            Some("agy:waiting_approval")
+            Some(("agy:waiting_approval", None))
         );
-        // Background command running after turn ended keeps the agent Working.
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"idle","task_count":1}"#),
-            Some("agy:working")
+            Some(("agy:working", None))
         );
-        // Running subagent keeps the agent Working; completed subagents stay Idle.
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"running"}]}"#
             ),
-            Some("agy:working")
+            Some(("agy:working", None))
         );
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"completed"}]}"#
             ),
-            Some("agy:idle")
+            Some(("agy:idle", None))
         );
-        // Startup / error states without active work report Idle.
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"authenticating"}"#),
-            Some("agy:idle")
+            Some(("agy:idle", None))
+        );
+        // Active model's exhausted quota bucket reports agy:rate_limited.
+        assert_eq!(
+            parse_agy_hook_event(
+                r#"{"agent_state":"idle","model":{"display_name":"Gemini Neon (High)"},"quota":{"gemini-5h":{"remaining_fraction":0},"3p-5h":{"remaining_fraction":1}}}"#
+            ),
+            Some(("agy:rate_limited", None))
+        );
+        // Exhausting another model family's bucket does NOT mark Gemini rate-limited.
+        assert_eq!(
+            parse_agy_hook_event(
+                r#"{"agent_state":"idle","model":{"display_name":"Gemini Neon (High)"},"quota":{"gemini-5h":{"remaining_fraction":0.8},"3p-5h":{"remaining_fraction":0}}}"#
+            ),
+            Some(("agy:idle", None))
+        );
+        // Error state forwards its error detail to the daemon.
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"error","error":"RESOURCE_EXHAUSTED"}"#),
+            Some(("agy:error", Some("RESOURCE_EXHAUSTED".to_owned())))
         );
         assert_eq!(parse_agy_hook_event(r#"{}"#), None);
     }
@@ -449,7 +478,6 @@ mod tests {
             parse_session_id(r#"{"conversation_id":"conv-abc-123"}"#).as_deref(),
             Some("conv-abc-123")
         );
-        // Invalid session_id still falls back to a valid conversation_id.
         assert_eq!(
             parse_session_id(r#"{"session_id":"--bad","conversation_id":"conv-ok"}"#).as_deref(),
             Some("conv-ok")

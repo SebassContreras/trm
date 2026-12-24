@@ -13,29 +13,7 @@ pub enum CronRunner {
 
 /// Permission modes offered in the UI for `agent` in `mode`.
 pub fn permission_options(agent: AgentKind, mode: CronMode) -> &'static [CronPermission] {
-    match agent {
-        AgentKind::Agy => &[
-            CronPermission::Standard,
-            CronPermission::Auto,
-            CronPermission::AcceptEdits,
-            CronPermission::Plan,
-        ],
-        AgentKind::Claude => &[
-            CronPermission::Standard,
-            CronPermission::Auto,
-            CronPermission::AcceptEdits,
-            CronPermission::Plan,
-            CronPermission::DontAsk,
-        ],
-        AgentKind::Opencode => match mode {
-            CronMode::Background => &[
-                CronPermission::Standard,
-                CronPermission::Auto,
-                CronPermission::Plan,
-            ],
-            CronMode::PersistentPane => &[CronPermission::Standard, CronPermission::Auto],
-        },
-    }
+    agent.supported_permissions(mode)
 }
 
 /// Human-readable chip label for a [`CronPermission`].
@@ -61,10 +39,7 @@ pub const EFFORT_LEVELS: &[Option<&str>] = &[
 
 /// Output formats `agent` accepts in background jobs.
 pub fn output_formats(agent: AgentKind) -> &'static [Option<&'static str>] {
-    match agent {
-        AgentKind::Claude | AgentKind::Agy => &[None, Some("json"), Some("stream-json")],
-        AgentKind::Opencode => &[None, Some("json")],
-    }
+    agent.supported_output_formats()
 }
 
 /// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS` in `zone_name` (falling back to UTC).

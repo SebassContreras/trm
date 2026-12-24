@@ -8,6 +8,7 @@
 //! **Time zone.** `daily` and `weekly` schedules are wall-clock times in one daemon-wide IANA
 //! zone, stored in `settings` (default Europe/Madrid). Changing it moves every enabled job of those kinds.
 
+mod output;
 pub mod schedule;
 mod store;
 
@@ -508,7 +509,15 @@ impl Scheduler {
             .as_ref()
             .map_or(0, |ws| count_artifacts(&ws.artifacts_dir));
         let (status, exit_code, summary) = match result {
-            Ok(done) => (done.status, done.exit_code, done.summary),
+            Ok(done) => {
+                let (status, summary) = output::refine_background_run(
+                    &job.command,
+                    done.status,
+                    &done.summary,
+                    SUMMARY_BYTES,
+                );
+                (status, done.exit_code, summary)
+            }
             Err(e) => (CronRunStatus::Failed, None, format!("could not run: {e}")),
         };
         if let Err(e) = self.sessions.store().finish_cron_run(FinishRun {

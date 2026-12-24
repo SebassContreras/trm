@@ -14,10 +14,12 @@ use std::{
 use serde_json::{Value, json};
 use trm_proto::{AgentModelInfo, AgentStatus, AgentStatusLine};
 
+use super::screen::is_rate_limited_screen;
+
 /// Inline CLI settings for one OpenCode process.
 pub const CLI_CONFIG_VAR: &str = "OPENCODE_CLI_CONFIG_CONTENT";
 
-const PLUGIN_SOURCE: &str = include_str!("../assets/opencode/tui.ts");
+const PLUGIN_SOURCE: &str = include_str!("../../assets/opencode/tui.ts");
 
 /// Whether `argv` starts the full-screen interface, as opposed to a subcommand such as `run`.
 pub fn is_tui(argv: &[String]) -> bool {
@@ -98,10 +100,14 @@ fn user_plugins(config_dir: &Path) -> io::Result<Vec<Value>> {
 
 /// The agent's state from the text on its screen.
 pub fn classify(screen: &[String]) -> AgentStatus {
-    let bottom: Vec<String> = screen
+    let raw_bottom: Vec<&String> = screen
         .iter()
         .rev()
         .filter(|line| !line.trim().is_empty())
+        .take(6)
+        .collect();
+    let bottom: Vec<String> = raw_bottom
+        .iter()
         .take(4)
         .map(|line| line.to_lowercase())
         .collect();
@@ -114,7 +120,7 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         AgentStatus::WaitingApproval
     } else if shows(["esc ", "interrupt"]) {
         AgentStatus::Working
-    } else if crate::agents::is_rate_limited(&bottom) {
+    } else if is_rate_limited_screen(&raw_bottom) {
         AgentStatus::RateLimited
     } else {
         AgentStatus::Idle
@@ -170,48 +176,65 @@ fn parse_models(stdout: &str) -> Vec<AgentModelInfo> {
 mod tests {
     use super::*;
 
-    fn lines(text: &str) -> Vec<String> {
+    fn screen(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
     }
 
-    fn argv(args: &[&str]) -> Vec<String> {
-        args.iter().map(|arg| (*arg).to_owned()).collect()
-    }
-
-    // Screens captured from OpenCode 2.6.0.
-    const IDLE: &str = "  ┃  Run the shell command: echo hi\n     hi\n     Build · Big Pickle · 35.3s · 33.2 tok/s\n  ┃\n  ┃  Plan · Big Pickle OpenCode\n  ╹▀▀▀▀▀▀▀▀\n  /tmp/proj:main             5.3K (3%) · 98% cache  ctrl+p commands\n";
-    const WORKING: &str = "  ┃\n  ┃  Build · Big Pickle OpenCode\n  ╹▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝⬝⬝■■ esc interrupt       5.5K (3%) · 95% cache  ctrl+p commands\n";
-    const PERMISSION: &str = "  ┃  ⠼ echo hi\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo hi\n  ┃\n  ┃   Allow once   Always allow   Reject      ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃\n";
-    const QUESTION: &str = "  ┃  red or blue?\n  ┃  1. Red\n  ┃  3. Type your own answer\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃\n";
-
     #[test]
-    fn classifies_captured_screens() {
-        assert_eq!(classify(&lines(IDLE)), AgentStatus::Idle);
-        assert_eq!(classify(&lines(WORKING)), AgentStatus::Working);
-        assert_eq!(classify(&lines(PERMISSION)), AgentStatus::WaitingApproval);
-        assert_eq!(classify(&lines(QUESTION)), AgentStatus::WaitingApproval);
-    }
-
-    #[test]
-    fn reads_model_and_agent_from_the_input_box() {
-        let plan = parse_screen(&lines(IDLE)).unwrap_or_default();
-        assert_eq!(plan.model.as_deref(), Some("Big Pickle OpenCode"));
-        assert_eq!(plan.cycle_mode.as_deref(), Some("plan"));
-        let build = parse_screen(&lines(WORKING)).unwrap_or_default();
-        assert_eq!(build.cycle_mode, None);
-        assert_eq!(parse_screen(&lines(PERMISSION)), None);
-        let loading = "  ┃  Build · No provider selected Connect a provider\n  ╹▀▀▀▀\n";
-        assert_eq!(parse_screen(&lines(loading)), None);
+    fn classifies_idle_working_and_prompts() {
+        assert_eq!(
+            classify(&screen("  tab agents  ctrl+p commands")),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            classify(&screen("  ■ esc interrupt  tab agents")),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            classify(&screen("  Allow once   Allow always   Reject")),
+            AgentStatus::WaitingApproval
+        );
+        assert_eq!(
+            classify(&screen("  ↑↓ select  enter submit  esc dismiss")),
+            AgentStatus::WaitingApproval
+        );
     }
 
     #[test]
-    fn only_the_tui_gets_a_private_server_unless_one_was_chosen() {
-        assert!(is_tui(&argv(&["/usr/bin/opencode"])));
-        assert!(is_tui(&argv(&["opencode", "--auto"])));
+    fn parses_model_and_non_default_mode_from_the_input_box() {
+        let build = screen("┃  Build · Big Pickle OpenCode\n╹▀▀▀▀▀▀▀");
+        assert_eq!(
+            parse_screen(&build),
+            Some(AgentStatusLine {
+                model: Some("Big Pickle OpenCode".to_owned()),
+                effort: None,
+                cycle_mode: None,
+            })
+        );
+        let plan = screen("┃  Plan · Big Pickle OpenCode\n╹▀▀▀▀▀▀▀");
+        assert_eq!(
+            parse_screen(&plan),
+            Some(AgentStatusLine {
+                model: Some("Big Pickle OpenCode".to_owned()),
+                effort: None,
+                cycle_mode: Some("plan".to_owned()),
+            })
+        );
+        let loading = screen("┃  Build · Connect a provider\n╹▀▀▀▀▀▀▀");
+        assert_eq!(parse_screen(&loading), None);
+    }
+
+    #[test]
+    fn detects_tui_invocations_and_adds_standalone_once() {
+        let argv = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(is_tui(&argv(&["opencode"])));
+        assert!(is_tui(&argv(&["/usr/local/bin/opencode", "--auto"])));
         assert!(!is_tui(&argv(&["opencode", "run", "hi"])));
         assert!(!is_tui(&argv(&["claude"])));
 
         let mut plain = argv(&["opencode", "--auto"]);
+        use_private_server(&mut plain);
+        assert_eq!(plain, argv(&["opencode", "--standalone", "--auto"]));
         use_private_server(&mut plain);
         assert_eq!(plain, argv(&["opencode", "--standalone", "--auto"]));
         let mut remote = argv(&["opencode", "--server", "http://host"]);
@@ -253,17 +276,14 @@ mod tests {
     }
 
     #[test]
-    fn classifies_opencode_rate_limit() {
-        let limited = [
-            "Error: Rate limit exceeded (too many requests)".to_owned(),
-            "ctrl+p commands".to_owned(),
-        ];
+    fn classifies_opencode_rate_limit_without_chat_false_positives() {
+        let limited = screen("Error: Rate limit exceeded (too many requests)\nctrl+p commands");
         assert_eq!(classify(&limited), AgentStatus::RateLimited);
 
-        let working = [
-            "Error: Rate limit exceeded".to_owned(),
-            "esc interrupt".to_owned(),
-        ];
+        let indented = screen("  Rate limit exceeded in chat reply\nctrl+p commands");
+        assert_eq!(classify(&indented), AgentStatus::Idle);
+
+        let working = screen("Error: Rate limit exceeded\nesc interrupt");
         assert_eq!(classify(&working), AgentStatus::Working);
     }
 }

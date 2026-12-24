@@ -40,8 +40,26 @@ export default {
       const waiting = family.some(
         (s) => session.permission.list(s)?.length || session.form.list(s)?.length,
       )
-      const running = family.some((s) => session.status(s) === "running")
-      const status = waiting ? "waiting_approval" : running ? "working" : "idle"
+      const statuses = family.map((s) => session.status(s))
+      const rateLimitRe = /rate.?limit|quota|too many requests|resource.?exhausted|429/i
+      const rateLimited = family.some((s, i) => {
+        const st = statuses[i]
+        if (st && typeof st === "object") {
+          if (st.type === "retry" && rateLimitRe.test(String(st.message ?? ""))) return true
+        }
+        const err = session.error?.(s) ?? session.get?.(s)?.error
+        return err ? rateLimitRe.test(typeof err === "string" ? err : JSON.stringify(err)) : false
+      })
+      const running = statuses.some(
+        (st) => st === "running" || (st && typeof st === "object" && st.type === "busy"),
+      )
+      const status = waiting
+        ? "waiting_approval"
+        : rateLimited
+          ? "rate_limited"
+          : running
+            ? "working"
+            : "idle"
       if (status !== sentStatus) {
         sentStatus = status
         report(["hook", `opencode:${status}`])
