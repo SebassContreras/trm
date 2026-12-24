@@ -14,7 +14,16 @@ if [[ -n "$staged" ]]; then
   done <<< "$staged"
 fi
 
-# 2. Optional secret scan if gitleaks is installed
+# 2. The documents of the CLI must say what its commands are
+if ! git diff --cached --quiet -- crates/trm-ctl skills/trm && command -v cargo >/dev/null 2>&1; then
+  if ! output="$(cargo test --quiet -p trm-ctl --test cli_docs 2>&1)"; then
+    printf '%s\n' "$output" >&2
+    echo "Blocked: the CLI and its documents differ (see above)." >&2
+    exit 1
+  fi
+fi
+
+# 3. Optional secret scan if gitleaks is installed
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --no-banner || exit 1
 fi
