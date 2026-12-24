@@ -1,3 +1,4 @@
+mod open;
 mod statusline;
 
 use std::{
@@ -38,6 +39,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Open a pane with an agent or a shell, and print its id.
+    Open(open::Open),
     /// Type text into a pane. TEXT of `-` reads stdin.
     Send {
         pane: String,
@@ -150,6 +153,7 @@ fn run(cli: Cli) -> Result<(), CtlError> {
     let mut conn = Conn::open(&socket)?;
     match cli.command {
         Command::Ls { json } => ls(&mut conn, json),
+        Command::Open(open) => open::run(&mut conn, open),
         Command::Send {
             pane,
             text,
@@ -201,14 +205,18 @@ fn pane_json(l: &Located) -> serde_json::Value {
     })
 }
 
+fn read_stdin() -> Result<Vec<u8>, CtlError> {
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .map_err(|e| CtlError::Usage(format!("cannot read stdin: {e}")))?;
+    Ok(buf)
+}
+
 fn send(conn: &mut Conn, pane: &str, text: &str, enter: bool, raw: bool) -> Result<(), CtlError> {
     let target = conn.resolve(pane)?;
     let mut data = if text == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| CtlError::Usage(format!("cannot read stdin: {e}")))?;
-        buf
+        read_stdin()?
     } else if raw {
         unescape(text)?
     } else {

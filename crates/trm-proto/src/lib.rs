@@ -212,7 +212,9 @@ fn opencode_argv(spec: &AgentCronCommand, mode: CronMode) -> Vec<String> {
     }
     let prompt = spec.prompt.trim().to_owned();
     if mode == CronMode::PersistentPane {
-        argv.push(format!("--prompt={prompt}"));
+        if !prompt.is_empty() {
+            argv.push(format!("--prompt={prompt}"));
+        }
         return argv;
     }
     if spec.permission == CronPermission::Plan {
@@ -360,8 +362,9 @@ impl CronCommand {
             }
         }
         // Claude-specific optional-arg flags that could swallow a positional
-        // prompt in PersistentPane mode unless separated by `--`.
-        let mut claude_needs_prompt_sep = false;
+        // prompt in PersistentPane mode unless separated by `--`. A prompt that starts with a
+        // dash (a Markdown list) would itself be read as a flag.
+        let mut claude_needs_prompt_sep = trimmed.starts_with('-');
         if kind == AgentKind::Claude {
             if spec.restricted {
                 argv.push("--restricted".to_owned());
@@ -2346,6 +2349,17 @@ mod tests {
                 "--worktree".to_owned(),
                 "--".to_owned(),
                 "review PRs".to_owned(),
+            ])
+        );
+
+        // A prompt that starts with a dash is not a flag.
+        let list = AgentCronCommand::new(AgentKind::Claude, "- check logs");
+        assert_eq!(
+            CronCommand::Agent(Box::new(list)).agent_argv(CronMode::PersistentPane),
+            Some(vec![
+                "claude".to_owned(),
+                "--".to_owned(),
+                "- check logs".to_owned(),
             ])
         );
 

@@ -3,6 +3,7 @@
 
 use std::{
     error::Error,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -11,7 +12,9 @@ use std::{
 
 use tempfile::TempDir;
 use trm_ctl::Conn;
-use trm_proto::{ClientMessage, ProjectId, ServerMessage, SessionId, TabId};
+use trm_proto::{
+    ClientMessage, Layout, ProjectId, ServerMessage, SessionId, SplitAxis, TabId, TabInfo,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -50,12 +53,31 @@ fn daemon_binary() -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir.join("trm-daemon"))
 }
 
+/// An agent that prints its last argument, the prompt, and stays open.
+fn fake_agent(dir: &Path, name: &str) -> TestResult {
+    let file = dir.join(name);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        &file,
+        "#!/bin/sh\nfor last; do :; done\necho \"PROMPT:$last:$PWD\"\nexec cat\n",
+    )?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 impl Fixture {
     fn new() -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("state/daemon.sock");
         let bin_dir = Path::new(TRM).parent().ok_or("trm has no parent dir")?;
-        let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH")?);
+        let agents = dir.path().join("agents");
+        fake_agent(&agents, "claude")?;
+        let path = format!(
+            "{}:{}:{}",
+            agents.display(),
+            bin_dir.display(),
+            std::env::var("PATH")?
+        );
         let mut daemon = Command::new(daemon_binary()?);
         daemon
             .args(["serve", "--socket"])
@@ -116,6 +138,13 @@ impl Fixture {
             return Err("no PaneCreated".into());
         };
         Ok(pane.id)
+    }
+
+    fn tabs(&mut self) -> Result<Vec<TabInfo>, Box<dyn Error>> {
+        match self.conn.call(&ClientMessage::ListTabs)? {
+            ServerMessage::Tabs { tabs } => Ok(tabs),
+            other => Err(format!("no Tabs: {other:?}").into()),
+        }
     }
 
     /// Runs `trm` from outside any pane.
@@ -262,6 +291,81 @@ fn a_pane_can_control_another_pane_using_only_its_environment() -> TestResult {
         "--enter",
     ])?;
     fx.wait_for("agent", "\n1\n")?;
+    Ok(())
+}
+
+#[test]
+fn an_agent_opens_another_one_in_a_column_of_its_own_tab() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (_, tab) = fx.project("proj")?;
+    let caller = fx.pane(tab, "caller")?;
+
+    // No flags: the tab comes from the environment of the pane the command runs in.
+    fx.trm(&[
+        "send",
+        "caller",
+        "echo opened-$(trm open claude 'review \"this\" diff' --name helper)",
+        "--enter",
+    ])?;
+    fx.wait_for("helper", "PROMPT:review \"this\" diff:")?;
+
+    let helper = fx.conn.resolve("helper")?.pane;
+    fx.wait_for("caller", &format!("opened-{}", helper.id.0))?;
+    assert_eq!(helper.tab, tab);
+    let tabs = fx.tabs()?;
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(
+        tabs[0].layout,
+        Layout::equal_split(&[caller, helper.id], SplitAxis::Horizontal)
+    );
+
+    // The prompt can come from stdin, as `skills/trm` tells agents to send it.
+    fx.trm(&[
+        "send",
+        "caller",
+        "printf 'first line\\nsecond' | trm open claude - --model sonnet --effort medium --name piped",
+        "--enter",
+    ])?;
+    fx.wait_for("piped", "PROMPT:first line\nsecond:")?;
+    Ok(())
+}
+
+#[test]
+fn open_can_use_a_new_tab_and_leaves_none_behind_when_it_fails() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (project, tab) = fx.project("proj")?;
+    fx.pane(tab, "caller")?;
+
+    let opened = fx.trm(&["open", "claude", "hello", "--new-tab", "--at", "caller"])?;
+    assert_eq!(code(&opened), Some(0), "{opened:?}");
+    let id = String::from_utf8(opened.stdout)?;
+    fx.wait_for(id.trim(), "PROMPT:hello:")?;
+    let pane = fx.conn.resolve(id.trim())?.pane;
+    let tabs = fx.tabs()?;
+    let new = tabs.iter().find(|t| t.id == pane.tab).ok_or("no new tab")?;
+    assert_ne!(new.id, tab);
+    assert_eq!((new.project, new.title.as_str()), (project, "claude"));
+
+    // A shell is typed its command.
+    let shell = fx.trm(&["open", "shell", "echo sum-$((20+22))", "--at", "caller"])?;
+    let id = String::from_utf8(shell.stdout)?;
+    fx.wait_for(id.trim(), "sum-42")?;
+
+    // Outside the project: refused, without an empty tab left over.
+    let refused = fx.trm(&[
+        "open",
+        "claude",
+        "--new-tab",
+        "--at",
+        "caller",
+        "--cwd",
+        "/",
+    ])?;
+    assert_eq!(code(&refused), Some(1), "{refused:?}");
+    assert_eq!(fx.tabs()?.len(), 2);
+
+    // Outside a pane there is no tab to default to.
+    assert_eq!(code(&fx.trm(&["open", "shell"])?), Some(2));
     Ok(())
 }
 
