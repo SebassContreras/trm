@@ -232,13 +232,13 @@ fn card_surface(cycle_mode: Option<&str>, is_focused: bool) -> CardSurface {
         Some("plan") => theme::MODE_PLAN,
         Some("accept-edits") => theme::MODE_ACCEPT_EDITS,
         Some("auto") => theme::MODE_AUTO,
-        Some(_) => theme::MODE_OTHER,
-        None => theme::ModeTint {
+        Some("manual") | None => theme::ModeTint {
             bg: BAR_COLOR,
             bg_focused: TAB_ACTIVE_COLOR,
             border: BORDER_COLOR,
             border_focused: FOCUS_COLOR,
         },
+        Some(_) => theme::MODE_OTHER,
     };
     if is_focused {
         CardSurface {
@@ -301,6 +301,7 @@ mod tests {
         let other = card_surface(Some("custom"), false);
 
         assert_eq!(default, CardSurface { bg: BAR_COLOR, border: BORDER_COLOR });
+        assert_eq!(card_surface(Some("manual"), false), default);
         assert_eq!(plan, CardSurface { bg: 0x172130, border: 0x294163 });
         assert_eq!(accept, CardSurface { bg: 0x18251e, border: 0x2c4b39 });
         assert_eq!(auto, CardSurface { bg: 0x221b2b, border: 0x3f2e54 });

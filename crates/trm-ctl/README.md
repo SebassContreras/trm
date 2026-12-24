@@ -544,6 +544,7 @@ trm hook [OPTIONS] <EVENT>
 | Argument | Meaning |
 | :--- | :--- |
 | `EVENT` | What happened, such as `Stop` or `agy:working`. |
+| `--stdin` | Read the hook's JSON payload from stdin and report its permission mode. |
 
 ### `trm statusline`
 

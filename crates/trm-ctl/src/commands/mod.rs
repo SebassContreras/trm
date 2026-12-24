@@ -33,6 +33,9 @@ pub enum Command {
     Hook {
         /// What happened, such as `Stop` or `agy:working`.
         event: String,
+        /// Read the hook's JSON payload from stdin and report its permission mode.
+        #[arg(long)]
+        stdin: bool,
     },
     /// Report agent status-line telemetry to the daemon and optionally wrap an existing command.
     #[command(hide = true)]
@@ -43,11 +46,13 @@ impl Command {
     pub fn run(self, socket: Option<PathBuf>) -> Result<(), CtlError> {
         match self {
             Self::Control(command) => command.run(Conn::connect(socket)?),
-            Self::Hook { event } => {
+            Self::Hook { event, stdin } => {
+                let permission_mode = stdin.then(report::permission_mode_from_stdin).flatten();
                 report::send(socket, |session, token| ClientMessage::AgentHook {
                     session,
                     token,
                     event,
+                    permission_mode,
                 });
                 Ok(())
             }

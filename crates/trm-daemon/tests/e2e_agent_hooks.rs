@@ -257,6 +257,7 @@ time.sleep(0.15)
         session: pane.id,
         token: "wrong-token".to_owned(),
         event: "Stop".to_owned(),
+        permission_mode: None,
     })?;
     assert!(matches!(
         err,
@@ -952,5 +953,113 @@ time.sleep(60)
             .any(|l| l.contains("CLAUDE_DISK_RESUMED=disk-only-sess-42"))
             .then_some(()))
     })?;
+    Ok(())
+}
+
+/// Claude's `statusLine` JSON has no permission mode, so the pane follows the footer, and the
+/// hooks while the footer is hidden.
+#[test]
+fn claude_mode_follows_footer_and_hooks_despite_status_line_reports() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let fake_claude = bin_dir.join("claude");
+    fs::write(
+        &fake_claude,
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+
+def run(command, payload):
+    subprocess.run(command, shell=True, input=json.dumps(payload).encode(), check=True)
+
+def status_line():
+    run(settings["statusLine"]["command"],
+        {"model": {"display_name": "Opus 5.6"}, "effort": {"level": "high"}})
+
+def hook(name, **payload):
+    run(settings["hooks"][name][0]["hooks"][0]["command"], payload)
+
+def show(line):
+    print("\033[2J\033[H" + line, flush=True)
+
+for step in sys.stdin:
+    step = step.strip()
+    if step == "auto":
+        show("  ⏵⏵ auto mode on (shift+tab to cycle)")
+    elif step == "plan":
+        show("  ⏸ plan mode on (shift+tab to cycle)")
+    elif step == "manual":
+        show("  ⏸ manual mode on")
+    elif step == "hidden":
+        show("Do you want to proceed?")
+        hook("PostToolUse", permission_mode="plan", agent_id="sub-1")
+        hook("PostToolUse", permission_mode="acceptEdits")
+    status_line()
+"#,
+    )?;
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 80,
+        rows: 24,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["claude".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    for (step, expected) in [
+        ("auto", "auto"),
+        ("plan", "plan"),
+        ("manual", "manual"),
+        ("hidden", "accept-edits"),
+        ("auto", "auto"),
+    ] {
+        write_frame(
+            &mut client.stream,
+            &ClientMessage::PtyInput {
+                session: pane.id,
+                data: format!("{step}\n").into_bytes(),
+            },
+        )?;
+        let deadline = Instant::now() + TIMEOUT;
+        let mut seen = Vec::new();
+        // The model comes only from the status line, so both sources must be in one report.
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!("no `{expected}` with a model after `{step}`: {seen:?}").into());
+            }
+            let Some(message) = read_frame::<ServerMessage, _>(&mut client.stream)? else {
+                return Err("daemon closed the connection".into());
+            };
+            if let ServerMessage::AgentStatusLineChanged { session, status_line } = message
+                && session == pane.id
+            {
+                let done = status_line.cycle_mode.as_deref() == Some(expected)
+                    && status_line.model.as_deref() == Some("Opus 5.6");
+                seen.push(status_line.cycle_mode);
+                if done {
+                    break;
+                }
+            }
+        }
+        // A subagent's own mode never shows on the pane.
+        assert!(
+            step != "hidden" || !seen.contains(&Some("plan".to_owned())),
+            "subagent mode leaked: {seen:?}"
+        );
+    }
     Ok(())
 }

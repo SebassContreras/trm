@@ -484,7 +484,14 @@ impl Session {
         {
             on_session_id(session_id);
         }
-        if !*lock(&self.status_line_from_hook) {
+        if *lock(&self.status_line_from_hook) {
+            // Claude's status line has no mode; its footer shows each change at once.
+            if kind == AgentKind::Claude
+                && let Some(mode) = agents::claude_footer_mode(&screen)
+            {
+                self.set_cycle_mode(mode);
+            }
+        } else {
             let screen_meta = agents::parse_native_screen(kind, &screen);
             let disk_meta = {
                 let mut cache = lock(&self.status_line_cache);
@@ -554,7 +561,12 @@ impl Session {
     }
 
     /// Applies a lifecycle hook event from an agent running in this session.
-    pub fn apply_hook(&self, token: &str, event: &str) -> Result<(), ProtocolError> {
+    pub fn apply_hook(
+        &self,
+        token: &str,
+        event: &str,
+        permission_mode: Option<&str>,
+    ) -> Result<(), ProtocolError> {
         if token != self.token {
             return Err(ProtocolError::InvalidCommand {
                 reason: "invalid session token".to_owned(),
@@ -568,7 +580,29 @@ impl Session {
             };
             Self::broadcast(&mut lock(&self.subscribers), &message);
         }
+        // The footer is newer than any hook, so the hook only counts while it is hidden.
+        if let Some(mode) = permission_mode.and_then(agents::claude_hook_mode)
+            && agents::claude_footer_mode(&self.screen_lines()).is_none()
+        {
+            self.set_cycle_mode(mode);
+        }
         Ok(())
+    }
+
+    /// Changes only the mode of the status line, and announces it if it is new.
+    fn set_cycle_mode(&self, mode: &str) {
+        let mut slot = lock(&self.status_line);
+        let status_line = slot.get_or_insert_default();
+        if status_line.cycle_mode.as_deref() == Some(mode) {
+            return;
+        }
+        status_line.cycle_mode = Some(mode.to_owned());
+        let message = ServerMessage::AgentStatusLineChanged {
+            session: self.id,
+            status_line: status_line.clone(),
+        };
+        drop(slot);
+        Self::broadcast(&mut lock(&self.subscribers), &message);
     }
 
     fn check_token(&self, token: &str) -> Result<(), ProtocolError> {
@@ -581,9 +615,17 @@ impl Session {
     }
 
     /// Broadcasts updated status-line telemetry from an agent running in this session.
-    fn set_hook_status_line(&self, status_line: trm_proto::AgentStatusLine) {
+    /// Claude does not send its mode here, so the known one stays.
+    fn set_hook_status_line(&self, mut status_line: trm_proto::AgentStatusLine) {
+        let is_claude = matches!(lock(&self.agent).current(), Some((AgentKind::Claude, _)));
         *lock(&self.status_line_from_hook) = true;
-        *lock(&self.status_line) = Some(status_line.clone());
+        {
+            let mut slot = lock(&self.status_line);
+            if is_claude && status_line.cycle_mode.is_none() {
+                status_line.cycle_mode = slot.take().and_then(|known| known.cycle_mode);
+            }
+            *slot = Some(status_line.clone());
+        }
         let message = ServerMessage::AgentStatusLineChanged {
             session: self.id,
             status_line,

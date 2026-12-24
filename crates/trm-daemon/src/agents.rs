@@ -393,27 +393,56 @@ fn parse_claude_native_screen(screen: &[String]) -> Option<AgentStatusLine> {
         }
     }
 
-    // 2. Native bottom mode line (`plan mode on`, `accept edits on`, `auto mode on`).
-    for line in screen
-        .iter()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(6)
-    {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("plan mode on") {
-            info.cycle_mode = Some("plan".to_owned());
-            break;
-        } else if lower.contains("accept edits on") {
-            info.cycle_mode = Some("accept-edits".to_owned());
-            break;
-        } else if lower.contains("auto mode on") {
-            info.cycle_mode = Some("auto".to_owned());
-            break;
-        }
-    }
+    // 2. Native bottom mode line.
+    info.cycle_mode = claude_footer_mode(screen).map(str::to_owned);
 
     has_any_telemetry(&info).then_some(info)
+}
+
+/// The mode in Claude's footer (`⏵⏵ auto mode on (shift+tab to cycle)`), or `None` while
+/// something such as a permission prompt hides it. The line has to start with the mode, so
+/// output that only mentions one does not count.
+pub fn claude_footer_mode(screen: &[String]) -> Option<&'static str> {
+    screen
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .take(12)
+        .find_map(|line| {
+            // Vim mode puts its own indicator first: `-- INSERT -- ⏵⏵ auto mode on`.
+            let line = match line.strip_prefix("-- ") {
+                Some(vim) => vim.split_once(" -- ")?.1.trim_start(),
+                None => line,
+            };
+            let label = line
+                .strip_prefix("⏵⏵")
+                .or_else(|| line.strip_prefix('⏸'))?
+                .trim_start();
+            [
+                ("manual mode on", "manual"),
+                ("accept edits on", "accept-edits"),
+                ("plan mode on", "plan"),
+                ("auto mode on", "auto"),
+                ("don't ask on", "dont-ask"),
+                ("bypass permissions on", "bypass"),
+            ]
+            .into_iter()
+            .find_map(|(text, mode)| label.starts_with(text).then_some(mode))
+        })
+}
+
+/// The `cycle_mode` for a `permission_mode` from a Claude hook payload.
+pub fn claude_hook_mode(permission_mode: &str) -> Option<&'static str> {
+    match permission_mode {
+        "default" => Some("manual"),
+        "acceptEdits" => Some("accept-edits"),
+        "plan" => Some("plan"),
+        "auto" => Some("auto"),
+        "dontAsk" => Some("dont-ask"),
+        "bypassPermissions" => Some("bypass"),
+        _ => None,
+    }
 }
 
 fn parse_model_with_effort(s: &str) -> Option<(&str, &'static str)> {
@@ -940,12 +969,12 @@ fn shell_quote(s: &str) -> String {
 pub fn claude_hooks_settings(trm_exe: &Path, existing_statusline: Option<&str>) -> String {
     let trm = json_escape(&shell_quote(&trm_exe.to_string_lossy()));
     let entry = |event: &str| {
-        format!(r#"[{{"hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#)
+        format!(r#"[{{"hooks":[{{"type":"command","command":"{trm} hook {event} --stdin"}}]}}]"#)
     };
     let matched_entry = |matcher: &str, event: &str| {
         let matcher = json_escape(matcher);
         format!(
-            r#"[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":"{trm} hook {event}"}}]}}]"#
+            r#"[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":"{trm} hook {event} --stdin"}}]}}]"#
         )
     };
     let sl = json_escape(&statusline_command(trm_exe, "claude", existing_statusline));
@@ -1791,6 +1820,27 @@ mod tests {
         assert_eq!(flag_meta.info.model.as_deref(), Some("Gemini Hydrogen"));
         assert_eq!(flag_meta.info.effort.as_deref(), Some("low"));
         Ok(())
+    }
+
+    #[test]
+    fn reads_every_claude_footer_mode_and_ignores_mentions() {
+        let mode = |text: &str| {
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            claude_footer_mode(&lines)
+        };
+        assert_eq!(mode("❯\n  ⏸ manual mode on"), Some("manual"));
+        assert_eq!(mode("  ⏵⏵ accept edits on (shift+tab to cycle)"), Some("accept-edits"));
+        assert_eq!(mode("  ⏸ plan mode on (shift+tab to cycle)"), Some("plan"));
+        assert_eq!(mode("  ⏵⏵ don't ask on"), Some("dont-ask"));
+        assert_eq!(mode("  ⏵⏵ bypass permissions on"), Some("bypass"));
+        assert_eq!(mode("  -- INSERT -- ⏵⏵ auto mode on"), Some("auto"));
+        // Subagents are listed under the footer.
+        assert_eq!(
+            mode("  ⏵⏵ auto mode on · ↓ to manage\n\n  ● main\n  ◯ explorer  Reading"),
+            Some("auto")
+        );
+        assert_eq!(mode("⏺ The footer shows ⏵⏵ auto mode on\n❯"), None);
+        assert_eq!(mode("⏺ Turn plan mode on first\n❯"), None);
     }
 
     #[test]

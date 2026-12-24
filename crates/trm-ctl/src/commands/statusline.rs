@@ -41,6 +41,7 @@ pub fn run(socket: Option<PathBuf>, args: Statusline) {
             session,
             token,
             event: event.to_owned(),
+            permission_mode: None,
         });
     }
 

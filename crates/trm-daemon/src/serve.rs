@@ -492,10 +492,11 @@ fn serve_requests(
                 session,
                 token,
                 event,
+                permission_mode,
             } => {
                 let res = sessions
                     .get(session)
-                    .and_then(|s| s.apply_hook(&token, &event));
+                    .and_then(|s| s.apply_hook(&token, &event, permission_mode.as_deref()));
                 if let Err(e) = res {
                     send(queue, ServerMessage::Error(e))?;
                 }

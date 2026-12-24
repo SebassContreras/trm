@@ -1179,6 +1179,8 @@ pub enum ClientMessage {
         session: SessionId,
         token: String,
         event: String,
+        /// Permission mode Claude reports in its hook payload, as Claude spells it.
+        permission_mode: Option<String>,
     },
     /// Translates a Windows path (e.g. `C:\repo`) into a canonical Linux path via `wslpath`.
     ResolveWindowsPath {
