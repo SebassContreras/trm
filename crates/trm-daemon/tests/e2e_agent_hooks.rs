@@ -615,9 +615,9 @@ for i, a in enumerate(args):
 if resume:
     print(f"CLAUDE_RESUMED={resume}", flush=True)
 else:
-    sl_cmd = settings["statusLine"]["command"]
-    payload = {"session_id": "claude-sess-1", "model": {"display_name": "Opus 4.6"}}
-    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+    hook_cmd = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    payload = {"session_id": "claude-sess-1"}
+    subprocess.run(hook_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
     print("CLAUDE_REPORTED", flush=True)
 time.sleep(60)
 "#,
@@ -767,9 +767,9 @@ if resume == "deleted-sess":
     sys.exit(1)
 
 if not open({log_path:?}).read().count("resume=None") > 1:
-    sl_cmd = settings["statusLine"]["command"]
-    payload = {{"session_id": "deleted-sess", "model": {{"display_name": "Opus 4.6"}}}}
-    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+    hook_cmd = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    payload = {{"session_id": "deleted-sess"}}
+    subprocess.run(hook_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
     print("INITIAL_OK", flush=True)
 else:
     print("FALLBACK_FRESH_OK", flush=True)
@@ -857,7 +857,7 @@ time.sleep(60)
 }
 
 #[test]
-fn claude_session_from_disk_persists_without_statusline_and_resumes_after_restart() -> TestResult {
+fn claude_session_start_hook_ignores_stale_disk_pid_and_statusline() -> TestResult {
     let dir = tempfile::tempdir()?;
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir)?;
@@ -865,32 +865,50 @@ fn claude_session_from_disk_persists_without_statusline_and_resumes_after_restar
     write_executable(
         &bin_dir.join("claude"),
         r#"#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
+settings = None
 resume = None
 for i, a in enumerate(args):
-    if a == "--resume" and i + 1 < len(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+    elif a == "--resume" and i + 1 < len(args):
         resume = args[i + 1]
 
 if resume:
-    print(f"CLAUDE_DISK_RESUMED={resume}", flush=True)
+    print(f"CLAUDE_HOOK_RESUMED={resume}", flush=True)
 else:
     home = os.environ["HOME"]
     cwd = os.getcwd()
     pid = os.getpid()
-    sid = "disk-only-sess-42"
+    outer_sid = "outer-wrapper-pid-sess"
     sess_dir = os.path.join(home, ".claude", "sessions")
     os.makedirs(sess_dir, exist_ok=True)
     with open(os.path.join(sess_dir, f"{pid}.json"), "w") as f:
-        json.dump({"pid": pid, "sessionId": sid, "cwd": cwd}, f)
+        json.dump({"pid": pid, "sessionId": outer_sid, "cwd": cwd}, f)
 
     encoded = "".join(c if (c.is_ascii_alphanumeric() if hasattr(c, "is_ascii_alphanumeric") else (c.isalnum() and ord(c) < 128)) else "-" for c in cwd)
     proj_dir = os.path.join(home, ".claude", "projects", encoded)
     os.makedirs(proj_dir, exist_ok=True)
-    with open(os.path.join(proj_dir, f"{sid}.jsonl"), "w") as f:
+    with open(os.path.join(proj_dir, f"{outer_sid}.jsonl"), "w") as f:
         f.write('{"type":"assistant","message":{"model":"claude-opus-4-6"}}\n')
-    print("CLAUDE_DISK_WRITTEN", flush=True)
+
+    hook_cmd = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    subprocess.run(
+        hook_cmd,
+        shell=True,
+        input=json.dumps({"session_id": "hook-real-sess-42"}).encode(),
+        check=True,
+    )
+    sl_cmd = settings["statusLine"]["command"]
+    subprocess.run(
+        sl_cmd,
+        shell=True,
+        input=json.dumps({"session_id": "statusline-should-not-win", "model": {"display_name": "Opus 4.6"}}).encode(),
+        check=True,
+    )
+    print("CLAUDE_HOOK_WRITTEN", flush=True)
 time.sleep(60)
 "#,
     )?;
@@ -914,28 +932,27 @@ time.sleep(60)
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),
     };
 
-    eventually("claude wrote session files", || {
+    let mut saw_status_line = false;
+    let mut saw_written = false;
+    eventually("claude reported session via hook and statusline", || {
         let lines = client.read_screen(pane)?;
-        Ok(lines
-            .iter()
-            .any(|l| l.contains("CLAUDE_DISK_WRITTEN"))
-            .then_some(()))
-    })?;
-
-    // Wait until daemon's native agent poll observes the disk session (announced via AgentStatusLineChanged).
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for disk-derived AgentStatusLineChanged".into());
+        if lines.iter().any(|l| l.contains("CLAUDE_HOOK_WRITTEN")) {
+            saw_written = true;
         }
-        let Some(msg) = read_frame::<ServerMessage, _>(&mut client.stream)? else {
-            return Err("daemon closed connection".into());
-        };
-        if matches!(
-            msg,
-            ServerMessage::AgentStatusLineChanged { session, .. } if session == pane
-        ) {
-            break;
+        Ok(saw_written.then_some(()))
+    })?;
+    // The daemon may already have emitted `AgentStatusLineChanged` while `read_screen` drained
+    // frames above; read any pending status-line event without failing on timeout if seen.
+    let deadline = Instant::now() + std::time::Duration::from_millis(500);
+    while !saw_status_line && Instant::now() < deadline {
+        match read_frame::<ServerMessage, _>(&mut client.stream) {
+            Ok(Some(ServerMessage::AgentStatusLineChanged { session, .. }))
+                if session == pane =>
+            {
+                saw_status_line = true;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
         }
     }
 
@@ -947,11 +964,11 @@ time.sleep(60)
         ServerMessage::Attached { session } if session == pane => {}
         other => return Err(format!("expected Attached, got {other:?}").into()),
     }
-    eventually("claude resumed from disk session id", || {
+    eventually("claude resumed from SessionStart hook id", || {
         let lines = client.read_screen(pane)?;
         Ok(lines
             .iter()
-            .any(|l| l.contains("CLAUDE_DISK_RESUMED=disk-only-sess-42"))
+            .any(|l| l.contains("CLAUDE_HOOK_RESUMED=hook-real-sess-42"))
             .then_some(()))
     })?;
     Ok(())

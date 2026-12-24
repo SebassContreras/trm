@@ -189,14 +189,6 @@ pub fn read_settings_effort(home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Reads a live Claude Code session ID from `~/.claude/sessions/{pid}.json`, returning it
-/// only when its transcript JSONL exists on disk and passes validation.
-pub fn read_live_session_id(home: &Path, pid: i32) -> Option<String> {
-    let (session_id, jsonl_path) = session_jsonl_path(home, pid)?;
-    trm_proto::is_valid_agent_session_id(&session_id).then_some(())?;
-    jsonl_path.is_file().then_some(session_id)
-}
-
 pub(crate) fn read_native_meta(
     home: Option<&Path>,
     pid: i32,
@@ -272,7 +264,8 @@ pub fn hooks_settings(trm_exe: &Path, existing_statusline: Option<&str>) -> Stri
     };
     let sl = json_escape(&statusline_command(trm_exe, "claude", existing_statusline));
     format!(
-        r#"{{"hooks":{{"UserPromptSubmit":{},"PreToolUse":{},"PostToolUse":{},"PostToolUseFailure":{},"PermissionRequest":{},"PermissionDenied":{},"Notification":{},"Stop":{},"StopFailure":{}}},"statusLine":{{"type":"command","command":"{sl}"}}}}"#,
+        r#"{{"hooks":{{"SessionStart":{},"UserPromptSubmit":{},"PreToolUse":{},"PostToolUse":{},"PostToolUseFailure":{},"PermissionRequest":{},"PermissionDenied":{},"Notification":{},"Stop":{},"StopFailure":{}}},"statusLine":{{"type":"command","command":"{sl}"}}}}"#,
+        entry("SessionStart"),
         entry("UserPromptSubmit"),
         matched_entry("AskUserQuestion", "AskUserQuestion"),
         entry("PostToolUse"),
@@ -500,6 +493,7 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&json)?;
         let hooks = &val["hooks"];
         for key in [
+            "SessionStart",
             "UserPromptSubmit",
             "PreToolUse",
             "PostToolUse",
@@ -581,17 +575,11 @@ mod tests {
 
         let proj_dir = home.path().join(".claude/projects/-home-user-code-trm");
         std::fs::create_dir_all(&proj_dir)?;
-        assert_eq!(read_live_session_id(home.path(), pid), None);
-
         let jsonl = proj_dir.join(format!("{session_id}.jsonl"));
         std::fs::write(
             &jsonl,
             r#"{"type":"assistant","effort":"medium","message":{"model":"claude-opus-5-6"}}"#,
         )?;
-        assert_eq!(
-            read_live_session_id(home.path(), pid).as_deref(),
-            Some(session_id)
-        );
 
         let mut cache = NativeMetaCache::default();
         let first = read_native_meta(

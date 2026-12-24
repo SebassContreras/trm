@@ -52,6 +52,15 @@ impl Command {
                 } else {
                     report::HookPayload::default()
                 };
+                if let Some(session_id) = payload.session_id {
+                    report::send(socket.clone(), |session, token| {
+                        ClientMessage::AgentSession {
+                            session,
+                            token,
+                            session_id,
+                        }
+                    });
+                }
                 report::send(socket, |session, token| ClientMessage::AgentHook {
                     session,
                     token,

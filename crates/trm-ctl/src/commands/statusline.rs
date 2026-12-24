@@ -48,19 +48,31 @@ pub fn run(socket: Option<PathBuf>, args: Statusline) {
         });
     }
 
+    // Claude reports its active session ID through lifecycle hooks (`trm hook`), keeping
+    // `statusline` strictly for UI card telemetry; `agy` and `opencode` share this adapter.
+    if kind != Some(AgentKind::Claude)
+        && let Some(session_id) = parse_session_id_value(&value)
+    {
+        report::send(socket.clone(), |session, token| {
+            ClientMessage::AgentSession {
+                session,
+                token,
+                session_id,
+            }
+        });
+    }
+
     let info = parse_status_line_value(&value);
-    let session_id = parse_session_id_value(&value);
     let usage = match kind {
         Some(AgentKind::Agy) => parse_agy_quota(&value),
         _ => Vec::new(),
     };
-    if info.is_some() || session_id.is_some() || !usage.is_empty() {
+    if info.is_some() || !usage.is_empty() {
         report::send(socket, |session, token| ClientMessage::AgentStatusLine {
             session,
             token,
             agent: kind,
             status_line: info,
-            session_id,
             usage,
         });
     }

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1234,7 +1234,7 @@ pub enum ClientMessage {
         tab: TabId,
         title: String,
     },
-    /// Reports structured status-line telemetry from an agent running in `session`.
+    /// Reports structured status-line telemetry (UI card data) from an agent running in `session`.
     AgentStatusLine {
         session: SessionId,
         token: String,
@@ -1242,10 +1242,14 @@ pub enum ClientMessage {
         agent: Option<AgentKind>,
         /// Structured model/effort/mode telemetry, if the payload carried any.
         status_line: Option<AgentStatusLine>,
-        /// Active agent conversation/session ID reported by the agent (`claude`, `agy`, `opencode`).
-        session_id: Option<String>,
         /// Plan limits of the account the agent runs with; empty when the payload had none.
         usage: Vec<UsageGroup>,
+    },
+    /// Persists the active conversation/session ID reported by an agent running in `session`.
+    AgentSession {
+        session: SessionId,
+        token: String,
+        session_id: String,
     },
     /// Asks how much of their plan limits the agents of this host have left.
     GetAgentUsage,
@@ -1972,7 +1976,6 @@ mod tests {
                     effort: Some("high".to_owned()),
                     cycle_mode: None,
                 }),
-                session_id: Some("sess-123".to_owned()),
                 usage: vec![UsageGroup {
                     name: "Gemini".to_owned(),
                     windows: vec![UsageWindow {
@@ -1982,13 +1985,10 @@ mod tests {
                     }],
                 }],
             },
-            ClientMessage::AgentStatusLine {
+            ClientMessage::AgentSession {
                 session,
                 token: "tok-1".to_owned(),
-                agent: Some(AgentKind::Opencode),
-                status_line: None,
-                session_id: Some("ses_abc".to_owned()),
-                usage: Vec::new(),
+                session_id: "ses_abc".to_owned(),
             },
             ClientMessage::GetAgentUsage,
         ];

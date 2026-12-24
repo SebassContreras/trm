@@ -457,10 +457,9 @@ impl Session {
         self.resync_lagging(&mut emulator, &mut subscribers);
     }
 
-    /// Looks at the pane's foreground process and screen, persists any newly visible Claude
-    /// disk session ID via `on_session_id` before broadcasting telemetry, and announces a
-    /// change of agent state to the attached clients.
-    fn refresh_agent(&self, on_session_id: impl FnOnce(String)) {
+    /// Looks at the pane's foreground process and screen, and announces a change of agent state
+    /// or native telemetry to the attached clients.
+    fn refresh_agent(&self) {
         let screen = self.screen_lines();
         let fg = self.foreground_agent();
         let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::screen_status(*kind, &screen)));
@@ -480,14 +479,6 @@ impl Session {
             return;
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        if kind == trm_proto::AgentKind::Claude
-            && self.launched_at.is_some()
-            && let Some(session_id) = home
-                .as_deref()
-                .and_then(|h| agents::read_claude_live_session_id(h, pid))
-        {
-            on_session_id(session_id);
-        }
         if *lock(&self.status_line_from_hook) {
             // Claude's status line has no mode; its footer shows each change at once.
             if kind == AgentKind::Claude
@@ -804,23 +795,31 @@ impl Sessions {
         }
     }
 
-    /// Validates the session token, persists any new agent conversation ID to SQLite before
-    /// updating the in-memory cache (so transient DB errors retry on the next report), and
-    /// broadcasts structured status-line telemetry and plan limits when present.
+    /// Validates the session token and persists the active agent conversation ID to SQLite.
+    pub fn apply_agent_session(
+        &self,
+        id: SessionId,
+        token: &str,
+        session_id: String,
+    ) -> Result<(), ProtocolError> {
+        let session = self.get(id)?;
+        session.check_token(token)?;
+        self.persist_agent_session_id(id, &session, session_id);
+        Ok(())
+    }
+
+    /// Validates the session token and broadcasts structured status-line telemetry and plan
+    /// limits for the UI cards when present.
     pub fn apply_status_line(
         &self,
         id: SessionId,
         token: &str,
         agent: Option<AgentKind>,
         status_line: Option<trm_proto::AgentStatusLine>,
-        session_id: Option<String>,
         usage: Vec<UsageGroup>,
     ) -> Result<(), ProtocolError> {
         let session = self.get(id)?;
         session.check_token(token)?;
-        if let Some(new_id) = session_id {
-            self.persist_agent_session_id(id, &session, new_id);
-        }
         if let Some(status_line) = status_line {
             session.set_hook_status_line(agent, status_line);
         }
@@ -872,6 +871,21 @@ impl Sessions {
             .ok_or(ProtocolError::UnknownSession { session: id })?;
         let (command, resumed_agent) =
             restart_command(record.command, record.agent_session_id.as_deref());
+        if resumed_agent {
+            eprintln!(
+                "trm-daemon: pane {} ({}) restarting with resume session_id={}",
+                id.0,
+                record.name,
+                record.agent_session_id.as_deref().unwrap_or_default()
+            );
+        } else if command.is_some() {
+            eprintln!(
+                "trm-daemon: pane {} ({}) restarting without resume (saved session_id={})",
+                id.0,
+                record.name,
+                record.agent_session_id.as_deref().unwrap_or("none")
+            );
+        }
         record.command = command;
         let (session, pump) =
             self.start(&record, DEFAULT_COLS, DEFAULT_ROWS, None, resumed_agent)?;
@@ -1451,7 +1465,12 @@ impl Sessions {
     /// Replaces a resumed agent that exited immediately with a fresh conversation, clearing
     /// the stale `agent_session_id` in SQLite and transferring attached subscribers to the
     /// replacement session so the pane survives.
-    fn retry_without_resume(self: &Arc<Self>, id: SessionId, failed: &Arc<Session>) -> Option<Pump> {
+    fn retry_without_resume(
+        self: &Arc<Self>,
+        id: SessionId,
+        failed: &Arc<Session>,
+        exit_code: Option<i32>,
+    ) -> Option<Pump> {
         let (cols, rows) = failed.current_size();
         let (new_session, pump) = {
             let mut map = lock(&self.map);
@@ -1459,13 +1478,23 @@ impl Sessions {
                 return None;
             }
             let mut record = self.store.pane(id).ok()??;
+            let stale_id = record.agent_session_id.take();
             if let Err(e) = self.store.set_pane_agent_session_id(id, None) {
                 eprintln!(
                     "trm-daemon: failed to clear stale agent session id for pane {}: {e}",
                     id.0
                 );
             }
-            record.agent_session_id = None;
+            let elapsed_ms = failed
+                .launched_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            eprintln!(
+                "trm-daemon: pane {} ({}) resume exited fast (code={exit_code:?}, elapsed_ms={elapsed_ms}, session_id={}); retrying without resume",
+                id.0,
+                record.name,
+                stale_id.as_deref().unwrap_or("none")
+            );
             let (command, _) = restart_command(record.command, None);
             record.command = command;
             let (new_session, pump) = self.start(&record, cols, rows, None, false).ok()?;
@@ -1634,10 +1663,7 @@ impl Pump {
     }
 
     fn refresh_agent(&self) {
-        self.session.refresh_agent(|session_id| {
-            self.sessions
-                .persist_agent_session_id(self.session.id, &self.session, session_id);
-        });
+        self.session.refresh_agent();
     }
 
     fn run(mut self) {
@@ -1686,7 +1712,9 @@ impl Pump {
             && exit_code != Some(0);
         if failed_fast
             && self.session.resumed_agent
-            && let Some(pump) = self.sessions.retry_without_resume(id, &self.session)
+            && let Some(pump) = self
+                .sessions
+                .retry_without_resume(id, &self.session, exit_code)
         {
             pump.spawn();
             return;

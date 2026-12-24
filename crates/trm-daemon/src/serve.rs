@@ -507,17 +507,20 @@ fn serve_requests(
                 token,
                 agent,
                 status_line,
-                session_id,
                 usage,
             } => {
-                if let Err(e) = sessions.apply_status_line(
-                    session,
-                    &token,
-                    agent,
-                    status_line,
-                    session_id,
-                    usage,
-                ) {
+                if let Err(e) =
+                    sessions.apply_status_line(session, &token, agent, status_line, usage)
+                {
+                    send(queue, ServerMessage::Error(e))?;
+                }
+            }
+            ClientMessage::AgentSession {
+                session,
+                token,
+                session_id,
+            } => {
+                if let Err(e) = sessions.apply_agent_session(session, &token, session_id) {
                     send(queue, ServerMessage::Error(e))?;
                 }
             }

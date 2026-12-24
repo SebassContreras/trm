@@ -27,7 +27,6 @@ pub use agy::{
 pub use claude::{
     footer_mode as claude_footer_mode, format_model_id as format_claude_model_id,
     hook_mode as claude_hook_mode, hooks_settings as claude_hooks_settings,
-    read_live_session_id as read_claude_live_session_id,
     read_settings_effort as read_claude_settings_effort,
 };
 pub use screen::{classify, is_rate_limit_error, screen_status};

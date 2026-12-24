@@ -3,7 +3,7 @@
 use std::{io::Read, path::PathBuf, sync::mpsc::sync_channel, thread, time::Duration};
 
 use serde_json::Value;
-use trm_proto::{ClientMessage, SessionId};
+use trm_proto::{ClientMessage, SessionId, is_valid_agent_session_id};
 
 use crate::{Conn, client::socket_path};
 
@@ -12,6 +12,7 @@ use crate::{Conn, client::socket_path};
 pub struct HookPayload {
     pub permission_mode: Option<String>,
     pub error: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// Reads the Claude hook JSON payload from stdin, if present.
@@ -38,9 +39,16 @@ fn parse_hook_payload(raw: &[u8]) -> HookPayload {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let error = extract_error(&payload);
+    let session_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| is_valid_agent_session_id(id))
+        .map(str::to_owned);
     HookPayload {
         permission_mode,
         error,
+        session_id,
     }
 }
 
@@ -111,10 +119,11 @@ mod tests {
     fn reads_the_mode_and_error_of_the_pane_but_not_of_a_subagent() {
         let parse = |raw: &str| parse_hook_payload(raw.as_bytes());
         assert_eq!(
-            parse(r#"{"permission_mode":"plan"}"#),
+            parse(r#"{"permission_mode":"plan","session_id":"sess-1"}"#),
             HookPayload {
                 permission_mode: Some("plan".to_owned()),
                 error: None,
+                session_id: Some("sess-1".to_owned()),
             }
         );
         assert_eq!(
@@ -122,6 +131,7 @@ mod tests {
             HookPayload {
                 permission_mode: Some("auto".to_owned()),
                 error: Some("rate_limit".to_owned()),
+                session_id: None,
             }
         );
         assert_eq!(
@@ -129,10 +139,15 @@ mod tests {
             HookPayload {
                 permission_mode: None,
                 error: Some("rate_limit_error: limit reached".to_owned()),
+                session_id: None,
             }
         );
         assert_eq!(
-            parse(r#"{"permission_mode":"plan","error":"rate_limit","agent_id":"a1"}"#),
+            parse(r#"{"permission_mode":"plan","error":"rate_limit","session_id":"sub","agent_id":"a1"}"#),
+            HookPayload::default()
+        );
+        assert_eq!(
+            parse(r#"{"session_id":"--evil-flag"}"#),
             HookPayload::default()
         );
         assert_eq!(parse(r#"{"prompt":"hi"}"#), HookPayload::default());
