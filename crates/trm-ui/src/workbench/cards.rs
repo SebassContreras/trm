@@ -18,6 +18,7 @@ pub struct AgentCard {
 pub fn status_label(status: AgentStatus) -> &'static str {
     match status {
         AgentStatus::WaitingApproval => "Waiting approval",
+        AgentStatus::RateLimited => "Rate limited",
         AgentStatus::Working => "Working",
         AgentStatus::Done => "Done",
         AgentStatus::Idle => "Idle",
@@ -27,9 +28,10 @@ pub fn status_label(status: AgentStatus) -> &'static str {
 fn urgency_rank(status: AgentStatus) -> u8 {
     match status {
         AgentStatus::WaitingApproval => 0,
-        AgentStatus::Working => 1,
-        AgentStatus::Done => 2,
-        AgentStatus::Idle => 3,
+        AgentStatus::RateLimited => 1,
+        AgentStatus::Working => 2,
+        AgentStatus::Done => 3,
+        AgentStatus::Idle => 4,
     }
 }
 

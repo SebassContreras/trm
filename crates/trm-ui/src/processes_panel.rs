@@ -239,6 +239,7 @@ pub fn agent_label((kind, status): (AgentKind, AgentStatus)) -> String {
         AgentStatus::Idle => "idle",
         AgentStatus::Working => "working",
         AgentStatus::WaitingApproval => "waiting",
+        AgentStatus::RateLimited => "rate limited",
         AgentStatus::Done => "done",
     };
     format!("{} ({state})", kind.name())

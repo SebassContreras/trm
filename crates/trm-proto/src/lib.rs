@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1428,6 +1428,8 @@ pub enum AgentStatus {
     Working,
     /// Blocked until the user approves or rejects something.
     WaitingApproval,
+    /// Blocked because the agent hit a quota or rate limit.
+    RateLimited,
     /// The agent process ended.
     Done,
 }

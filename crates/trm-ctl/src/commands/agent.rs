@@ -18,6 +18,7 @@ pub fn status_name(status: AgentStatus) -> &'static str {
         AgentStatus::Idle => "idle",
         AgentStatus::Working => "working",
         AgentStatus::WaitingApproval => "waiting-approval",
+        AgentStatus::RateLimited => "rate-limited",
         AgentStatus::Done => "done",
     }
 }

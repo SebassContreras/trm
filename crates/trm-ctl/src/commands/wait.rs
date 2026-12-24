@@ -131,7 +131,7 @@ pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
                     AgentStatus::Working => None,
                     // The daemon repeats the state when this client falls behind.
                     _ if agent.is_some_and(|(known, _)| known == status) => agent,
-                    AgentStatus::Idle | AgentStatus::WaitingApproval => {
+                    AgentStatus::Idle | AgentStatus::WaitingApproval | AgentStatus::RateLimited => {
                         Some((status, Instant::now()))
                     }
                 };

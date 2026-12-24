@@ -124,7 +124,34 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     {
         return AgentStatus::Working;
     }
+    if is_rate_limited(&bottom) {
+        return AgentStatus::RateLimited;
+    }
     AgentStatus::Idle
+}
+
+/// Returns whether the bottom lines of an agent's screen show a quota or rate-limit error.
+/// Callers check this only when the agent is not actively working, so prose or tool output
+/// mentioning limits while a turn is running does not trigger a false positive.
+pub(crate) fn is_rate_limited(bottom: &[String]) -> bool {
+    bottom.iter().any(|l| {
+        l.contains("hit your limit")
+            || l.contains("usage limit reached")
+            || l.contains("daily limit reached")
+            || l.contains("session limit reached")
+            || l.contains("weekly limit reached")
+            || l.contains("rate limit reached")
+            || l.contains("rate limit exceeded")
+            || l.contains("rate_limit_error")
+            || l.contains("quota exceeded")
+            || l.contains("quota reached")
+            || l.contains("insufficient quota")
+            || l.contains("resource_exhausted")
+            || l.contains("resource exhausted")
+            || l.contains("too many requests")
+            || l.contains("out of credits")
+            || l.contains("credit balance is too low")
+    })
 }
 
 /// Detects an interactive option picker or question prompt near the bottom of the screen
@@ -1063,6 +1090,12 @@ impl Tracker {
             return self.transition((AgentKind::Claude, AgentStatus::WaitingApproval));
         }
 
+        // Quota/rate-limit banners on screen promote immediately (e.g. after `StopFailure`).
+        if screen_status == AgentStatus::RateLimited && hook_status != AgentStatus::RateLimited {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::RateLimited));
+        }
+
         // If the screen had promoted to `WaitingApproval` and the prompt just closed while
         // the hook state is still `Working`/`Idle`, reconcile back immediately.
         if screen_status == hook_status {
@@ -1101,6 +1134,12 @@ impl Tracker {
         if screen_status == AgentStatus::WaitingApproval {
             self.contradicted_since = None;
             return self.transition((AgentKind::Agy, AgentStatus::WaitingApproval));
+        }
+
+        // Quota/rate-limit banners on screen promote immediately.
+        if screen_status == AgentStatus::RateLimited {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Agy, AgentStatus::RateLimited));
         }
 
         // Authoritative `Working` (including background commands with `task_count > 0` or
@@ -1796,5 +1835,54 @@ mod tests {
         assert_eq!(updated.model.as_deref(), Some("Sonnet 4.6"));
         assert_eq!(updated.effort.as_deref(), Some("high"));
         Ok(())
+    }
+
+    #[test]
+    fn classifies_rate_limit_banners_only_when_not_working() {
+        let limited = [
+            "You've hit your limit · resets 5pm".to_owned(),
+            ">".to_owned(),
+        ];
+        assert_eq!(classify(&limited), AgentStatus::RateLimited);
+
+        let quota = ["Error: RESOURCE_EXHAUSTED: quota exceeded".to_owned()];
+        assert_eq!(classify(&quota), AgentStatus::RateLimited);
+
+        let working_mentions_limit = [
+            "Fixing rate limit exceeded handling".to_owned(),
+            "esc to interrupt".to_owned(),
+        ];
+        assert_eq!(classify(&working_mentions_limit), AgentStatus::Working);
+    }
+
+    #[test]
+    fn claude_and_agy_hooks_promote_rate_limited_from_screen() {
+        let mut claude = Tracker::default();
+        assert_eq!(
+            claude.apply_hook("StopFailure"),
+            Some((AgentKind::Claude, AgentStatus::Idle))
+        );
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
+            Some((AgentKind::Claude, AgentStatus::RateLimited))
+        );
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::Idle))),
+            Some((AgentKind::Claude, AgentStatus::Idle))
+        );
+
+        let mut agy = Tracker::default();
+        assert_eq!(
+            agy.apply_hook("agy:working"),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
+        assert_eq!(
+            agy.observe(Some((AgentKind::Agy, AgentStatus::RateLimited))),
+            Some((AgentKind::Agy, AgentStatus::RateLimited))
+        );
+        assert_eq!(
+            agy.observe(Some((AgentKind::Agy, AgentStatus::Idle))),
+            Some((AgentKind::Agy, AgentStatus::Working))
+        );
     }
 }

@@ -195,6 +195,7 @@ pub fn agent_status_icon(status: AgentStatus, cx: &App) -> Icon {
     let theme = cx.theme();
     let (icon, color) = match status {
         AgentStatus::WaitingApproval => (IconName::CircleAlert, theme.warning),
+        AgentStatus::RateLimited => (IconName::TriangleAlert, theme.danger),
         AgentStatus::Working => (IconName::CircleDot, theme.primary),
         AgentStatus::Done => (IconName::CircleCheck, theme.success),
         AgentStatus::Idle => (IconName::Circle, theme.muted_foreground),

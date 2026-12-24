@@ -114,6 +114,8 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         AgentStatus::WaitingApproval
     } else if shows(["esc ", "interrupt"]) {
         AgentStatus::Working
+    } else if crate::agents::is_rate_limited(&bottom) {
+        AgentStatus::RateLimited
     } else {
         AgentStatus::Idle
     }
@@ -248,5 +250,20 @@ mod tests {
         let models = parse_models("Loading models...\nopencode/big-pickle\n\nopenrouter/a/b\n");
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["opencode/big-pickle", "openrouter/a/b"]);
+    }
+
+    #[test]
+    fn classifies_opencode_rate_limit() {
+        let limited = [
+            "Error: Rate limit exceeded (too many requests)".to_owned(),
+            "ctrl+p commands".to_owned(),
+        ];
+        assert_eq!(classify(&limited), AgentStatus::RateLimited);
+
+        let working = [
+            "Error: Rate limit exceeded".to_owned(),
+            "esc interrupt".to_owned(),
+        ];
+        assert_eq!(classify(&working), AgentStatus::Working);
     }
 }
