@@ -7583,7 +7583,6 @@ dependencies = [
  "jiff 0.2.46",
  "regex",
  "rustix",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
