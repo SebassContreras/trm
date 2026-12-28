@@ -213,10 +213,10 @@ pub fn reset_to_default_layout(workbench: &Workbench, window: &mut Window, cx: &
     let centre_focus = workbench.centre.read(cx).focus_handle(cx);
     let was_focused = centre_focus.is_focused(window);
     let centre_handle = panel_handle(workbench.centre.clone());
-    let left_panels: Vec<Arc<dyn BasePanelView>> =
+    let left_panels: Vec<(Arc<dyn BasePanelView>, f32)> =
         default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left)
             .into_iter()
-            .filter_map(|name| Some(workbench.panel(name, cx)?.dock_view()))
+            .filter_map(|(name, height)| Some((workbench.panel(name, cx)?.dock_view(), height)))
             .collect();
 
     let window_width = f32::from(window.viewport_size().width);
@@ -229,14 +229,14 @@ pub fn reset_to_default_layout(workbench: &Workbench, window: &mut Window, cx: &
         if !left_panels.is_empty() {
             let left_layout = if left_panels.len() == 1 {
                 let mut tabs = DockLayout::tabs();
-                for panel in left_panels {
+                for (panel, _) in left_panels {
                     tabs = tabs.panel_view(panel, cx);
                 }
                 tabs
             } else {
                 let mut split = DockLayout::v_split();
-                for panel in left_panels {
-                    split = split.child(DockLayout::tabs().panel_view(panel, cx), None);
+                for (panel, height) in left_panels {
+                    split = split.child(DockLayout::tabs().panel_view(panel, cx), Some(px(height)));
                 }
                 split
             };
@@ -466,8 +466,8 @@ mod gpui_tests {
 
     use super::{
         catalogue::{
-            AGENTS_PANEL_NAME, GIT_PANEL_NAME, PROCESSES_PANEL_NAME, PROJECTS_PANEL_NAME,
-            SETTINGS_PANEL_NAME,
+            AGENTS_PANEL_NAME, CRON_PROJECT_PANEL_NAME, GIT_PANEL_NAME, PROCESSES_PANEL_NAME,
+            PROJECTS_PANEL_NAME, SETTINGS_PANEL_NAME,
         },
         *,
     };
@@ -552,6 +552,80 @@ mod gpui_tests {
             assert!(area.read(cx).is_dock_open(DockPlacement::Left));
             assert!(!area.read(cx).is_empty(DockPlacement::Center, cx));
         });
+    }
+
+    #[gpui_kit::test]
+    fn default_layout_stacks_projects_agents_and_cron_in_the_left_dock(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        });
+
+        let handle = Handle::disconnected_for_test();
+        let (view, window_cx) = cx.add_window_view(|window, cx| {
+            let wb = create_workbench(
+                handle.clone(),
+                DaemonManager::single_for_test(handle.clone()),
+                crate::keymap::Keymap::defaults(),
+                px(9.0),
+                window,
+                cx,
+            );
+            TestWorkbenchView { wb }
+        });
+        window_cx.run_until_parked();
+
+        window_cx.update(|window, cx| {
+            // Whatever was open before, a reset goes back to the same three panels.
+            view.update(cx, |v, cx| {
+                open_or_focus_panel(&v.wb, GIT_PANEL_NAME, window, cx);
+                close_panel(&v.wb, AGENTS_PANEL_NAME, window, cx);
+                reset_to_default_layout(&v.wb, window, cx);
+            });
+        });
+        // Two window heights: the slots keep their proportions instead of their pixels.
+        for height in [700.0, 1200.0] {
+            window_cx.simulate_resize(gpui_kit::size(px(1400.0), px(height)));
+            window_cx.run_until_parked();
+            window_cx.update(|_, cx| {
+                let state = view.read(cx).wb.dock_area.read(cx).dump(cx);
+                assert!(state.right_dock.is_none() && state.bottom_dock.is_none());
+                let Some(left) = state.left_dock else {
+                    panic!("the left dock is missing");
+                };
+                assert_eq!(left.size(), px(200.0));
+                let names: Vec<&str> = left
+                    .panel()
+                    .children
+                    .iter()
+                    .flat_map(|tabs| &tabs.children)
+                    .map(|panel| panel.panel_name.as_str())
+                    .collect();
+                assert_eq!(
+                    names,
+                    [
+                        PROJECTS_PANEL_NAME,
+                        AGENTS_PANEL_NAME,
+                        CRON_PROJECT_PANEL_NAME
+                    ]
+                );
+                let Some(sizes) = left.panel().info.sizes() else {
+                    panic!("the left dock is not a stack");
+                };
+                let total: f32 = sizes.iter().map(|size| f32::from(*size)).sum();
+                assert!(
+                    (total - height).abs() < 40.0,
+                    "{total} does not fill {height}"
+                );
+                for (size, expected) in sizes.iter().zip([251.0, 222.0, 512.0]) {
+                    let share = f32::from(*size) / total;
+                    assert!(
+                        (share - expected / 985.0).abs() < 0.01,
+                        "{sizes:?} at {height}"
+                    );
+                }
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -790,9 +864,12 @@ mod gpui_tests {
                 "empty Bottom dock should be removed after toggling its last panel closed"
             );
 
-            // Left dock: closing one of two panels keeps the dock; closing the last removes it.
+            // Left dock: closing some of its panels keeps the dock; closing the last removes it.
             view.update(cx, |v, cx| {
                 close_panel(&v.wb, PROJECTS_PANEL_NAME, window, cx);
+            });
+            view.update(cx, |v, cx| {
+                close_panel(&v.wb, CRON_PROJECT_PANEL_NAME, window, cx);
             });
             assert!(area.read(cx).has_dock(DockPlacement::Left));
             assert!(is_panel_open(&area, AGENTS_PANEL_NAME, cx));

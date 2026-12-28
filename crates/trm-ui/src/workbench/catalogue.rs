@@ -50,14 +50,15 @@ impl DefaultDock {
 }
 
 /// Static metadata for one tool panel in the workbench.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanelEntry {
     pub panel_name: &'static str,
     pub title: &'static str,
     pub icon: &'static str,
     pub default_dock: DefaultDock,
     pub default_order: usize,
-    pub default_open: bool,
+    /// Height of its slot in the default layout, scaled to the window; `None` starts closed.
+    pub default_height: Option<f32>,
 }
 
 /// The active tool panel catalogue.
@@ -68,7 +69,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "folder",
         default_dock: DefaultDock::Left,
         default_order: 0,
-        default_open: true,
+        default_height: Some(251.0),
     },
     PanelEntry {
         panel_name: AGENTS_PANEL_NAME,
@@ -76,7 +77,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "bot",
         default_dock: DefaultDock::Left,
         default_order: 1,
-        default_open: true,
+        default_height: Some(222.0),
     },
     PanelEntry {
         panel_name: FILES_PANEL_NAME,
@@ -84,7 +85,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "file",
         default_dock: DefaultDock::Right,
         default_order: 0,
-        default_open: false,
+        default_height: None,
     },
     PanelEntry {
         panel_name: GIT_PANEL_NAME,
@@ -92,15 +93,15 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "git-branch",
         default_dock: DefaultDock::Right,
         default_order: 1,
-        default_open: false,
+        default_height: None,
     },
     PanelEntry {
         panel_name: CRON_PROJECT_PANEL_NAME,
         title: "Cron (project)",
         icon: "clock",
-        default_dock: DefaultDock::Right,
+        default_dock: DefaultDock::Left,
         default_order: 2,
-        default_open: false,
+        default_height: Some(512.0),
     },
     PanelEntry {
         panel_name: CRON_GLOBAL_PANEL_NAME,
@@ -108,7 +109,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "clock",
         default_dock: DefaultDock::Right,
         default_order: 3,
-        default_open: false,
+        default_height: None,
     },
     PanelEntry {
         panel_name: PROCESSES_PANEL_NAME,
@@ -116,7 +117,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "activity",
         default_dock: DefaultDock::Bottom,
         default_order: 0,
-        default_open: false,
+        default_height: None,
     },
     PanelEntry {
         panel_name: DAEMONS_PANEL_NAME,
@@ -124,7 +125,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "server",
         default_dock: DefaultDock::Right,
         default_order: 3,
-        default_open: false,
+        default_height: None,
     },
     PanelEntry {
         panel_name: SETTINGS_PANEL_NAME,
@@ -132,7 +133,7 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "settings",
         default_dock: DefaultDock::Right,
         default_order: 4,
-        default_open: false,
+        default_height: None,
     },
 ];
 
@@ -174,14 +175,17 @@ pub fn panels_menu_entries(entries: &[PanelEntry]) -> Vec<PanelsMenuEntry> {
         .collect()
 }
 
-/// Groups default-open panels by dock, sorted by `default_order`.
-pub fn default_dock_panels(entries: &[PanelEntry], dock: DefaultDock) -> Vec<&'static str> {
+/// The panels of `dock` that start open and their slot heights, sorted by `default_order`.
+pub fn default_dock_panels(entries: &[PanelEntry], dock: DefaultDock) -> Vec<(&'static str, f32)> {
     let mut matched: Vec<&PanelEntry> = entries
         .iter()
-        .filter(|entry| entry.default_open && entry.default_dock == dock)
+        .filter(|entry| entry.default_dock == dock)
         .collect();
     matched.sort_by_key(|entry| entry.default_order);
-    matched.into_iter().map(|entry| entry.panel_name).collect()
+    matched
+        .into_iter()
+        .filter_map(|entry| Some((entry.panel_name, entry.default_height?)))
+        .collect()
 }
 
 /// Validates that all catalogue entries have unique, non-empty `panel_name`s.
@@ -208,7 +212,11 @@ mod tests {
         assert_eq!(PANEL_CATALOGUE.len(), 9);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
-            vec![PROJECTS_PANEL_NAME, AGENTS_PANEL_NAME]
+            vec![
+                (PROJECTS_PANEL_NAME, 251.0),
+                (AGENTS_PANEL_NAME, 222.0),
+                (CRON_PROJECT_PANEL_NAME, 512.0),
+            ]
         );
     }
 
@@ -222,7 +230,7 @@ mod tests {
                 icon: "layers",
                 default_dock: DefaultDock::Right,
                 default_order: 1,
-                default_open: true,
+                default_height: Some(200.0),
             },
         ];
 
@@ -241,7 +249,7 @@ mod tests {
 
         assert_eq!(
             default_dock_panels(TEST_CATALOGUE, DefaultDock::Right),
-            vec!["trm.test_second"]
+            vec![("trm.test_second", 200.0)]
         );
     }
 }

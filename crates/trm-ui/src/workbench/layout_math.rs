@@ -3,7 +3,7 @@
 
 use crate::geometry::Rect;
 
-pub const DEFAULT_LEFT_DOCK_WIDTH: f32 = 220.0;
+pub const DEFAULT_LEFT_DOCK_WIDTH: f32 = 200.0;
 pub const DEFAULT_RIGHT_DOCK_WIDTH: f32 = 340.0;
 pub const DEFAULT_BOTTOM_DOCK_HEIGHT: f32 = 220.0;
 pub const MIN_DOCK_EXTENT: f32 = 140.0;
