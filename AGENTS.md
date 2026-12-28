@@ -73,7 +73,7 @@ Load the `ui-ux` skill before changing anything visible; it has the recipes and 
 1. No AI attribution trailers (`Co-Authored-By`, etc.); use Conventional Commits.
 2. Never bypass git hooks (`--no-verify`), force-push `main`, or stage `.env`, keys, or `.db`/`.sock` artifacts.
 3. Validate filesystem RPC paths strictly against the project root (block `../` traversal and symlink escapes).
-4. Never modify user-global agent config files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`) from `trm` code or tools; keep `trm` agent-config-agnostic (read-only + inline `--settings` / screen heuristics only). Enforced by `.agents/hooks/guard.sh` and `.claude/settings.json`.
+4. Never modify user-global agent config files (`~/.claude/`, `~/.gemini/antigravity-cli/`, `~/.gemini/config/`, `~/.codex/`, `~/.config/opencode/`) from `trm` code or tools; keep `trm` agent-config-agnostic (read-only + inline `--settings` / screen heuristics only). In Claude Code, `.claude/settings.json` denies its edit tools on those paths; nothing else enforces it.
 5. Never add backwards-compatibility layers, legacy fallback parsers, migration banners, deprecated wire variants, or incremental SQLite migrations for old formats/configs/crons/statuses; break cleanly and remove the old mode.
 6. Stop and report before writing code if a task requires: Windows ConPTY for local WSL, duplicating protocol types outside `trm-proto`, coupling `trm-daemon` to UI crates, unbounded PTY buffers, or suppressed clippy lints / skipped tests.
 

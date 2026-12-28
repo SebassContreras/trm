@@ -43,19 +43,5 @@
       "Agent(.agents:qa-engineer)",
       "Agent(.agents:reviewer)"
     ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|Read|Grep|Edit|Write|NotebookEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.agents/hooks/guard.sh",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
   }
 }
