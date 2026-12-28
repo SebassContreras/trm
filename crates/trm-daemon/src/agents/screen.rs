@@ -69,7 +69,7 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     {
         return AgentStatus::Working;
     }
-    if waits_for_subagents(screen) {
+    if waits_for_subagents(screen) || lists_running_subagents(screen) {
         return AgentStatus::WaitingSubagents;
     }
     if has_active_tasks_footer(&bottom) {
@@ -196,6 +196,47 @@ fn waits_for_subagents(screen: &[String]) -> bool {
         })
 }
 
+/// Whether the list that `claude` draws under its input box has a subagent still running.
+///
+/// It is the only sign once Claude goes on after one of them and ends that turn with plain text.
+/// A finished subagent stays in the list while it is open (`●`) and looks like a running one, so
+/// for that row only the keys that stop it count.
+fn lists_running_subagents(screen: &[String]) -> bool {
+    let Some(input_end) = screen.iter().rposition(|line| line.starts_with('─')) else {
+        return false;
+    };
+    screen.iter().skip(input_end + 1).any(|line| {
+        line.contains("esc to stop")
+            || line.contains("to stop all agents")
+            || line
+                .trim_start_matches([' ', '❯'])
+                .strip_prefix("◯ ")
+                .is_some_and(is_running_subagent)
+    })
+}
+
+/// Whether a row such as `Explore  Reading a file  2m 20s · ↓ 153.0k tokens` is of a running
+/// subagent. The others have their state before the time: `stopped · 36s · ↓ 35.1k tokens`.
+fn is_running_subagent(row: &str) -> bool {
+    let before_tokens = row.rsplit_once(['↓', '↑']).map_or(row, |(head, _)| head);
+    let mut words = before_tokens
+        .trim_end_matches([' ', '·'])
+        .split_whitespace()
+        .rev()
+        .peekable();
+    let mut has_time = false;
+    while words.next_if(|word| is_time(word)).is_some() {
+        has_time = true;
+    }
+    has_time && words.next() != Some("·")
+}
+
+/// Whether `word` is part of an elapsed time, such as the `2m` and the `20s` of `2m 20s`.
+fn is_time(word: &str) -> bool {
+    word.strip_suffix(['s', 'm', 'h', 'd'])
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn has_active_tasks_footer(bottom: &[String]) -> bool {
     bottom.iter().take(3).any(|line| {
         let agy_tasks = line.contains("task(s)")
@@ -206,6 +247,8 @@ fn has_active_tasks_footer(bottom: &[String]) -> bool {
                 .any(|(count, word)| {
                     word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
                 });
+        // `/tasks to see subagents` is a hint that stays for a while once they finish.
+        let line = line.replace("/tasks", "");
         let claude_bg_tasks = line.contains("↓ to manage")
             && line.contains('·')
             && (line.contains("shell")
@@ -420,6 +463,61 @@ mod tests {
             state(format!(
                 "● Waiting for 1 background agent to finish\n{input}"
             )),
+            AgentStatus::Idle
+        );
+    }
+
+    #[test]
+    fn waits_for_subagents_while_the_list_under_the_input_has_a_running_one() {
+        // Screens of Claude Code 2.1.358. Claude had gone on after some of its subagents and ended
+        // that turn with plain text, so no line says that it waits.
+        let input = "● Te aviso cuando terminen.\n\n────────\n❯\n────────\n  ⏵⏵ auto mode on";
+        let state = |list: &str| classify(&screen(&format!("{input}{list}")));
+
+        assert_eq!(
+            state(
+                " · ↓ to manage\n\n  ● main\n  ◯ Explore  Leyendo tabla.tsx      2m 20s · ↓ 259.2k tokens\n  ↓ 4 more"
+            ),
+            AgentStatus::WaitingSubagents
+        );
+        // A narrow pane, with the cursor on the row.
+        assert_eq!(
+            state("\n  ● main\n❯ ◯ general-purpose  Sleep 20… 1s · ↑ 34.9k tokens"),
+            AgentStatus::WaitingSubagents
+        );
+        // The user has opened the only one, which stays in the list once it finishes.
+        let open = "\n  ◯ main\n  ● general-purpose  Sleep      20s · ↓ 38.8k tokens";
+        assert_eq!(
+            state(&format!(" · esc to stop · ↓ to manage{open}")),
+            AgentStatus::WaitingSubagents
+        );
+        assert_eq!(
+            state(&format!(" · /tasks to see subagents · ↓ to manage{open}")),
+            AgentStatus::Idle
+        );
+        // One was stopped and the other one goes on.
+        assert_eq!(
+            state(
+                "\n  ● main\n  ◯ Explore  Sleep      stopped · 36s · ↓ 35.1k tokens\n  ◯ Explore  Sleep      36s · ↓ 35.1k tokens"
+            ),
+            AgentStatus::WaitingSubagents
+        );
+        // Stopped subagents stay in the list.
+        assert_eq!(
+            state(
+                " · ↓ to resume subagent\n  ◯ main\n  ● Explore  Sleep      stopped · 36s · ↓ 35.1k tokens\n  ◯ Explore  Sleep      stopped · 36s · ↓ 35.1k tokens"
+            ),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            state(" · esc to interrupt\n  ● main\n  ◯ Explore  Sleep      36s · ↓ 35.1k tokens"),
+            AgentStatus::Working
+        );
+        // The same row in the conversation says nothing about now.
+        assert_eq!(
+            classify(&screen(&format!(
+                "  ◯ Explore  Sleep      36s · ↓ 35.1k tokens\n{input}"
+            ))),
             AgentStatus::Idle
         );
     }
