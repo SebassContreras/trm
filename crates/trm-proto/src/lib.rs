@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1438,6 +1438,8 @@ impl AgentKind {
 pub enum AgentStatus {
     /// Waiting at its prompt for the next instruction.
     Idle,
+    /// Its turn ended, but it goes on by itself when the subagents it started finish.
+    WaitingSubagents,
     Working,
     /// Blocked until the user approves or rejects something.
     WaitingApproval,

@@ -33,6 +33,19 @@ read answer
 echo finished-$answer
 ";
 
+/// Claude Code 2.1.358 while a background subagent runs and after it reports back, drawn without
+/// any hook. Each line it reads moves it to the next screen.
+const SUBAGENT_SCRIPT: &str = "#!/bin/sh
+stty -echo
+draw() { printf '\\033[2J\\033[H● waiting\\n\\n✻ Waiting for 1 background agent to finish\\n\\n%b────────\\n❯\\n────────\\n  ⏵⏵ auto mode on%s\\n' \"$1\" \"$2\"; }
+draw '' ' · ← for agents · ↓ to manage'
+read step
+draw '✻ Hyperspacing… (0s · thinking)\\n' ' · esc to interrupt'
+read step
+draw '● finished\\n\\n' ''
+read step
+";
+
 struct Daemon {
     child: Child,
     socket: PathBuf,
@@ -50,12 +63,16 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_with(AGENT_SCRIPT)
+    }
+
+    fn start_with(script: &str) -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin)?;
         for name in ["claude", "agy"] {
             let path = bin.join(name);
-            fs::write(&path, AGENT_SCRIPT)?;
+            fs::write(&path, script)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
         let socket = dir.path().join("state/daemon.sock");
@@ -233,6 +250,34 @@ fn claude_is_followed_from_working_to_done() -> TestResult {
 #[test]
 fn agy_is_followed_from_working_to_done() -> TestResult {
     follows("agy", AgentKind::Agy)
+}
+
+#[test]
+fn claude_waits_for_its_subagents_until_they_report_back() -> TestResult {
+    let daemon = Daemon::start_with(SUBAGENT_SCRIPT)?;
+    let mut client = daemon.client()?;
+    let session = client.create_session()?;
+
+    client.type_line(session, "claude")?;
+    assert_eq!(
+        client.next_status(session)?,
+        (AgentKind::Claude, AgentStatus::WaitingSubagents)
+    );
+    client.type_line(session, "")?;
+    assert_eq!(
+        client.next_status(session)?,
+        (AgentKind::Claude, AgentStatus::Working)
+    );
+    // The line about the wait is still on the screen.
+    client.type_line(session, "")?;
+    let last = client.wait_for(|m| match m {
+        ServerMessage::AgentStatus {
+            session: s, status, ..
+        } if *s == session => Some(*status),
+        _ => None,
+    })?;
+    assert_eq!(last, AgentStatus::Idle);
+    Ok(())
 }
 
 #[test]

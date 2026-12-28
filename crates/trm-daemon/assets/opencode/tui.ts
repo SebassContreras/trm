@@ -50,16 +50,21 @@ export default {
         const err = session.error?.(s) ?? session.get?.(s)?.error
         return err ? rateLimitRe.test(typeof err === "string" ? err : JSON.stringify(err)) : false
       })
-      const running = statuses.some(
-        (st) => st === "running" || (st && typeof st === "object" && st.type === "busy"),
-      )
+      const running = family.filter((_, i) => {
+        const st = statuses[i]
+        return st === "running" || (st && typeof st === "object" && st.type === "busy")
+      })
+      // A parent that runs a subagent in the foreground is busy itself.
+      const parentRunning = running.some((s) => !session.get(s)?.parentID)
       const status = waiting
         ? "waiting_approval"
         : rateLimited
           ? "rate_limited"
-          : running
+          : parentRunning
             ? "working"
-            : "idle"
+            : running.length
+              ? "waiting_subagents"
+              : "idle"
       if (status !== sentStatus) {
         sentStatus = status
         report(["hook", `opencode:${status}`])

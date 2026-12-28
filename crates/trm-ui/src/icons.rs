@@ -18,7 +18,16 @@ use crate::theme;
 
 icon_assets!(
     ExtraIcons,
-    [Circle, CircleDot, FileSymlink, Pencil, Plug, Trash, Unplug]
+    [
+        Circle,
+        CircleDot,
+        FileSymlink,
+        Hourglass,
+        Pencil,
+        Plug,
+        Trash,
+        Unplug
+    ]
 );
 
 /// The logo of an agent, in its own color. The files are the official ones, unchanged: "Claude

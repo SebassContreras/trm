@@ -29,6 +29,7 @@ pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, Agent
             Some((AgentKind::Claude, status))
         }
         "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
+        "agy:waiting_subagents" => Some((AgentKind::Agy, AgentStatus::WaitingSubagents)),
         "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
         "agy:rate_limited" => Some((AgentKind::Agy, AgentStatus::RateLimited)),
         "agy:error" => {
@@ -41,6 +42,7 @@ pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, Agent
         }
         "agy:idle" => Some((AgentKind::Agy, AgentStatus::Idle)),
         "opencode:working" => Some((AgentKind::Opencode, AgentStatus::Working)),
+        "opencode:waiting_subagents" => Some((AgentKind::Opencode, AgentStatus::WaitingSubagents)),
         "opencode:waiting_approval" => Some((AgentKind::Opencode, AgentStatus::WaitingApproval)),
         "opencode:rate_limited" => Some((AgentKind::Opencode, AgentStatus::RateLimited)),
         "opencode:idle" => Some((AgentKind::Opencode, AgentStatus::Idle)),
@@ -79,6 +81,16 @@ impl Tracker {
         error: Option<&str>,
     ) -> Option<(AgentKind, AgentStatus)> {
         let (kind, status) = hook_status(event, error)?;
+        // Claude's own turn resumes with `UserPromptSubmit`, so until then a finished tool is one
+        // of a subagent.
+        if self.current == Some((AgentKind::Claude, AgentStatus::WaitingSubagents))
+            && matches!(
+                event,
+                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
+            )
+        {
+            return None;
+        }
         let prev_hook = self.hook;
         let next_hook = HookState {
             kind,
@@ -150,6 +162,14 @@ impl Tracker {
             return self.transition((AgentKind::Claude, AgentStatus::WaitingApproval));
         }
 
+        // `Stop` also fires when the turn ends with subagents still running; only the screen says so.
+        if screen_status == AgentStatus::WaitingSubagents
+            && hook.status != AgentStatus::WaitingApproval
+        {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::WaitingSubagents));
+        }
+
         // After `StopFailure` without a structured error payload, a strict rate-limit banner
         // on screen may still promote immediately. Normal `Stop` turns never promote from text.
         if hook.after_stop_failure && screen_status == AgentStatus::RateLimited {
@@ -210,12 +230,15 @@ impl Tracker {
             return self.transition((AgentKind::Agy, AgentStatus::RateLimited));
         }
 
-        // Authoritative `Working` (including background commands with `task_count > 0` or
-        // running subagents, where no spinner is shown on screen) must never be downgraded
-        // to `Idle` by screen polling.
-        if hook_status == AgentStatus::Working {
+        // Authoritative `Working` (including background commands with `task_count > 0`) and
+        // `WaitingSubagents` show no spinner on screen, so screen polling must never downgrade
+        // them to `Idle`.
+        if matches!(
+            hook_status,
+            AgentStatus::Working | AgentStatus::WaitingSubagents
+        ) {
             self.contradicted_since = None;
-            return self.transition((AgentKind::Agy, AgentStatus::Working));
+            return self.transition((AgentKind::Agy, hook_status));
         }
 
         // Hook says `Idle`. If screen shows `Working` continuously for `HOOK_STALE_CORRECTION`
@@ -331,6 +354,51 @@ mod tests {
             tracker.apply_hook("StopFailure", None),
             Some((AgentKind::Claude, AgentStatus::Idle))
         );
+    }
+
+    #[test]
+    fn waiting_for_subagents_lasts_until_the_agent_goes_on() {
+        let claude = |status| Some((AgentKind::Claude, status));
+        let mut tracker = Tracker::default();
+        tracker.apply_hook("UserPromptSubmit", None);
+        assert_eq!(tracker.apply_hook("Stop", None), claude(AgentStatus::Idle));
+        assert_eq!(
+            tracker.observe(claude(AgentStatus::WaitingSubagents)),
+            claude(AgentStatus::WaitingSubagents)
+        );
+        // The tools of the subagent do not make its parent look busy.
+        assert_eq!(tracker.apply_hook("PostToolUse", None), None);
+        assert_eq!(tracker.observe(claude(AgentStatus::WaitingSubagents)), None);
+        // Its permission prompts do need the user.
+        assert_eq!(
+            tracker.apply_hook("PermissionRequest", None),
+            claude(AgentStatus::WaitingApproval)
+        );
+        assert_eq!(
+            tracker.apply_hook("PostToolUse", None),
+            claude(AgentStatus::Working)
+        );
+        assert_eq!(
+            tracker.observe(claude(AgentStatus::WaitingSubagents)),
+            claude(AgentStatus::WaitingSubagents)
+        );
+        assert_eq!(
+            tracker.apply_hook("UserPromptSubmit", None),
+            claude(AgentStatus::Working)
+        );
+        assert_eq!(tracker.apply_hook("Stop", None), claude(AgentStatus::Idle));
+
+        // The others report it themselves, and their idle screen does not overrule it.
+        for (kind, event) in [
+            (AgentKind::Agy, "agy:waiting_subagents"),
+            (AgentKind::Opencode, "opencode:waiting_subagents"),
+        ] {
+            let mut tracker = Tracker::default();
+            let waiting = Some((kind, AgentStatus::WaitingSubagents));
+            assert_eq!(tracker.apply_hook(event, None), waiting);
+            assert_eq!(tracker.observe(Some((kind, AgentStatus::Idle))), None);
+            assert_eq!(tracker.current(), waiting);
+        }
     }
 
     #[test]

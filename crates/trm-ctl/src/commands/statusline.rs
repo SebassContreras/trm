@@ -105,10 +105,6 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<Str
         _ => {}
     }
 
-    let has_running_tasks = value
-        .get("task_count")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n > 0);
     let has_running_subagents = value
         .get("subagents")
         .and_then(Value::as_array)
@@ -119,11 +115,18 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<Str
                     .is_some_and(|st| st.eq_ignore_ascii_case("running"))
             })
         });
+    if has_running_subagents {
+        return Some(("agy:waiting_subagents", None));
+    }
+    let has_running_tasks = value
+        .get("task_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
     let has_pending_input = value
         .get("pending_input_count")
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0);
-    if has_running_tasks || has_running_subagents || has_pending_input {
+    if has_running_tasks || has_pending_input {
         return Some(("agy:working", None));
     }
 
@@ -446,7 +449,7 @@ mod tests {
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"running"}]}"#
             ),
-            Some(("agy:working", None))
+            Some(("agy:waiting_subagents", None))
         );
         assert_eq!(
             parse_agy_hook_event(

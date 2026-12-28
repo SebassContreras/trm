@@ -351,10 +351,11 @@ pub struct Model {
 }
 
 /// Every agent state, the one that needs the user most first.
-const BY_URGENCY: [AgentStatus; 5] = [
+const BY_URGENCY: [AgentStatus; 6] = [
     AgentStatus::WaitingApproval,
     AgentStatus::RateLimited,
     AgentStatus::Working,
+    AgentStatus::WaitingSubagents,
     AgentStatus::Done,
     AgentStatus::Idle,
 ];

@@ -66,8 +66,13 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     if working_text.contains("esc to interrupt")
         || working_text.contains("esc to cancel")
         || spinner_active
-        || has_active_tasks_footer(&bottom)
     {
+        return AgentStatus::Working;
+    }
+    if waits_for_subagents(screen) {
+        return AgentStatus::WaitingSubagents;
+    }
+    if has_active_tasks_footer(&bottom) {
         return AgentStatus::Working;
     }
     if is_rate_limited_screen(&raw_bottom) {
@@ -166,6 +171,29 @@ fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> boo
             || (l.contains("other") && l.contains("type"))
     });
     has_numbered_cursor && has_nav_or_cancel
+}
+
+/// Whether `claude` ended its turn on `✻ Waiting for 1 background agent to finish`.
+///
+/// That line stays in the transcript once the subagents end, so it only counts as the last one
+/// above the input box, not counting the indented tips under it.
+fn waits_for_subagents(screen: &[String]) -> bool {
+    let mut above_input = screen
+        .iter()
+        .rev()
+        .skip_while(|line| !line.starts_with('─'))
+        .skip(1)
+        .skip_while(|line| !line.starts_with('─'))
+        .skip(1);
+    above_input
+        .find(|line| !line.trim().is_empty() && !line.starts_with(' '))
+        .and_then(|line| line.split_once(' '))
+        .is_some_and(|(glyph, text)| {
+            matches!(glyph, "·" | "✢" | "✳" | "✶" | "✻" | "✽" | "*")
+                && text.starts_with("Waiting for ")
+                && text.contains("background agent")
+                && text.trim_end().ends_with("to finish")
+        })
 }
 
 fn has_active_tasks_footer(bottom: &[String]) -> bool {
@@ -341,6 +369,58 @@ mod tests {
                 "⣷ Running command... 4s\n└ Tip: Press ctrl+o to expand.\n────────\n> line 1\n  line 2\n  line 3\n  line 4\n  line 5\n  line 6\n────────\n? for shortcuts   accept-edits · Gemini Neon · high"
             )),
             AgentStatus::Working
+        );
+    }
+
+    #[test]
+    fn waits_for_subagents_only_while_the_line_is_the_last_one() {
+        // Screens of Claude Code 2.1.358.
+        let waiting = "● waiting\n\n✻ Waiting for 1 background agent to finish\n\n";
+        let input = "────────\n❯\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)";
+        let agents = " · ← for agents · ↓ to manage\n  ● main\n  ◯ general-purpose  Run sleep 6";
+        let state = |text: String| classify(&screen(&text));
+
+        assert_eq!(
+            state(format!("{waiting}{input}{agents}")),
+            AgentStatus::WaitingSubagents
+        );
+        assert_eq!(
+            state(format!(
+                "✻ Waiting for 2 background agents to finish\n  ⎿  Tip: Use /feedback\n{input}{agents}"
+            )),
+            AgentStatus::WaitingSubagents
+        );
+        // A footer that counts the agents does not hide the wait.
+        assert_eq!(
+            state(format!("{waiting}{input} · 1 local agent · ↓ to manage")),
+            AgentStatus::WaitingSubagents
+        );
+        // The subagent reported back and Claude goes on.
+        assert_eq!(
+            state(format!(
+                "{waiting}✻ Hyperspacing… (0s · thinking)\n{input} · esc to interrupt"
+            )),
+            AgentStatus::Working
+        );
+        // The turn is over; the old line is still on the screen.
+        assert_eq!(
+            state(format!(
+                "{waiting}● finished\n\n● Agent \"Run sleep 6 and reply\" finished · 8s\n\n{input}"
+            )),
+            AgentStatus::Idle
+        );
+        // A subagent asks for permission.
+        assert_eq!(
+            state(format!(
+                "{waiting}────────\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+            )),
+            AgentStatus::WaitingApproval
+        );
+        assert_eq!(
+            state(format!(
+                "● Waiting for 1 background agent to finish\n{input}"
+            )),
+            AgentStatus::Idle
         );
     }
 
