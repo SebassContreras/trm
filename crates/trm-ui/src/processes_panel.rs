@@ -237,7 +237,7 @@ pub fn bulk_confirm_message(selected: &HashSet<Target>, rows: &[ProcessRow]) -> 
 pub fn agent_label((kind, status): (AgentKind, AgentStatus)) -> String {
     let state = match status {
         AgentStatus::Idle => "idle",
-        AgentStatus::WaitingSubagents => "waiting for subagents",
+        AgentStatus::WaitingSubagents => "subagent",
         AgentStatus::Working => "working",
         AgentStatus::WaitingApproval => "waiting",
         AgentStatus::RateLimited => "rate limited",

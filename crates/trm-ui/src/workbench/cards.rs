@@ -20,7 +20,7 @@ pub fn status_label(status: AgentStatus) -> &'static str {
         AgentStatus::WaitingApproval => "Waiting approval",
         AgentStatus::RateLimited => "Rate limited",
         AgentStatus::Working => "Working",
-        AgentStatus::WaitingSubagents => "Waiting for subagents",
+        AgentStatus::WaitingSubagents => "Subagent",
         AgentStatus::Done => "Done",
         AgentStatus::Idle => "Idle",
     }
