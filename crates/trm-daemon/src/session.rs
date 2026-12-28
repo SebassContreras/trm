@@ -239,6 +239,8 @@ pub struct Session {
     pane_git: Mutex<Option<PaneGitInfo>>,
     /// Last validated agent conversation/session ID persisted to SQLite for this pane.
     agent_session_id: Mutex<Option<String>>,
+    /// True once the agent itself has reported its conversation ID, which then beats the disk.
+    agent_session_reported: AtomicBool,
     /// True when this process was launched by `ensure_running` with a persisted resume flag,
     /// so a fast non-zero exit falls back to a fresh conversation instead of deleting the pane.
     resumed_agent: bool,
@@ -506,6 +508,19 @@ impl Session {
                 Self::broadcast(&mut lock(&self.subscribers), &message);
             }
         }
+    }
+
+    /// The conversation Claude has open according to its own files, for when its hooks never run
+    /// because a managed policy blocks them (`allowManagedHooksOnly`).
+    fn unreported_claude_session(&self) -> Option<String> {
+        if self.launched_at.is_none() || self.agent_session_reported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (AgentKind::Claude, pid, _) = self.foreground_agent()? else {
+            return None;
+        };
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        agents::read_claude_live_session_id(&home, pid)
     }
 
     /// The agent owning the PTY's foreground process group, along with its PID and raw cmdline.
@@ -778,15 +793,30 @@ impl Sessions {
     }
 
     /// Persists a validated agent conversation ID to SQLite before updating the in-memory
-    /// cache, so transient DB errors retry on the next report or poll.
-    fn persist_agent_session_id(&self, id: SessionId, session: &Session, new_id: String) {
+    /// cache, so transient DB errors retry on the next report or poll. Once the agent has
+    /// `reported` one itself, an ID read from disk no longer replaces it.
+    fn persist_agent_session_id(
+        &self,
+        id: SessionId,
+        session: &Session,
+        new_id: String,
+        reported: bool,
+    ) {
         if !trm_proto::is_valid_agent_session_id(&new_id) {
             return;
         }
-        let needs_save = lock(&session.agent_session_id).as_deref() != Some(new_id.as_str());
-        if needs_save {
+        // Held to the end, so that a report cannot land between the check and the write.
+        let mut saved = lock(&session.agent_session_id);
+        if reported {
+            session
+                .agent_session_reported
+                .store(true, Ordering::Relaxed);
+        } else if session.agent_session_reported.load(Ordering::Relaxed) {
+            return;
+        }
+        if saved.as_deref() != Some(new_id.as_str()) {
             match self.store.set_pane_agent_session_id(id, Some(&new_id)) {
-                Ok(()) => *lock(&session.agent_session_id) = Some(new_id),
+                Ok(()) => *saved = Some(new_id),
                 Err(e) => eprintln!(
                     "trm-daemon: failed to persist agent session id for pane {}: {e}",
                     id.0
@@ -804,7 +834,7 @@ impl Sessions {
     ) -> Result<(), ProtocolError> {
         let session = self.get(id)?;
         session.check_token(token)?;
-        self.persist_agent_session_id(id, &session, session_id);
+        self.persist_agent_session_id(id, &session, session_id, true);
         Ok(())
     }
 
@@ -1418,6 +1448,7 @@ impl Sessions {
             status_line_cache: Mutex::new(agents::NativeMetaCache::default()),
             pane_git: Mutex::new(None),
             agent_session_id: Mutex::new(record.agent_session_id.clone()),
+            agent_session_reported: AtomicBool::new(false),
             resumed_agent,
             subscribers: Mutex::new(
                 subscriber
@@ -1664,6 +1695,14 @@ impl Pump {
 
     fn refresh_agent(&self) {
         self.session.refresh_agent();
+        if let Some(session_id) = self.session.unreported_claude_session() {
+            self.sessions.persist_agent_session_id(
+                self.session.id,
+                &self.session,
+                session_id,
+                false,
+            );
+        }
     }
 
     fn run(mut self) {

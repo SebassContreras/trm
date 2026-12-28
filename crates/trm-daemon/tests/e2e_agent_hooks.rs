@@ -880,7 +880,7 @@ time.sleep(60)
 }
 
 #[test]
-fn claude_session_start_hook_ignores_stale_disk_pid_and_statusline() -> TestResult {
+fn claude_session_start_hook_beats_the_disk_and_the_statusline() -> TestResult {
     let dir = tempfile::tempdir()?;
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir)?;
@@ -909,7 +909,8 @@ else:
     sess_dir = os.path.join(home, ".claude", "sessions")
     os.makedirs(sess_dir, exist_ok=True)
     with open(os.path.join(sess_dir, f"{pid}.json"), "w") as f:
-        json.dump({"pid": pid, "sessionId": outer_sid, "cwd": cwd}, f)
+        start = open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19]
+        json.dump({"pid": pid, "sessionId": outer_sid, "cwd": cwd, "procStart": start}, f)
 
     encoded = "".join(c if (c.is_ascii_alphanumeric() if hasattr(c, "is_ascii_alphanumeric") else (c.isalnum() and ord(c) < 128)) else "-" for c in cwd)
     proj_dir = os.path.join(home, ".claude", "projects", encoded)
@@ -996,6 +997,84 @@ time.sleep(60)
             .then_some(()))
     })?;
     Ok(())
+}
+
+/// `allowManagedHooksOnly` in Claude's managed settings turns off the hooks and the status line
+/// that trm injects, so the conversation comes from Claude's own files, also after a `/clear`.
+#[test]
+fn claude_resumes_after_a_restart_when_a_policy_blocks_its_hooks() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    write_executable(
+        &bin_dir.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, os, re, sys
+
+args = sys.argv[1:]
+if "--resume" in args:
+    print("RESUMED=" + args[args.index("--resume") + 1], flush=True)
+else:
+    print("FRESH", flush=True)
+
+claude = os.path.join(os.environ["HOME"], ".claude")
+project = os.path.join(claude, "projects", re.sub("[^A-Za-z0-9-]", "-", os.getcwd()))
+os.makedirs(os.path.join(claude, "sessions"), exist_ok=True)
+os.makedirs(project, exist_ok=True)
+start = open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19]
+for session in sys.stdin:
+    session = session.strip()
+    open(os.path.join(project, session + ".jsonl"), "w").close()
+    with open(os.path.join(claude, "sessions", f"{os.getpid()}.json"), "w") as f:
+        json.dump({"sessionId": session, "cwd": os.getcwd(), "procStart": start}, f)
+"#,
+    )?;
+
+    let mut daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let project = client.create_project("proj", &root)?;
+    let tab = client.create_tab(project, "claude")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: Some("claude".to_owned()),
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["claude".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane.id,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    for session in ["disk-sess-1", "disk-sess-2"] {
+        write_frame(
+            &mut client.stream,
+            &ClientMessage::PtyInput {
+                session: pane,
+                data: format!("{session}\n").into_bytes(),
+            },
+        )?;
+        daemon.wait_for_saved_session(pane, session)?;
+    }
+
+    drop(client);
+    daemon.restart(&bin_dir)?;
+
+    let mut client = daemon.client()?;
+    match client.call(&ClientMessage::Attach { session: pane })? {
+        ServerMessage::Attached { session } if session == pane => {}
+        other => return Err(format!("expected Attached, got {other:?}").into()),
+    }
+    eventually("claude resumed the conversation found on disk", || {
+        let lines = client.read_screen(pane)?;
+        Ok(lines
+            .iter()
+            .any(|l| l.contains("RESUMED=disk-sess-2"))
+            .then_some(()))
+    })
 }
 
 /// Claude's `statusLine` JSON has no permission mode, so the pane follows the footer, and the

@@ -189,6 +189,26 @@ pub fn read_settings_effort(home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The conversation the live Claude process `pid` has open, from `~/.claude/sessions/{pid}.json`.
+///
+/// `None` until its transcript exists, because `--resume` fails without one, and when the file is
+/// a leftover of an earlier process that had the same pid.
+pub fn read_live_session_id(home: &Path, pid: i32) -> Option<String> {
+    let session = read_session_file(home, pid)?;
+    (session.proc_start? == proc_start(pid)?
+        && trm_proto::is_valid_agent_session_id(&session.id)
+        && session.transcript.is_file())
+    .then_some(session.id)
+}
+
+/// Start time of a process in clock ticks since boot, as `/proc/<pid>/stat` prints it.
+fn proc_start(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name, in parentheses, may contain spaces. The start time is the 20th field after it.
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(19).map(str::to_owned)
+}
+
 pub(crate) fn read_native_meta(
     home: Option<&Path>,
     pid: i32,
@@ -359,7 +379,14 @@ fn encode_project_dir(cwd: &str) -> String {
         .collect()
 }
 
-fn session_jsonl_path(home: &Path, pid: i32) -> Option<(String, PathBuf)> {
+/// What Claude writes about a running process in `~/.claude/sessions/{pid}.json`.
+struct SessionFile {
+    id: String,
+    proc_start: Option<String>,
+    transcript: PathBuf,
+}
+
+fn read_session_file(home: &Path, pid: i32) -> Option<SessionFile> {
     let session_file = home.join(format!(".claude/sessions/{pid}.json"));
     let raw = std::fs::read_to_string(&session_file).ok()?;
     let session_val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -369,11 +396,18 @@ fn session_jsonl_path(home: &Path, pid: i32) -> Option<(String, PathBuf)> {
         return None;
     }
     let encoded = encode_project_dir(cwd);
-    let jsonl_path = home
+    let transcript = home
         .join(".claude/projects")
         .join(encoded)
         .join(format!("{session_id}.jsonl"));
-    Some((session_id.to_owned(), jsonl_path))
+    Some(SessionFile {
+        id: session_id.to_owned(),
+        proc_start: session_val
+            .get("procStart")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        transcript,
+    })
 }
 
 fn read_session_jsonl(
@@ -381,7 +415,7 @@ fn read_session_jsonl(
     pid: i32,
     cache: &mut NativeMetaCache,
 ) -> Option<(Option<String>, Option<String>)> {
-    let (_, jsonl_path) = session_jsonl_path(home, pid)?;
+    let jsonl_path = read_session_file(home, pid)?.transcript;
     let meta = std::fs::metadata(&jsonl_path).ok()?;
     let len = meta.len();
     let modified = meta.modified().ok();
@@ -556,6 +590,36 @@ mod tests {
         );
         assert_eq!(mode("⏺ The footer shows ⏵⏵ auto mode on\n❯"), None);
         assert_eq!(mode("⏺ Turn plan mode on first\n❯"), None);
+    }
+
+    #[test]
+    fn live_session_id_needs_its_transcript_and_the_same_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let pid = i32::try_from(std::process::id())?;
+        let start = proc_start(pid).ok_or("own start time")?;
+        let sessions_dir = home.path().join(".claude/sessions");
+        std::fs::create_dir_all(&sessions_dir)?;
+        let write = |start: &str| {
+            std::fs::write(
+                sessions_dir.join(format!("{pid}.json")),
+                format!(r#"{{"sessionId":"sess-1","cwd":"/work/app","procStart":"{start}"}}"#),
+            )
+        };
+        write(&start)?;
+        assert_eq!(read_live_session_id(home.path(), pid), None);
+
+        let project = home.path().join(".claude/projects/-work-app");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("sess-1.jsonl"), "{}")?;
+        assert_eq!(
+            read_live_session_id(home.path(), pid).as_deref(),
+            Some("sess-1")
+        );
+
+        write("1")?;
+        assert_eq!(read_live_session_id(home.path(), pid), None);
+        Ok(())
     }
 
     #[test]
