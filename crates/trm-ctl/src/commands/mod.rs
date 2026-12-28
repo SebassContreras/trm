@@ -52,21 +52,23 @@ impl Command {
                 } else {
                     report::HookPayload::default()
                 };
-                if let Some(session_id) = payload.session_id {
-                    report::send(socket.clone(), |session, token| {
-                        ClientMessage::AgentSession {
-                            session,
-                            token,
-                            session_id,
-                        }
-                    });
-                }
-                report::send(socket, |session, token| ClientMessage::AgentHook {
-                    session,
-                    token,
-                    event,
-                    permission_mode: payload.permission_mode,
-                    error: payload.error,
+                report::send(socket, |session, token| {
+                    let conversation =
+                        payload
+                            .session_id
+                            .map(|session_id| ClientMessage::AgentSession {
+                                session,
+                                token: token.to_owned(),
+                                session_id,
+                            });
+                    let hook = ClientMessage::AgentHook {
+                        session,
+                        token: token.to_owned(),
+                        event,
+                        permission_mode: payload.permission_mode,
+                        error: payload.error,
+                    };
+                    conversation.into_iter().chain([hook]).collect()
                 });
                 Ok(())
             }

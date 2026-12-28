@@ -11,7 +11,7 @@ use std::{
 use clap::Args;
 use serde_json::Value;
 use trm_proto::{
-    AgentKind, AgentStatusLine, ClientMessage, UsageGroup, UsageWindow, UsageWindowKind,
+    AgentKind, AgentStatusLine, ClientMessage, SessionId, UsageGroup, UsageWindow, UsageWindowKind,
     agent::{normalize_effort, strip_effort_suffix},
     is_valid_agent_session_id,
 };
@@ -36,12 +36,29 @@ pub fn run(socket: Option<PathBuf>, args: Statusline) {
     let input = String::from_utf8_lossy(&raw);
     let value: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
+    report::send(socket, |session, token| {
+        messages(kind, &value, session, token)
+    });
+
+    if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        run_wrapped(cmd, &raw);
+    }
+}
+
+/// What the status-line JSON of an agent tells the daemon.
+fn messages(
+    kind: Option<AgentKind>,
+    value: &Value,
+    session: SessionId,
+    token: &str,
+) -> Vec<ClientMessage> {
+    let mut messages = Vec::new();
     if kind == Some(AgentKind::Agy)
-        && let Some((event, error)) = parse_agy_hook_event_value(&value)
+        && let Some((event, error)) = parse_agy_hook_event_value(value)
     {
-        report::send(socket.clone(), |session, token| ClientMessage::AgentHook {
+        messages.push(ClientMessage::AgentHook {
             session,
-            token,
+            token: token.to_owned(),
             event: event.to_owned(),
             permission_mode: None,
             error,
@@ -51,35 +68,30 @@ pub fn run(socket: Option<PathBuf>, args: Statusline) {
     // Claude reports its active session ID through lifecycle hooks (`trm hook`), keeping
     // `statusline` strictly for UI card telemetry; `agy` and `opencode` share this adapter.
     if kind != Some(AgentKind::Claude)
-        && let Some(session_id) = parse_session_id_value(&value)
+        && let Some(session_id) = parse_session_id_value(value)
     {
-        report::send(socket.clone(), |session, token| {
-            ClientMessage::AgentSession {
-                session,
-                token,
-                session_id,
-            }
+        messages.push(ClientMessage::AgentSession {
+            session,
+            token: token.to_owned(),
+            session_id,
         });
     }
 
-    let info = parse_status_line_value(&value);
+    let status_line = parse_status_line_value(value);
     let usage = match kind {
-        Some(AgentKind::Agy) => parse_agy_quota(&value),
+        Some(AgentKind::Agy) => parse_agy_quota(value),
         _ => Vec::new(),
     };
-    if info.is_some() || !usage.is_empty() {
-        report::send(socket, |session, token| ClientMessage::AgentStatusLine {
+    if status_line.is_some() || !usage.is_empty() {
+        messages.push(ClientMessage::AgentStatusLine {
             session,
-            token,
+            token: token.to_owned(),
             agent: kind,
-            status_line: info,
+            status_line,
             usage,
         });
     }
-
-    if let Some(cmd) = wrap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        run_wrapped(cmd, &raw);
-    }
+    messages
 }
 
 /// Derives a lifecycle hook event (and optional error detail) for `agy` from the JSON state

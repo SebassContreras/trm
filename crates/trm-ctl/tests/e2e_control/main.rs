@@ -3,3 +3,4 @@
 mod fixture;
 mod manage;
 mod panes;
+mod report;

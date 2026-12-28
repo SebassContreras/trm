@@ -82,9 +82,10 @@ fn extract_error(payload: &Value) -> Option<String> {
     None
 }
 
-/// Sends what `build` makes of the pane's id and token. The agent waits for this command, so it
-/// takes 800 ms at most and never fails; outside a trm pane it does nothing.
-pub fn send(socket: Option<PathBuf>, build: impl FnOnce(SessionId, String) -> ClientMessage) {
+/// Sends the messages that `build` makes of the pane's id and token, and waits until the daemon has
+/// processed them, so that a conversation id is saved before the agent goes on. The agent waits for
+/// this, so it takes 800 ms at most and never fails; outside a trm pane it does nothing.
+pub fn send(socket: Option<PathBuf>, build: impl FnOnce(SessionId, &str) -> Vec<ClientMessage>) {
     let Some(pane_id) = std::env::var("TRM_PANE_ID")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -100,11 +101,17 @@ pub fn send(socket: Option<PathBuf>, build: impl FnOnce(SessionId, String) -> Cl
     let Ok(socket) = socket_path(socket) else {
         return;
     };
-    let message = build(SessionId(pane_id), token);
+    let messages = build(SessionId(pane_id), &token);
+    if messages.is_empty() {
+        return;
+    }
     let (done_tx, done_rx) = sync_channel(1);
     thread::spawn(move || {
         if let Ok(mut conn) = Conn::open(&socket) {
-            let _ = conn.send(&message);
+            let _ = messages
+                .iter()
+                .try_for_each(|message| conn.send(message))
+                .and_then(|()| conn.flush());
         }
         let _ = done_tx.send(());
     });
