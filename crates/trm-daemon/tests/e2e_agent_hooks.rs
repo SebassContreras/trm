@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, Placement, ProjectId, ProtocolError,
@@ -62,7 +62,7 @@ impl Daemon {
         Ok(daemon)
     }
 
-    fn restart(&mut self, bin_dir: &Path) -> TestResult {
+    fn restart(&mut self) -> TestResult {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.socket);
@@ -73,7 +73,6 @@ impl Daemon {
             .env("SHELL", "/bin/bash")
             .stdin(Stdio::null())
             .spawn()?;
-        let _ = bin_dir;
         eventually("the restarted daemon socket", || {
             Ok(UnixStream::connect(&self.socket).ok())
         })?;
@@ -81,9 +80,12 @@ impl Daemon {
     }
 
     /// Waits until the daemon has saved the agent session of a pane. `trm hook` and
-    /// `trm statusline` do not wait for that, so killing the daemon before would lose it.
+    /// `trm statusline` wait for that 800 ms at most, which a busy machine can exceed.
     fn wait_for_saved_session(&self, pane: SessionId, agent_session: &str) -> TestResult {
-        let db = Connection::open(self.socket.with_file_name("workspace.db"))?;
+        let db = Connection::open_with_flags(
+            self.socket.with_file_name("workspace.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         let id = i64::try_from(pane.0)?;
         eventually(&format!("{agent_session} to be saved"), || {
             let saved: Option<String> = db.query_row(
@@ -98,7 +100,10 @@ impl Daemon {
     fn client(&self) -> Result<Client, Box<dyn Error>> {
         let stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
-        let mut client = Client { stream };
+        let mut client = Client {
+            stream,
+            models: Vec::new(),
+        };
         match client.call(&ClientMessage::Hello {
             version: PROTOCOL_VERSION,
         })? {
@@ -110,6 +115,8 @@ impl Daemon {
 
 struct Client {
     stream: UnixStream,
+    /// Models of the status lines that arrived between a request and its answer.
+    models: Vec<(SessionId, Option<String>)>,
 }
 
 impl Client {
@@ -123,8 +130,11 @@ impl Client {
                 ServerMessage::PtyOutput { .. }
                 | ServerMessage::Snapshot { .. }
                 | ServerMessage::AgentStatus { .. }
-                | ServerMessage::AgentStatusLineChanged { .. }
                 | ServerMessage::SessionExited { .. } => continue,
+                ServerMessage::AgentStatusLineChanged {
+                    session,
+                    status_line,
+                } => self.models.push((session, status_line.model)),
                 other => return Ok(other),
             }
         }
@@ -736,7 +746,7 @@ time.sleep(60)
         daemon.wait_for_saved_session(pane, agent_session)?;
     }
     drop(client);
-    daemon.restart(&bin_dir)?;
+    daemon.restart()?;
 
     let mut client = daemon.client()?;
     for pane in [p_claude, p_agy, p_opencode] {
@@ -827,7 +837,7 @@ time.sleep(60)
     daemon.wait_for_saved_session(pane, "deleted-sess")?;
 
     drop(client);
-    daemon.restart(&bin_dir)?;
+    daemon.restart()?;
 
     let mut client = daemon.client()?;
     match client.call(&ClientMessage::Attach { session: pane })? {
@@ -857,7 +867,7 @@ time.sleep(60)
 
     // A second restart must NOT retry the cleared `deleted-sess` id.
     drop(client);
-    daemon.restart(&bin_dir)?;
+    daemon.restart()?;
     let mut client = daemon.client()?;
     match client.call(&ClientMessage::Attach { session: pane })? {
         ServerMessage::Attached { session } if session == pane => {}
@@ -929,7 +939,7 @@ else:
     subprocess.run(
         sl_cmd,
         shell=True,
-        input=json.dumps({"session_id": "statusline-should-not-win", "model": {"display_name": "Opus 4.6"}}).encode(),
+        input=json.dumps({"session_id": "statusline-should-not-win", "model": {"display_name": "From statusline"}}).encode(),
         check=True,
     )
     print("CLAUDE_HOOK_WRITTEN", flush=True)
@@ -956,33 +966,16 @@ time.sleep(60)
         other => return Err(format!("expected PaneCreated, got {other:?}").into()),
     };
 
-    let mut saw_status_line = false;
-    let mut saw_written = false;
-    eventually("claude reported session via hook and statusline", || {
-        let lines = client.read_screen(pane)?;
-        if lines.iter().any(|l| l.contains("CLAUDE_HOOK_WRITTEN")) {
-            saw_written = true;
-        }
-        Ok(saw_written.then_some(()))
+    // Claude runs the status line after the hook, so once it is here both have reported.
+    let reported = (pane, Some("From statusline".to_owned()));
+    eventually("the status line of claude", || {
+        client.read_screen(pane)?;
+        Ok(client.models.contains(&reported).then_some(()))
     })?;
-    // The daemon may already have emitted `AgentStatusLineChanged` while `read_screen` drained
-    // frames above; read any pending status-line event without failing on timeout if seen.
-    let deadline = Instant::now() + std::time::Duration::from_millis(500);
-    while !saw_status_line && Instant::now() < deadline {
-        match read_frame::<ServerMessage, _>(&mut client.stream) {
-            Ok(Some(ServerMessage::AgentStatusLineChanged { session, .. }))
-                if session == pane =>
-            {
-                saw_status_line = true;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
     daemon.wait_for_saved_session(pane, "hook-real-sess-42")?;
 
     drop(client);
-    daemon.restart(&bin_dir)?;
+    daemon.restart()?;
 
     let mut client = daemon.client()?;
     match client.call(&ClientMessage::Attach { session: pane })? {
@@ -1061,7 +1054,7 @@ for session in sys.stdin:
     }
 
     drop(client);
-    daemon.restart(&bin_dir)?;
+    daemon.restart()?;
 
     let mut client = daemon.client()?;
     match client.call(&ClientMessage::Attach { session: pane })? {
