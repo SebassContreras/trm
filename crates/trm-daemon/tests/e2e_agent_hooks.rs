@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rusqlite::Connection;
 use tempfile::TempDir;
 use trm_proto::{
     AgentKind, AgentStatus, ClientMessage, PROTOCOL_VERSION, Placement, ProjectId, ProtocolError,
@@ -77,6 +78,21 @@ impl Daemon {
             Ok(UnixStream::connect(&self.socket).ok())
         })?;
         Ok(())
+    }
+
+    /// Waits until the daemon has saved the agent session of a pane. `trm hook` and
+    /// `trm statusline` do not wait for that, so killing the daemon before would lose it.
+    fn wait_for_saved_session(&self, pane: SessionId, agent_session: &str) -> TestResult {
+        let db = Connection::open(self.socket.with_file_name("workspace.db"))?;
+        let id = i64::try_from(pane.0)?;
+        eventually(&format!("{agent_session} to be saved"), || {
+            let saved: Option<String> = db.query_row(
+                "SELECT agent_session_id FROM panes WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            Ok((saved.as_deref() == Some(agent_session)).then_some(()))
+        })
     }
 
     fn client(&self) -> Result<Client, Box<dyn Error>> {
@@ -712,7 +728,13 @@ time.sleep(60)
             Ok(lines.iter().any(|l| l.contains(marker)).then_some(()))
         })?;
     }
-    // Give the daemon a brief moment to commit the async statusline writes before killing it.
+    for (pane, agent_session) in [
+        (p_claude, "claude-sess-1"),
+        (p_agy, "agy-conv-2"),
+        (p_opencode, "oc-sess-3"),
+    ] {
+        daemon.wait_for_saved_session(pane, agent_session)?;
+    }
     drop(client);
     daemon.restart(&bin_dir)?;
 
@@ -802,6 +824,7 @@ time.sleep(60)
         let lines = client.read_screen(pane)?;
         Ok(lines.iter().any(|l| l.contains("INITIAL_OK")).then_some(()))
     })?;
+    daemon.wait_for_saved_session(pane, "deleted-sess")?;
 
     drop(client);
     daemon.restart(&bin_dir)?;
@@ -955,6 +978,7 @@ time.sleep(60)
             Ok(None) | Err(_) => break,
         }
     }
+    daemon.wait_for_saved_session(pane, "hook-real-sess-42")?;
 
     drop(client);
     daemon.restart(&bin_dir)?;
