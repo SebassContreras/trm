@@ -1,7 +1,5 @@
 //! Local configuration for configured `trm-daemon` endpoints (WSL and SSH).
 
-#![allow(dead_code)]
-
 use std::{
     collections::HashMap,
     env, fmt, fs::{self, OpenOptions}, io::{self, Write},
@@ -52,12 +50,6 @@ pub fn client_log_path() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DaemonId(pub String);
-
-impl DaemonId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 impl fmt::Display for DaemonId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -802,7 +794,7 @@ mod tests {
         let (loaded, warning) = load_from(&path, "/custom/trm-daemon", Some("/tmp/dev.sock"));
         assert!(warning.is_none());
         assert_eq!(loaded.daemons.len(), 1);
-        assert_eq!(loaded.daemons[0].id.as_str(), DEFAULT_DAEMON_ID);
+        assert_eq!(loaded.daemons[0].id.0, DEFAULT_DAEMON_ID);
         assert_eq!(loaded.daemons[0].name, DEFAULT_DAEMON_NAME);
         assert_eq!(
             loaded.daemons[0].transport.daemon_path(),
@@ -889,9 +881,9 @@ mod tests {
             },
             auto_connect: true,
         }];
-        assert_eq!(slug_for_name("Desarrollo", &existing).as_str(), "desarrollo-2");
-        assert_eq!(slug_for_name("Pre Prod!", &existing).as_str(), "pre-prod");
-        assert_eq!(slug_for_name("   ", &existing).as_str(), "daemon");
+        assert_eq!(slug_for_name("Desarrollo", &existing).0, "desarrollo-2");
+        assert_eq!(slug_for_name("Pre Prod!", &existing).0, "pre-prod");
+        assert_eq!(slug_for_name("   ", &existing).0, "daemon");
     }
 
     #[test]
@@ -986,8 +978,8 @@ mod tests {
         let switched = manager.take_switch_request();
         assert!(switched.is_some());
         if let Some((id, _)) = switched {
-            assert_eq!(id.as_str(), "desarrollo");
+            assert_eq!(id.0, "desarrollo");
         }
-        assert_eq!(manager.active_id().as_str(), "desarrollo");
+        assert_eq!(manager.active_id().0, "desarrollo");
     }
 }

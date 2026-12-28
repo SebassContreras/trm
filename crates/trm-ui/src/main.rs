@@ -1518,8 +1518,7 @@ pub(crate) fn grid_canvas(rows: Vec<Vec<Run>>, cell_width: Pixels) -> impl IntoE
                                 cx,
                             );
                             paint_quad_cell(
-                                x,
-                                y,
+                                GpuiPoint::new(x, y),
                                 block.rects,
                                 8,
                                 block.coverage,
@@ -1537,7 +1536,15 @@ pub(crate) fn grid_canvas(rows: Vec<Vec<Run>>, cell_width: Pixels) -> impl IntoE
                                 window,
                                 cx,
                             );
-                            paint_quad_cell(x, y, rects, 16, 100, look, cell_width, window);
+                            paint_quad_cell(
+                                GpuiPoint::new(x, y),
+                                rects,
+                                16,
+                                100,
+                                look,
+                                cell_width,
+                                window,
+                            );
                         }
                         CellKind::Isolated => {
                             flush_segment(
@@ -1600,10 +1607,8 @@ pub(crate) fn grid_canvas(rows: Vec<Vec<Run>>, cell_width: Pixels) -> impl IntoE
     .size_full()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_quad_cell(
-    cell_x: Pixels,
-    cell_y: Pixels,
+    origin: GpuiPoint<Pixels>,
     rects: &'static [[u8; 4]],
     grid_units: u8,
     coverage: u8,
@@ -1633,7 +1638,7 @@ fn paint_quad_cell(
             step_y * f32::from(y1 - y0)
         };
         window.paint_quad(fill(
-            Bounds::new(GpuiPoint::new(cell_x + left, cell_y + top), Size::new(w, h)),
+            Bounds::new(GpuiPoint::new(origin.x + left, origin.y + top), Size::new(w, h)),
             ink_color,
         ));
     }

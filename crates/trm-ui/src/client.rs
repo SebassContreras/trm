@@ -758,7 +758,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Handle {
     /// Connects through `wsl.exe` on a background thread and returns immediately.
-    #[allow(dead_code)]
     pub fn start(daemon_path: String, socket: Option<String>, cols: u16, rows: u16) -> Self {
         Self::start_transport(
             DaemonTransport::Wsl {

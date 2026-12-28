@@ -570,6 +570,7 @@ mod tests {
         let key = args(SshAuth::Key { via_wsl: false })?.join(" ");
         assert!(!key.contains("-F none"));
         assert!(key.contains("PasswordAuthentication=no"));
+        assert!(key.contains("StrictHostKeyChecking=ask"));
 
         let wsl = args(SshAuth::Key { via_wsl: true })?.join(" ");
         assert!(wsl.contains("BatchMode=yes"));
