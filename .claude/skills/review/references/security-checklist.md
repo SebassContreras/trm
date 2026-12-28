@@ -11,7 +11,7 @@ Read when the change touches FS or git RPCs, subprocesses, sockets or transport,
 ## 2. Subprocess and shell injection
 - Arguments are passed as an argv list. A value placed inside a shell string goes through `shell_quote`.
 - `git`: client values come after `--` or are validated first (`validate_worktree_name` rejects a leading `-`). Diffs keep `--no-ext-diff --no-textconv`, so repository config cannot run programs.
-- SSH (`crates/trm-ui/src/transport.rs`): hosts pass `validate_ssh_host`, `cmd.exe` arguments pass `validate_cmd_arg`, and `BatchMode=yes` and `StrictHostKeyChecking=yes` stay on.
+- SSH (`crates/trm-ui/src/transport.rs`): hosts pass `validate_ssh_host`, `cmd.exe` arguments pass `validate_cmd_arg`, and each auth mode keeps its options: a key via WSL uses `BatchMode=yes` and `StrictHostKeyChecking=yes`; a password or a direct key uses `StrictHostKeyChecking=ask`, answered through `askpass.rs`; a password also keeps `-F none`. Never `no` or `accept-new`.
 - `wslpath -u` takes a raw client path: keep it a single argument, never part of a shell string. `explorer.exe` opens only paths the daemon confined and translated (`resolve_artifact_path`, then `wslpath -w`).
 
 ## 3. Socket, protocol and session identity

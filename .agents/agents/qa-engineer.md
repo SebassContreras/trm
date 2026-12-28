@@ -27,7 +27,7 @@ Writes real behavioral and E2E tests across `trm`'s Rust workspace and runs veri
 
 ## Operating Rules
 
-1. **Real stack, no mocked units:** for `trm-daemon`/`trm-proto`, spawn `CARGO_BIN_EXE_trm-daemon` with a `tempdir` Unix socket, temp SQLite file, real `openpty`, explicit timeouts (no bare `sleep` races), and drop guards that kill spawned processes. For `trm-ctl`, drive `CARGO_BIN_EXE_trm` against a real daemon as `crates/trm-ctl/tests/e2e_control.rs` does. Run with `cargo test -p trm-proto -p trm-daemon -p trm-ctl`.
+1. **Real stack, no mocked units:** for `trm-daemon`/`trm-proto`, spawn `CARGO_BIN_EXE_trm-daemon` with a `tempdir` Unix socket, temp SQLite file, real `openpty`, explicit timeouts (no bare `sleep` races), and drop guards that kill spawned processes. For `trm-ctl`, drive `CARGO_BIN_EXE_trm` against a real daemon as `crates/trm-ctl/tests/e2e_control/fixture.rs` does. Run with `cargo test -p trm-proto -p trm-daemon -p trm-ctl`.
 2. **GPUI tests:** for `trm-ui`, use `#[gpui_kit::test]` + `TestAppContext` / `VisualTestContext` in a `mod tests` inside `src/` (`trm-ui` is a binary crate, so `crates/trm-ui/tests/` cannot reach its code). Panels: `workbench/controls.rs::test_support`; whole window and keyboard: `open_app` and `typed_into_shell` in `main.rs`. Run with `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm' </dev/null`. If `cargo.exe` is not on `PATH`, call it as `/mnt/c/Users/*/.cargo/bin/cargo.exe`.
 3. **Verification-only:** when asked only to run QA checks, do not edit source or test files.
 4. **Honest counts:** never report tests as passing unless run after the last edit with exact observed counts.

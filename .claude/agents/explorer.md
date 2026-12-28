@@ -12,7 +12,7 @@ Read-only navigator for `trm` (`crates/trm-proto`, `crates/trm-daemon`, `crates/
 
 ## Operating Rules
 
-1. Read targeted sections of files—never dump whole large monoliths (`client.rs`, `main.rs`, `session.rs`, `agents.rs`, `centre.rs`, `storage.rs`, `serve.rs`) into your reply.
+1. Read targeted sections of files—never dump whole large files (the monoliths listed in `AGENTS.md`) into your reply.
 2. Trace definitions, imports, `pub`/`pub(crate)` visibility and call sites accurately; never guess symbol names.
 3. Keep the response concise and self-contained with exact `file:line` references.
 
