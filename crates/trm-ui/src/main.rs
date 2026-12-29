@@ -2156,12 +2156,14 @@ mod gpui_tests {
             window.render_frame(cx);
             window.click(("prompt-run", 1u64), cx);
         });
+        cx.background_executor
+            .advance_clock(workbench::prompts_panel::SUBMIT_DELAY);
         cx.run_until_parked();
-        assert_eq!(typed_into_shell(&daemon), "Commit and push");
+        assert_eq!(typed_into_shell(&daemon), "Commit and push\r");
 
-        // Subsequent typing goes straight to the terminal (e.g. pressing Enter or editing).
-        cx.simulate_input(" now");
-        assert_eq!(typed_into_shell(&daemon), " now");
+        // Subsequent typing goes straight to the terminal.
+        cx.simulate_input("ls");
+        assert_eq!(typed_into_shell(&daemon), "ls");
     }
 
     #[gpui_kit::test]

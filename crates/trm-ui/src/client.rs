@@ -1055,9 +1055,9 @@ impl Handle {
     }
 
     /// Writes `text` into the currently focused pane, respecting its bracketed-paste mode.
-    /// Returns `false` if no pane is focused.
-    pub fn write_to_focused(&self, text: &str) -> bool {
-        let target = self.read(|m| {
+    /// Returns the targeted session, or `None` if no pane is focused.
+    pub fn write_to_focused(&self, text: &str) -> Option<SessionId> {
+        let (session, bracketed) = self.read(|m| {
             let id = m.focused?;
             let bracketed = m
                 .panes
@@ -1066,12 +1066,9 @@ impl Handle {
                 .mode()
                 .contains(TermMode::BRACKETED_PASTE);
             Some((id, bracketed))
-        });
-        let Some((session, bracketed)) = target else {
-            return false;
-        };
+        })?;
         self.send_paste(session, &crate::keys::paste_bytes(text, bracketed));
-        true
+        Some(session)
     }
 
     /// Resizes a pane locally and tells the daemon. No-op if the size is unchanged or the

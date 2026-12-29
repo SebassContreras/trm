@@ -1,4 +1,6 @@
-//! Dockable Prompts panel: reusable prompt buttons that type into the focused pane.
+//! Dockable Prompts panel: reusable prompt buttons that send into the focused pane.
+
+use std::time::Duration;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
@@ -35,6 +37,9 @@ use crate::{
 
 /// Fewest and most rows the prompt textarea shows before scrolling.
 const PROMPT_ROWS: (usize, usize) = (3, 8);
+/// Short pause between bracketed-paste text and Enter so TUI agents (`claude`, `agy`, `opencode`)
+/// finish handling the paste event before receiving the submit keypress.
+pub(crate) const SUBMIT_DELAY: Duration = Duration::from_millis(50);
 
 struct PromptForm {
     editing: Option<u64>,
@@ -72,7 +77,7 @@ impl PromptForm {
         let initial_prompt = entry.map(|e| e.prompt.clone()).unwrap_or_default();
         let prompt = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
-                .placeholder("Prompt to insert into the focused pane (Ctrl+Enter saves)")
+                .placeholder("Prompt to send to the focused pane (Ctrl+Enter saves)")
                 .auto_grow(PROMPT_ROWS.0, PROMPT_ROWS.1);
             if !initial_prompt.is_empty() {
                 state.set_value(initial_prompt, window, cx);
@@ -120,7 +125,7 @@ impl PromptForm {
                 field()
                     .label("Prompt")
                     .child(Textarea::new(&self.prompt).small())
-                    .description("Inserted into the focused pane. Ctrl+Enter saves."),
+                    .description("Sent to the focused pane when clicked. Ctrl+Enter saves."),
             );
 
         div()
@@ -271,8 +276,14 @@ impl PromptsPanel {
     }
 
     fn trigger_prompt(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.handle.write_to_focused(text) {
+        if let Some(session) = self.handle.write_to_focused(text) {
             self.centre_focus.focus(window, cx);
+            let handle = self.handle.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(SUBMIT_DELAY).await;
+                handle.send_input(session, b"\r".to_vec());
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -359,7 +370,7 @@ impl PromptsPanel {
         let tooltip: SharedString = if has_target {
             entry.prompt.clone().into()
         } else {
-            "Focus a pane to insert this prompt".into()
+            "Focus a pane to send this prompt".into()
         };
 
         let run = Button::new(("prompt-run", id))
@@ -420,7 +431,7 @@ impl PromptsPanel {
     fn render_empty(cx: &mut Context<Self>) -> Empty {
         empty_state(
             "No prompts",
-            "Save prompts you reuse and insert them into the focused pane with one click.",
+            "Save prompts you reuse and send them to the focused pane with one click.",
         )
         .content(
             EmptyContent::new().child(
@@ -510,7 +521,7 @@ impl Render for PromptsPanel {
             .map(|confirm| self.render_confirm(confirm, cx));
         let empty = (entries.is_empty() && form.is_none()).then(|| Self::render_empty(cx));
         let no_target_hint = (!entries.is_empty() && !has_target)
-            .then(|| notice("Focus a pane to insert a prompt.", cx).p(px(4.0)));
+            .then(|| notice("Focus a pane to send a prompt.", cx).p(px(4.0)));
         let rows: Vec<Div> = entries
             .iter()
             .map(|entry| self.render_prompt_row(entry, has_target, cx))
@@ -698,11 +709,13 @@ mod tests {
         assert!(!is_shown(cx, "prompts-form-save"));
         assert!(is_shown(cx, ("prompt-run", 1u64)));
 
-        // Clicking the prompt button writes it to the focused pane.
+        // Clicking the prompt button writes it to the focused pane and presses Enter.
         click(cx, ("prompt-run", 1u64));
-        assert_eq!(drain_pty_input(&daemon), "Commitea y pushea los cambios");
+        cx.background_executor.advance_clock(SUBMIT_DELAY);
+        cx.run_until_parked();
+        assert_eq!(drain_pty_input(&daemon), "Commitea y pushea los cambios\r");
 
-        // Bracketed paste mode wraps the prompt text cleanly.
+        // Bracketed paste mode wraps the prompt text cleanly and sends Enter separately.
         daemon.print(SessionId(1), b"\x1b[?2004h");
         cx.run_until_parked();
         click(cx, ("prompt-run", 1u64));
@@ -710,8 +723,11 @@ mod tests {
             drain_pty_input(&daemon),
             "\x1b[200~Commitea y pushea los cambios\x1b[201~"
         );
+        cx.background_executor.advance_clock(SUBMIT_DELAY);
+        cx.run_until_parked();
+        assert_eq!(drain_pty_input(&daemon), "\r");
 
-        // Edit the prompt and verify the updated text is sent.
+        // Edit the prompt and verify the updated text is sent with Enter.
         cx.update(|window, cx| {
             panel.update(cx, |panel, cx| {
                 let entry = panel.store.entries()[0].clone();
@@ -725,9 +741,11 @@ mod tests {
         });
         click(cx, "prompts-form-save");
         click(cx, ("prompt-run", 1u64));
+        cx.background_executor.advance_clock(SUBMIT_DELAY);
+        cx.run_until_parked();
         assert_eq!(
             drain_pty_input(&daemon),
-            "\x1b[200~Commit and push to main\x1b[201~"
+            "\x1b[200~Commit and push to main\x1b[201~\r"
         );
 
         // Delete confirmation cancels on Escape and deletes on confirm.
