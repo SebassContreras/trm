@@ -19,6 +19,7 @@ mod keymap;
 mod keys;
 mod palette;
 mod processes_panel;
+mod prompts;
 mod schedule;
 mod theme;
 mod transport;
@@ -64,7 +65,7 @@ use gpui_kit::{
     px, relative, rgb,
 };
 use keymap::{Action, Keymap};
-use keys::{Key, is_paste, key_bytes, paste_bytes};
+use keys::{Key, is_paste, key_bytes};
 use theme::{FOCUS_COLOR, UNFOCUSED_BORDER};
 use trm_proto::{ProjectId, SplitAxis, TabId};
 use workbench::{
@@ -236,7 +237,8 @@ impl TerminalView {
         let handle = daemons
             .active_handle()
             .unwrap_or_else(|| Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS));
-        Self::new_with_daemons(handle, daemons, keymap, keymap_problems, window, cx)
+        let prompts = prompts::PromptStore::load_default();
+        Self::new_with_daemons(handle, daemons, prompts, keymap, keymap_problems, window, cx)
     }
 
     #[cfg(test)]
@@ -248,7 +250,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let daemons = daemons::DaemonManager::single_for_test(handle.clone());
-        Self::new_with_daemons(handle, daemons, keymap, keymap_problems, window, cx)
+        let prompts = prompts::PromptStore::in_memory(Vec::new());
+        Self::new_with_daemons(handle, daemons, prompts, keymap, keymap_problems, window, cx)
     }
 
     fn spawn_dirty_watcher(
@@ -296,6 +299,7 @@ impl TerminalView {
     fn new_with_daemons(
         handle: Handle,
         daemons: daemons::DaemonManager,
+        prompts: prompts::PromptStore,
         keymap: Keymap,
         keymap_problems: Vec<String>,
         window: &mut Window,
@@ -351,6 +355,7 @@ impl TerminalView {
         let mut workbench = workbench::create_workbench(
             handle.clone(),
             daemons.clone(),
+            prompts,
             keymap.clone(),
             cell_width,
             window,
@@ -485,6 +490,7 @@ impl TerminalView {
         }
         if dirty.contains(DirtyFlags::AGENTS) {
             self.workbench.agents.update(cx, |_, cx| cx.notify());
+            self.workbench.prompts.update(cx, |_, cx| cx.notify());
         }
         if dirty.contains(DirtyFlags::FILES) {
             self.workbench.files.update(cx, |_, cx| cx.notify());
@@ -717,20 +723,7 @@ impl TerminalView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let target = self.handle.read(|m| {
-            let id = m.focused?;
-            let bracketed = m
-                .panes
-                .get(&id)?
-                .term
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE);
-            Some((id, bracketed))
-        });
-        if let Some((session, bracketed)) = target {
-            self.handle
-                .send_paste(session, &paste_bytes(&text, bracketed));
-        }
+        let _ = self.handle.write_to_focused(&text);
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2118,6 +2111,57 @@ mod gpui_tests {
         assert!(!shown(cx, "usage-claude-0-Week"));
         cx.simulate_input("ls");
         assert_eq!(typed_into_shell(&daemon), "ls");
+    }
+
+    #[gpui_kit::test]
+    fn prompts_panel_keeps_its_keys_and_writes_to_focused_pane(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let (view, cx) = open_app(&daemon, cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                workbench::open_or_focus_panel(
+                    &view.workbench,
+                    workbench::catalogue::PROMPTS_PANEL_NAME,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        commands(&daemon);
+
+        // Opening the form and typing in its fields must not leak keys to the terminal.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("prompts-empty-add", cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Ship");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Commit and push");
+        cx.run_until_parked();
+        assert_eq!(typed_into_shell(&daemon), "");
+
+        // Saving adds a prompt button; clicking it writes the prompt into the focused pane
+        // and returns keyboard focus to the terminal.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("prompts-form-save", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(typed_into_shell(&daemon), "");
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(("prompt-run", 1u64), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(typed_into_shell(&daemon), "Commit and push");
+
+        // Subsequent typing goes straight to the terminal (e.g. pressing Enter or editing).
+        cx.simulate_input(" now");
+        assert_eq!(typed_into_shell(&daemon), " now");
     }
 
     #[gpui_kit::test]
