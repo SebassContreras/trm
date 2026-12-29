@@ -33,6 +33,8 @@ cd trm
 
 This installs `trm-daemon` and `trm` into your WSL2 Cargo bin directory, builds `trm-ui.exe` in release mode (`C:\cargo-target\trm\release\trm-ui.exe`), and launches the app.
 
+To update later, run the same command: it pulls the latest changes first, and stops if you have uncommitted ones (`--no-pull` skips both).
+
 <details>
 <summary>Manual install (step by step)</summary>
 

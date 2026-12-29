@@ -12,7 +12,7 @@ Personal high-performance, agent-aware terminal and multi-node orchestrator buil
   - `cargo.exe check -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe test -p trm-ui --target-dir 'C:\cargo-target\trm'`
   - `cargo.exe clippy -p trm-ui --all-targets --target-dir 'C:\cargo-target\trm' -- -D warnings`
-- **Install, update or relaunch trm (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release` for daily use, `--ui` for only the UI, `--reset-db`)
+- **Install, update or relaunch trm (daemon + CLI + UI):** `./scripts/dev-restart.sh` (`--release` for daily use, `--ui` for only the UI, `--reset-db`). It pulls first and stops if there are uncommitted changes; `--no-pull` builds the working tree as it is.
 - **Binaries for a remote node:** `cargo build --release --locked --target x86_64-unknown-linux-musl -p trm-daemon -p trm-ctl` (static, so they do not depend on its glibc); copy `trm-daemon` and `trm` to the same folder there.
 - **CLI reference (after changing a command):** `TRM_UPDATE_DOCS=1 cargo test -p trm-ctl --test cli_docs`; without the variable it fails if `crates/trm-ctl/README.md` or `skills/trm/SKILL.md` do not match the commands.
 - **Dependency hygiene (on-demand):** `cargo machete`

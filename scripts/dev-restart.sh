@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# The one command to install or update trm on this machine: builds it and opens it.
+# The one command to install or update trm on this machine: pulls it, builds it and opens it.
 set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: dev-restart.sh [--release] [--ui] [--reset-db]
+Usage: dev-restart.sh [--release] [--ui] [--reset-db] [--no-pull]
 
-Builds trm-daemon, trm and trm-ui, and restarts them. ENDS THE OPEN SHELLS.
+Pulls the current branch, builds trm-daemon, trm and trm-ui, and restarts them.
+ENDS THE OPEN SHELLS. Stops before doing anything if there are uncommitted changes.
 
   --release   Optimized build, for daily use.
   --ui        Only trm-ui: the daemon and its shells keep running.
   --reset-db  Start with an empty workspace.
+  --no-pull   Build the working tree as it is, uncommitted changes included.
 HELP
 }
 
@@ -18,6 +20,7 @@ PROFILE="debug"
 BUILD_FLAGS=()
 UI_ONLY=0
 RESET_DB=0
+PULL=1
 for arg in "$@"; do
     case "$arg" in
         --release)
@@ -26,6 +29,7 @@ for arg in "$@"; do
             ;;
         --ui) UI_ONLY=1 ;;
         --reset-db) RESET_DB=1 ;;
+        --no-pull) PULL=0 ;;
         -h | --help)
             usage
             exit 0
@@ -43,6 +47,20 @@ if [[ "${UI_ONLY}" -eq 1 && "${RESET_DB}" -eq 1 ]]; then
 fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [[ "${PULL}" -eq 1 ]]; then
+    CHANGES="$(git status --porcelain)"
+    if [[ -n "${CHANGES}" ]]; then
+        echo "Uncommitted changes: commit them first, or use --no-pull to build them." >&2
+        echo "${CHANGES}" >&2
+        exit 1
+    fi
+    echo "==> Pulling the current branch..."
+    git pull --ff-only
+    # The pull may have changed this script, so the rest runs from the new version.
+    exec ./scripts/dev-restart.sh --no-pull "$@"
+fi
+
 STATE_DIR="${HOME}/.local/state/trm"
 UI_EXE="/mnt/c/cargo-target/trm/${PROFILE}/trm-ui.exe"
 CARGO_EXES=(/mnt/c/Users/*/.cargo/bin/cargo.exe)
