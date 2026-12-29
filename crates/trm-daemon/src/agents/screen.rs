@@ -69,10 +69,13 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     {
         return AgentStatus::Working;
     }
-    if waits_for_subagents(screen) || lists_running_subagents(screen) {
+    if waits_for_subagents(screen)
+        || lists_running_subagents(screen)
+        || has_subagents_footer(&bottom)
+    {
         return AgentStatus::WaitingSubagents;
     }
-    if has_active_tasks_footer(&bottom) {
+    if has_active_agy_tasks_footer(&bottom) {
         return AgentStatus::Working;
     }
     if is_rate_limited_screen(&raw_bottom) {
@@ -237,25 +240,29 @@ fn is_time(word: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn has_active_tasks_footer(bottom: &[String]) -> bool {
+/// Whether Claude's footer reports running local/background subagents
+/// (e.g. `⏵⏵ auto mode on · 1 local agent · ↓ to manage`), ignoring background shells such as
+/// long-running dev servers (`1 shell · ↓ to manage`).
+fn has_subagents_footer(bottom: &[String]) -> bool {
     bottom.iter().take(3).any(|line| {
-        let agy_tasks = line.contains("task(s)")
+        line.contains("↓ to manage")
+            && line.contains('·')
+            && (line.contains("local agent") || line.contains("background agent"))
+    })
+}
+
+/// Detects `agy`'s built-in footer indicator for running background tasks
+/// (e.g. `accept-edits · Gemini Neon · high · 1 task(s) · /tasks`).
+fn has_active_agy_tasks_footer(bottom: &[String]) -> bool {
+    bottom.iter().take(3).any(|line| {
+        line.contains("task(s)")
             && line.contains("/tasks")
             && line
                 .split_whitespace()
                 .zip(line.split_whitespace().skip(1))
                 .any(|(count, word)| {
                     word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
-                });
-        // `/tasks to see subagents` is a hint that stays for a while once they finish.
-        let line = line.replace("/tasks", "");
-        let claude_bg_tasks = line.contains("↓ to manage")
-            && line.contains('·')
-            && (line.contains("shell")
-                || line.contains("task")
-                || line.contains("local agent")
-                || line.contains("background"));
-        agy_tasks || claude_bg_tasks
+                })
     })
 }
 
@@ -387,7 +394,43 @@ mod tests {
             classify(&screen(
                 "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ← 1 agent · ↓ to manage"
             )),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            classify(&screen(
+                "● Dev server running on :3000\n────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage"
+            )),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏵⏵ auto mode on · 2 shells · ↓ to manage"
+            )),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏵⏵ auto mode on · 2 background tasks · ↓ to manage"
+            )),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            classify(&screen(
+                "✻ Thinking… (12s · esc to interrupt)\n────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage"
+            )),
             AgentStatus::Working
+        );
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 local agent · ↓ to manage"
+            )),
+            AgentStatus::WaitingSubagents
+        );
+        assert_eq!(
+            classify(&screen(
+                "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · 1 background agent · ↓ to manage"
+            )),
+            AgentStatus::WaitingSubagents
         );
         assert_eq!(
             classify(&screen(
