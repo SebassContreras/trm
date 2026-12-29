@@ -263,6 +263,38 @@ fn close_reopen_remove_and_last_tab_close_lifecycle() -> TestResult {
 }
 
 #[test]
+fn a_moved_project_keeps_its_place_in_the_list() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let mut ids = Vec::new();
+    for name in ["one", "two", "three"] {
+        let root = fx.dir.path().join(name);
+        fs::create_dir_all(&root)?;
+        match fx.call(&ClientMessage::CreateProject {
+            name: name.to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        })? {
+            ServerMessage::ProjectCreated { project } => ids.push(project.id),
+            other => return Err(format!("expected ProjectCreated, got {other:?}").into()),
+        }
+    }
+
+    let move_first_to_the_end = ClientMessage::MoveProject {
+        project: ids[0],
+        before: None,
+    };
+    for request in [move_first_to_the_end, ClientMessage::ListProjects] {
+        match fx.call(&request)? {
+            ServerMessage::Projects { projects } => assert_eq!(
+                projects.iter().map(|p| p.id).collect::<Vec<_>>(),
+                [ids[1], ids[2], ids[0]]
+            ),
+            other => return Err(format!("expected Projects, got {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn delete_folder_rejects_unsafe_paths_and_parent_of_other_project() -> TestResult {
     let mut fx = Fixture::new()?;
     let parent_dir = fx.dir.path().join("parent");

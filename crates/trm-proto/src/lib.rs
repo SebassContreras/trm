@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 27;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1204,6 +1204,12 @@ pub enum ClientMessage {
     /// Permanently removes a project's workspace data, crons, runs, and settings from trm.
     RemoveProject {
         project: ProjectId,
+    },
+    /// Moves a project in the list, right before `before` or to the end (`None`). Answered with
+    /// `Projects` in the new order.
+    MoveProject {
+        project: ProjectId,
+        before: Option<ProjectId>,
     },
     /// Moves a closed or removed project's directory to the OS trash after strict validation.
     DeleteProjectFolder {

@@ -18,6 +18,7 @@ pub mod git_strip;
 pub mod layout_math;
 pub mod layout_persistence;
 pub mod processes_panel_view;
+mod project_drag;
 pub mod projects_panel;
 pub mod prompts_panel;
 pub mod settings_panel;

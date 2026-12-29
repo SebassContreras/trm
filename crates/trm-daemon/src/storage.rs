@@ -73,6 +73,10 @@ const SCHEMA: &str = "
     );
 ";
 
+/// Setting with the ids of the projects in the order the user gave them, separated by commas.
+/// Projects that are not in it go last, oldest first.
+const PROJECT_ORDER_KEY: &str = "projects.order";
+
 const DROP_ALL_TABLES: &str = "
     DROP TABLE IF EXISTS cron_runs;
     DROP TABLE IF EXISTS cron_jobs;
@@ -159,12 +163,7 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.conn().execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [key, value],
-        )?;
-        Ok(())
+        write_setting(&self.conn(), key, value)
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<(), StoreError> {
@@ -256,8 +255,10 @@ impl Store {
         ))
     }
 
+    /// The open projects, in the order the user gave them.
     pub fn projects(&self) -> Result<Vec<ProjectInfo>, StoreError> {
         let conn = self.conn();
+        let order = project_order(&conn)?;
         let mut statement =
             conn.prepare("SELECT id, name, root FROM projects WHERE closed = 0 ORDER BY id")?;
         let rows = statement.query_map([], |row| {
@@ -267,7 +268,33 @@ impl Store {
                 root: row.get(2)?,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut projects: Vec<ProjectInfo> = rows.collect::<Result<_, _>>()?;
+        projects.sort_by_key(|p| order.iter().position(|id| *id == p.id));
+        Ok(projects)
+    }
+
+    /// Moves a project right before `before`, or to the end of the list.
+    pub fn move_project(
+        &self,
+        project: ProjectId,
+        before: Option<ProjectId>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let mut order = project_order(&conn)?;
+        for id in [Some(project), before].into_iter().flatten() {
+            if !order.contains(&id) {
+                return Err(StoreError::UnknownProject(id));
+            }
+        }
+        if before == Some(project) {
+            return Ok(());
+        }
+        order.retain(|id| *id != project);
+        let at = before
+            .and_then(|before| order.iter().position(|id| *id == before))
+            .unwrap_or(order.len());
+        order.insert(at, project);
+        store_project_order(&conn, &order)
     }
 
     /// All projects in the database, including closed ones: `(info, closed)`.
@@ -328,7 +355,8 @@ impl Store {
             "DELETE FROM settings WHERE key = ?1",
             [format!("template.project.{}", id.0)],
         )?;
-        Ok(())
+        // SQLite may give the id to a new project, which must not take this place in the list.
+        store_project_order(&conn, &project_order(&conn)?)
     }
 
     pub fn project_tab_count(&self, id: ProjectId) -> Result<usize, StoreError> {
@@ -880,6 +908,47 @@ fn canonical_root(root: &str) -> String {
     )
 }
 
+/// Every project, closed ones included, in the order the user gave them.
+fn project_order(conn: &Connection) -> Result<Vec<ProjectId>, StoreError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [PROJECT_ORDER_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let stored: Vec<u64> = stored
+        .iter()
+        .flat_map(|ids| ids.split(','))
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let mut statement = conn.prepare("SELECT id FROM projects ORDER BY id")?;
+    let mut ids: Vec<u64> = statement
+        .query_map([], |row| uid(row, 0))?
+        .collect::<Result<_, _>>()?;
+    ids.sort_by_key(|id| {
+        stored
+            .iter()
+            .position(|known| known == id)
+            .unwrap_or(stored.len())
+    });
+    Ok(ids.into_iter().map(ProjectId).collect())
+}
+
+fn store_project_order(conn: &Connection, order: &[ProjectId]) -> Result<(), StoreError> {
+    let ids: Vec<String> = order.iter().map(|id| id.0.to_string()).collect();
+    write_setting(conn, PROJECT_ORDER_KEY, &ids.join(","))
+}
+
+fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
 fn pane_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaneRecord> {
     let raw_command: Option<Vec<u8>> = row.get(4)?;
     let command = raw_command.and_then(|bytes| postcard::from_bytes::<Vec<String>>(&bytes).ok());
@@ -1142,6 +1211,46 @@ mod tests {
             store.create_project("dup2", &link.to_string_lossy()),
             Err(StoreError::DuplicateProject(ref name)) if name == "repo"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn projects_keep_the_order_the_user_gave_them() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let names = |store: &Store| -> Result<String, StoreError> {
+            Ok(store.projects()?.into_iter().map(|p| p.name).collect())
+        };
+        let create = |store: &Store, name: &str| {
+            store.create_project(name, &dir.path().join(name).to_string_lossy())
+        };
+        let store = Store::open(&path)?;
+        let a = create(&store, "a")?.id;
+        let b = create(&store, "b")?.id;
+        let c = create(&store, "c")?.id;
+
+        store.move_project(a, None)?;
+        assert_eq!(names(&store)?, "bca");
+        store.move_project(c, Some(b))?;
+        assert_eq!(names(&store)?, "cba");
+        store.move_project(b, Some(b))?;
+        assert_eq!(names(&store)?, "cba");
+        let missing = ProjectId(99);
+        for (project, before) in [(missing, None), (a, Some(missing))] {
+            assert!(matches!(
+                store.move_project(project, before),
+                Err(StoreError::UnknownProject(id)) if id == missing
+            ));
+        }
+
+        drop(store);
+        let store = Store::open(&path)?;
+        assert_eq!(names(&store)?, "cba");
+
+        // The newest id is given out again, and its new owner still goes last.
+        store.remove_project(c)?;
+        assert_eq!(create(&store, "d")?.id, c);
+        assert_eq!(names(&store)?, "bad");
         Ok(())
     }
 

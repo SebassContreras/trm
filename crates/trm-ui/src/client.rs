@@ -1157,6 +1157,12 @@ impl Handle {
         self.shared.post(ClientMessage::RemoveProject { project });
     }
 
+    /// Moves a project in the list, right before `before` or to the end.
+    pub fn move_project(&self, project: ProjectId, before: Option<ProjectId>) {
+        self.shared
+            .post(ClientMessage::MoveProject { project, before });
+    }
+
     pub fn delete_project_folder(&self, project: ProjectId) {
         self.shared
             .post(ClientMessage::DeleteProjectFolder { project });

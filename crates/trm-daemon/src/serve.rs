@@ -461,6 +461,15 @@ fn serve_requests(
                     });
                 reply(queue, removed)?;
             }
+            ClientMessage::MoveProject { project, before } => reply(
+                queue,
+                sessions
+                    .store()
+                    .move_project(project, before)
+                    .and_then(|()| sessions.store().projects())
+                    .map(|projects| ServerMessage::Projects { projects })
+                    .map_err(Into::into),
+            )?,
             ClientMessage::DeleteProjectFolder { project } => {
                 let deleted = delete_project_folder(sessions, cron, project)
                     .map(|()| ServerMessage::ProjectFolderDeleted { project });
