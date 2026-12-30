@@ -87,6 +87,8 @@ fn start_daemon(
 impl Fixture {
     pub fn new() -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
+        // In a new home Ubuntu shows its message of the day, whose programs make the shell look busy.
+        std::fs::write(dir.path().join(".hushlogin"), "")?;
         let socket = dir.path().join("state/daemon.sock");
         let bin_dir = Path::new(TRM).parent().ok_or("trm has no parent dir")?;
         let agents = dir.path().join("agents");
