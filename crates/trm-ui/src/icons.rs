@@ -31,9 +31,12 @@ icon_assets!(
 );
 
 /// The logo of an agent, in its own color. The files are the official ones, unchanged: "Claude
-/// Spark" from <https://www.anthropic.com/press-kit> and the white Antigravity symbol from
-/// <https://antigravity.google/press>. Both are trademarks: do not redraw or recolor them.
-pub fn agent_logo(agent: AgentKind) -> Option<Icon> {
+/// Spark" from <https://www.anthropic.com/press-kit>, the white Antigravity symbol from
+/// <https://antigravity.google/press> and the transparent logo for dark backgrounds from
+/// <https://opencode.ai/brand>, only centred on a square canvas because a taller one is cut. They
+/// are trademarks: do not redraw them. Only `controls::agent_state_logo` gives them another
+/// color, to show a state.
+pub fn agent_logo(agent: AgentKind) -> Icon {
     let (svg, color): (&[u8], u32) = match agent {
         AgentKind::Claude => (
             include_bytes!("../assets/brands/claude.svg"),
@@ -43,9 +46,12 @@ pub fn agent_logo(agent: AgentKind) -> Option<Icon> {
             include_bytes!("../assets/brands/antigravity.svg"),
             theme::ANTIGRAVITY_LOGO,
         ),
-        AgentKind::Opencode => return None,
+        AgentKind::Opencode => (
+            include_bytes!("../assets/brands/opencode.svg"),
+            theme::OPENCODE_LOGO,
+        ),
     };
-    Some(Icon::default().data(svg).text_color(rgb(color)))
+    Icon::default().data(svg).text_color(rgb(color))
 }
 
 pub struct AppAssets;

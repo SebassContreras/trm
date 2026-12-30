@@ -90,6 +90,10 @@ pub const EFFORT_MAX: u32 = 0xb374e0;
 // Agents: their logos, in the colors of the official files, which must not be changed.
 pub const CLAUDE_LOGO: u32 = 0xd97757;
 pub const ANTIGRAVITY_LOGO: u32 = WHITE;
+pub const OPENCODE_LOGO: u32 = 0xeeeeee;
+
+/// An agent that waits for its subagents, apart from the blue of one that works itself.
+pub const SUBAGENTS_COLOR: u32 = 0xc084fc;
 
 /// Tint of an agent card for the mode the agent runs in.
 pub struct ModeTint {
@@ -285,6 +289,14 @@ mod tests {
                     back,
                     4.5,
                 );
+                for (state, front) in [
+                    ("working", t.primary),
+                    ("done", t.success),
+                    ("waiting", t.warning),
+                    ("rate limited", t.danger),
+                ] {
+                    check(&format!("{state} agent on a {name}"), front, back, 3.0);
+                }
             }
             let fixed = |hex: u32| Hsla::from(rgb(hex));
             for (name, front, back) in [
@@ -322,11 +334,15 @@ mod tests {
                     check(&format!("text on a {name} card"), t.foreground, back, 4.5);
                     check(&format!("status on a {name} card"), t.primary, back, 3.0);
                     check(&format!("close on a {name} card"), t.danger, back, 3.0);
+                    let subagents = fixed(SUBAGENTS_COLOR);
+                    check(&format!("subagents on a {name} card"), subagents, back, 3.0);
                 }
             }
             for (name, logo) in [
                 ("claude logo", CLAUDE_LOGO),
                 ("antigravity logo", ANTIGRAVITY_LOGO),
+                ("opencode logo", OPENCODE_LOGO),
+                ("agent waiting for subagents", SUBAGENTS_COLOR),
             ] {
                 for back in [BAR_COLOR, DIVIDER_COLOR, SIDEBAR_COLOR] {
                     check(name, fixed(logo), fixed(back), 3.0);

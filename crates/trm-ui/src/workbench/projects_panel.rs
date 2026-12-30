@@ -31,7 +31,7 @@ use super::{
     cards::status_label,
     catalogue::PROJECTS_PANEL_NAME,
     controls::{
-        self, agent_status_icon, button_row, confirm_card, connection_status, disclosure_icon,
+        self, agent_state_logo, button_row, confirm_card, connection_status, disclosure_icon,
         icon_button, keep_control_keys, row_button, text_button,
     },
     folder_picker,
@@ -408,18 +408,21 @@ impl ProjectsPanel {
     ) -> AnyElement {
         let (daemon, handle, index) = (&place.daemon, &place.handle, place.target);
         let project = &projects[index];
-        let statuses = handle.read(|m| m.project_agent_statuses(project.id));
+        let agents = handle.read(|m| m.project_agents(project.id));
         let theme = cx.theme();
         let color = if active {
             theme.foreground
         } else {
             theme.muted_foreground
         };
-        // The icons of the agents, in words.
-        let agents: Vec<&str> = statuses.iter().map(|s| status_label(*s)).collect();
-        let described = |text: &str| match agents.as_slice() {
+        // The logos of the agents and their colors, in words.
+        let in_words: Vec<String> = agents
+            .iter()
+            .map(|(agent, status)| format!("{}: {}", agent.name(), status_label(*status)))
+            .collect();
+        let described = |text: &str| match in_words.as_slice() {
             [] => text.to_owned(),
-            agents => format!("{text}\nAgents: {}", agents.join(", ")),
+            agents => format!("{text}\n{}", agents.join("\n")),
         };
         let id = project.id;
         let (row_daemon, row_handle, row_projects) =
@@ -448,10 +451,12 @@ impl ProjectsPanel {
                                 .text_color(color)
                                 .child(project.name.clone()),
                         )
-                        .when(!statuses.is_empty(), |this| {
+                        .when(!agents.is_empty(), |this| {
                             this.child(
                                 div().flex().flex_wrap().gap(px(4.0)).children(
-                                    statuses.into_iter().map(|s| agent_status_icon(s, cx)),
+                                    agents
+                                        .into_iter()
+                                        .map(|(agent, status)| agent_state_logo(agent, status, cx)),
                                 ),
                             )
                         }),

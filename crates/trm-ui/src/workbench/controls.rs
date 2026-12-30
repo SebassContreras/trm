@@ -12,12 +12,12 @@ use gpui_kit::{
     },
     div,
     prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
-    px,
+    px, rgb,
 };
 
-use trm_proto::AgentStatus;
+use trm_proto::{AgentKind, AgentStatus};
 
-use crate::{FONT_FAMILY, client::Status};
+use crate::{FONT_FAMILY, client::Status, icons::agent_logo, theme::SUBAGENTS_COLOR};
 
 /// Height of every control in a panel: small text, but a target that is easy to hit.
 pub const CONTROL_HEIGHT: f32 = 24.0;
@@ -205,16 +205,37 @@ pub fn connection_status(status: Option<&Status>, cx: &App) -> (AnyElement, Hsla
 
 /// What an agent is doing, by shape and color.
 pub fn agent_status_icon(status: AgentStatus, cx: &App) -> Icon {
-    let theme = cx.theme();
-    let (icon, color) = match status {
-        AgentStatus::WaitingApproval => (IconName::CircleAlert, theme.warning),
-        AgentStatus::RateLimited => (IconName::TriangleAlert, theme.danger),
-        AgentStatus::Working => (IconName::CircleDot, theme.primary),
-        AgentStatus::WaitingSubagents => (IconName::Hourglass, theme.primary),
-        AgentStatus::Done => (IconName::CircleCheck, theme.success),
-        AgentStatus::Idle => (IconName::Circle, theme.muted_foreground),
+    let icon = match status {
+        AgentStatus::WaitingApproval => IconName::CircleAlert,
+        AgentStatus::RateLimited => IconName::TriangleAlert,
+        AgentStatus::Working => IconName::CircleDot,
+        AgentStatus::WaitingSubagents => IconName::Hourglass,
+        AgentStatus::Done => IconName::CircleCheck,
+        AgentStatus::Idle => IconName::Circle,
     };
-    Icon::new(icon).xsmall().text_color(color)
+    Icon::new(icon)
+        .xsmall()
+        .text_color(agent_status_color(status, cx))
+}
+
+/// Which agent it is, by its logo, and what it is doing, by color. The color says it alone, so
+/// the control that holds the logo also has to say it in words.
+pub fn agent_state_logo(agent: AgentKind, status: AgentStatus, cx: &App) -> Icon {
+    agent_logo(agent)
+        .size(px(14.0))
+        .text_color(agent_status_color(status, cx))
+}
+
+fn agent_status_color(status: AgentStatus, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match status {
+        AgentStatus::WaitingApproval => theme.warning,
+        AgentStatus::RateLimited => theme.danger,
+        AgentStatus::Working => theme.primary,
+        AgentStatus::WaitingSubagents => rgb(SUBAGENTS_COLOR).into(),
+        AgentStatus::Done => theme.success,
+        AgentStatus::Idle => theme.muted_foreground,
+    }
 }
 
 /// Stops the keys meant for a control of a panel, which would otherwise bubble up to the

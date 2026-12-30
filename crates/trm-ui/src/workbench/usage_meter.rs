@@ -59,7 +59,7 @@ impl Render for UsageMeter {
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .children(agent_logo(agent.agent).map(|logo| logo.size(px(LOGO_SIZE))))
+                .child(agent_logo(agent.agent).size(px(LOGO_SIZE)))
                 .child(div().text_color(color).child(usage::figure(agent, now)))
         });
         let trigger = Button::new("usage-meter")
@@ -113,7 +113,7 @@ fn agent_card(agent: &AgentUsage, now: i64, zone: &TimeZone, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(px(8.0))
-        .children(agent_logo(agent.agent).map(|logo| logo.size(px(LOGO_SIZE))))
+        .child(agent_logo(agent.agent).size(px(LOGO_SIZE)))
         .child(div().flex_1().text_color(theme.foreground).child(name))
         .child(
             div()

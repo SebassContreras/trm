@@ -487,19 +487,19 @@ impl Model {
         self.active_tab_info()?.layout.as_ref()
     }
 
-    /// Every open agent's status in `project` (across all its tabs, worktrees and branches),
-    /// ordered with the most urgent first.
-    pub fn project_agent_statuses(&self, project: ProjectId) -> Vec<AgentStatus> {
-        let mut states: Vec<AgentStatus> = self
+    /// Every open agent in `project` (across all its tabs, worktrees and branches) and what it is
+    /// doing, the most urgent first.
+    pub fn project_agents(&self, project: ProjectId) -> Vec<(AgentKind, AgentStatus)> {
+        let mut agents: Vec<(AgentKind, AgentStatus)> = self
             .tabs
             .iter()
             .filter(|tab| tab.project == project)
             .filter_map(|tab| tab.layout.as_ref())
             .flat_map(Layout::panes)
-            .filter_map(|pane| Some(self.agents.get(&pane)?.1))
+            .filter_map(|pane| self.agents.get(&pane).copied())
             .collect();
-        states.sort_by_key(|status| BY_URGENCY.iter().position(|s| s == status));
-        states
+        agents.sort_by_key(|(_, status)| BY_URGENCY.iter().position(|s| s == status));
+        agents
     }
 
     /// The states the agents of `project` are in, each once, the most urgent first.
@@ -3024,9 +3024,9 @@ mod tab_tests {
     }
 
     #[test]
-    fn a_project_shows_every_agent_status_by_urgency() {
+    fn a_project_shows_every_agent_and_its_status_by_urgency() {
         let mut m = model(1);
-        assert!(m.project_agent_statuses(P).is_empty());
+        assert!(m.project_agents(P).is_empty());
         m.agents = HashMap::from([
             (SessionId(10), (AgentKind::Claude, AgentStatus::Working)),
             (
@@ -3037,14 +3037,17 @@ mod tab_tests {
             (SessionId(90), (AgentKind::Claude, AgentStatus::Idle)),
         ]);
         assert_eq!(
-            m.project_agent_statuses(P),
+            m.project_agents(P),
             [
-                AgentStatus::WaitingApproval,
-                AgentStatus::Working,
-                AgentStatus::Working,
+                (AgentKind::Agy, AgentStatus::WaitingApproval),
+                (AgentKind::Claude, AgentStatus::Working),
+                (AgentKind::Claude, AgentStatus::Working),
             ]
         );
-        assert_eq!(m.project_agent_statuses(Q), [AgentStatus::Idle]);
+        assert_eq!(
+            m.project_agents(Q),
+            [(AgentKind::Claude, AgentStatus::Idle)]
+        );
     }
 
     #[test]
