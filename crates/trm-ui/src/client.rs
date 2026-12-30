@@ -301,8 +301,12 @@ pub struct Model {
     /// The tab being closed, while the daemon or the user is asked about it.
     pub closing: Option<Closing>,
     pub focused: Option<SessionId>,
-    /// The agent running in each pane, if any, as last announced by the daemon.
+    /// The agent running in each pane, if any, as last announced by the daemon (with unseen
+    /// finished turns promoted to `Done` until the user acknowledges them).
     pub agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
+    /// Panes whose agent finished a turn and is shown as `Done` until the user interacts with
+    /// or switches to that pane while the window is active.
+    unseen_turns: HashSet<SessionId>,
     /// Latest structured status-line telemetry reported by `trm statusline` per pane.
     pub status_lines: HashMap<SessionId, AgentStatusLine>,
     /// Plan limits of the agents on the daemon host, in a fixed order.
@@ -396,6 +400,7 @@ impl Model {
             closing: None,
             focused: None,
             agents: HashMap::new(),
+            unseen_turns: HashSet::new(),
             status_lines: HashMap::new(),
             usage: Vec::new(),
             pane_git: HashMap::new(),
@@ -649,9 +654,46 @@ impl Model {
     fn drop_pane_state(&mut self, session: SessionId) {
         self.panes.remove(&session);
         self.agents.remove(&session);
+        self.unseen_turns.remove(&session);
         self.status_lines.remove(&session);
         self.pane_git.remove(&session);
         self.remove_pane_from_tabs(session);
+    }
+
+    fn apply_agent_status(&mut self, session: SessionId, agent: AgentKind, status: AgentStatus) {
+        let prev = self.agents.get(&session).map(|(_, s)| *s);
+        let next = match status {
+            AgentStatus::Idle
+                if matches!(
+                    prev,
+                    Some(AgentStatus::Working | AgentStatus::WaitingSubagents)
+                ) =>
+            {
+                self.unseen_turns.insert(session);
+                AgentStatus::Done
+            }
+            AgentStatus::Idle if self.unseen_turns.contains(&session) => AgentStatus::Done,
+            other => {
+                self.unseen_turns.remove(&session);
+                other
+            }
+        };
+        self.agents.insert(session, (agent, next));
+    }
+
+    fn acknowledge_agent(&mut self, session: SessionId) -> bool {
+        if self.unseen_turns.remove(&session) {
+            if let Some(entry) = self.agents.get_mut(&session) {
+                entry.1 = AgentStatus::Idle;
+                return true;
+            }
+            return false;
+        }
+        if matches!(self.agents.get(&session), Some((_, AgentStatus::Done))) {
+            self.agents.remove(&session);
+            return true;
+        }
+        false
     }
 }
 
@@ -1317,20 +1359,24 @@ impl Handle {
         let shown = model.active_layout().map(Layout::panes).unwrap_or_default();
         if shown.contains(&session) && model.focused != Some(session) {
             model.focused = Some(session);
-            // Looking at a pane acknowledges that its agent has finished.
-            let cleared_done = if matches!(model.agents.get(&session), Some((_, AgentStatus::Done)))
-            {
-                model.agents.remove(&session);
-                true
-            } else {
-                false
-            };
             drop(model);
-            let mut flags = DirtyFlags::TERMINAL.union(DirtyFlags::AGENTS);
-            if cleared_done {
-                flags = flags.union(DirtyFlags::PROJECTS);
-            }
-            self.shared.touch(flags);
+            self.shared.touch(DirtyFlags::TERMINAL.union(DirtyFlags::AGENTS));
+        }
+    }
+
+    /// Marks a pane's `Done` state as seen after an explicit user interaction (or pane switch)
+    /// while the window is active. Unseen finished turns return to `Idle`; exited agents are
+    /// cleared from the list.
+    pub fn acknowledge_agent(&self, session: SessionId) {
+        let mut model = lock(&self.shared.model);
+        let changed = model.acknowledge_agent(session);
+        drop(model);
+        if changed {
+            self.shared.touch(
+                DirtyFlags::TERMINAL
+                    .union(DirtyFlags::AGENTS)
+                    .union(DirtyFlags::PROJECTS),
+            );
         }
     }
 
@@ -2282,8 +2328,7 @@ impl Shared {
                 agent,
                 status,
             } => {
-                let mut model = lock(&self.model);
-                model.agents.insert(session, (agent, status));
+                lock(&self.model).apply_agent_status(session, agent, status);
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::AGENTS)
                     .union(DirtyFlags::PROJECTS)
@@ -3514,6 +3559,49 @@ mod tab_tests {
                 ClientMessage::ListProcesses,
             ] if *session == killed
         ));
+    }
+
+    #[test]
+    fn turn_end_stays_done_until_acknowledged_and_exit_clears() {
+        let mut m = Model::new_for_test();
+        let pane = SessionId(7);
+        let agent = AgentKind::Claude;
+
+        // Initial Idle stays Idle.
+        m.apply_agent_status(pane, agent, AgentStatus::Idle);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Idle)));
+
+        // Working -> Idle promotes to Done (even if focused).
+        m.focused = Some(pane);
+        m.apply_agent_status(pane, agent, AgentStatus::Working);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Working)));
+        m.apply_agent_status(pane, agent, AgentStatus::Idle);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
+
+        // Replayed Idle keeps Done until acknowledged.
+        m.apply_agent_status(pane, agent, AgentStatus::Idle);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
+
+        // Acknowledging an unseen turn drops it back to Idle (agent still running).
+        assert!(m.acknowledge_agent(pane));
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Idle)));
+        assert!(!m.acknowledge_agent(pane));
+
+        // WaitingSubagents -> Idle also promotes to Done.
+        m.apply_agent_status(pane, agent, AgentStatus::WaitingSubagents);
+        m.apply_agent_status(pane, agent, AgentStatus::Idle);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
+
+        // A new turn clears unseen Done straight to Working.
+        m.apply_agent_status(pane, agent, AgentStatus::Working);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Working)));
+        assert!(!m.unseen_turns.contains(&pane));
+
+        // Daemon-sent Done (agent process exited) is removed when acknowledged.
+        m.apply_agent_status(pane, agent, AgentStatus::Done);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
+        assert!(m.acknowledge_agent(pane));
+        assert!(!m.agents.contains_key(&pane));
     }
 
     #[test]

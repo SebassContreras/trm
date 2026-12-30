@@ -534,10 +534,10 @@ impl TerminalView {
             }
             Action::NextTab => self.cycle_tab(1),
             Action::PreviousTab => self.cycle_tab(-1),
-            Action::FocusLeft => self.move_focus(Direction::Left, cx),
-            Action::FocusRight => self.move_focus(Direction::Right, cx),
-            Action::FocusUp => self.move_focus(Direction::Up, cx),
-            Action::FocusDown => self.move_focus(Direction::Down, cx),
+            Action::FocusLeft => self.move_focus(Direction::Left, window, cx),
+            Action::FocusRight => self.move_focus(Direction::Right, window, cx),
+            Action::FocusUp => self.move_focus(Direction::Up, window, cx),
+            Action::FocusDown => self.move_focus(Direction::Down, window, cx),
             Action::ToggleCron => workbench::toggle_panel_by_name(
                 &self.workbench,
                 workbench::catalogue::CRON_PROJECT_PANEL_NAME,
@@ -713,13 +713,16 @@ impl TerminalView {
         }
     }
 
-    fn move_focus(&self, direction: Direction, cx: &App) {
+    fn move_focus(&self, direction: Direction, window: &Window, cx: &App) {
         let Some(from) = self.handle.read(|m| m.focused) else {
             return;
         };
         let placed = self.workbench.centre.read(cx).placed_panes();
         if let Some(target) = neighbor(placed, from, direction) {
             self.handle.focus(target);
+            if window.is_window_active() {
+                self.handle.acknowledge_agent(target);
+            }
         }
     }
 
@@ -774,6 +777,9 @@ impl TerminalView {
             return;
         };
         if let Some(bytes) = key_bytes(&key, app_cursor, kitty_keyboard) {
+            if window.is_window_active() {
+                self.handle.acknowledge_agent(session);
+            }
             self.handle.clear_selection(session);
             self.handle.send_input(session, bytes);
             cx.stop_propagation();

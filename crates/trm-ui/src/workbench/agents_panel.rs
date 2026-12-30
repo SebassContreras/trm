@@ -122,8 +122,11 @@ impl AgentsPanel {
                                     .child(status),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.handle.focus(session);
+                        if window.is_window_active() {
+                            this.handle.acknowledge_agent(session);
+                        }
                         cx.stop_propagation();
                         cx.notify();
                     })),
@@ -157,8 +160,11 @@ impl AgentsPanel {
             .flex_col()
             .gap(px(4.0))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.handle.focus(session);
+                if window.is_window_active() {
+                    this.handle.acknowledge_agent(session);
+                }
                 cx.notify();
             }))
             .child(header)

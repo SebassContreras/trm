@@ -913,10 +913,16 @@ impl Render for CentrePanel {
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             focus_handle.focus(window, cx);
                             this.on_pane_press(id, event);
+                            if window.is_window_active() {
+                                this.handle.acknowledge_agent(id);
+                            }
                             cx.notify();
                         }),
                     )
-                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
+                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                        if window.is_window_active() {
+                            this.handle.acknowledge_agent(id);
+                        }
                         this.on_pane_scroll(id, event, cx);
                     }))
                     .child(header)
