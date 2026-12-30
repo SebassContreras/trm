@@ -1116,6 +1116,11 @@ impl Handle {
         self.shared.touch(DirtyFlags::COMMANDS);
     }
 
+    pub fn forget_command_run(&self, run: CommandRunId) {
+        lock(&self.shared.model).command_runs.forget(run);
+        self.shared.touch(DirtyFlags::COMMANDS);
+    }
+
     /// Opens a shell like `launch_bottom` does, and writes `text` at its prompt without running it.
     pub fn paste_in_new_shell(&self, text: &str) {
         {

@@ -84,6 +84,22 @@ impl CommandRuns {
             *shown = !*shown;
         }
     }
+
+    /// Whether the last run ended well and nobody is reading its output, so it can be forgotten.
+    pub fn is_settled(&self, id: CommandRunId) -> bool {
+        matches!(
+            self.0.get(&id),
+            Some(CommandRun::Finished {
+                exit_code: Some(0),
+                shown: false,
+                ..
+            })
+        )
+    }
+
+    pub fn forget(&mut self, id: CommandRunId) {
+        self.0.remove(&id);
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +125,19 @@ mod tests {
             assert_eq!(shown(&runs), Some(expected));
             runs.toggle_output(ID);
             assert_eq!(shown(&runs), Some(!expected));
+        }
+    }
+
+    #[test]
+    fn only_a_success_with_its_output_closed_is_settled() {
+        let mut runs = CommandRuns::default();
+        for (exit_code, expected) in [(Some(0), true), (Some(2), false), (None, false)] {
+            assert!(runs.start(ID));
+            assert!(!runs.is_settled(ID), "it is still running");
+            runs.finish(ID, exit_code, "out".to_owned());
+            assert_eq!(runs.is_settled(ID), expected);
+            runs.toggle_output(ID);
+            assert!(!runs.is_settled(ID));
         }
     }
 

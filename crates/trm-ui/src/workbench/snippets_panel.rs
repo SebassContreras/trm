@@ -3,11 +3,11 @@
 //! A prompt goes to the agent in the focused pane. A command needs no pane: it runs in the
 //! background, or is pasted in a shell of its own.
 
-use std::{rc::Rc, time::Duration};
+use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, SharedString, Subscription,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, SharedString, Subscription, Task,
     WeakEntity, Window,
     assets::IconName,
     component::{
@@ -52,6 +52,8 @@ pub(crate) const SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// How long a new shell may take to say that its prompt is ready before a command is pasted
 /// anyway: `sh` never says it.
 const PROMPT_LIMIT: Duration = Duration::from_secs(5);
+/// How long the mark of a command that ended well stays. A failure stays until the next run.
+const SUCCESS_SHOWN: Duration = Duration::from_secs(5);
 /// Most height the output of a command takes before scrolling.
 const OUTPUT_HEIGHT: f32 = 240.0;
 
@@ -232,6 +234,8 @@ pub struct SnippetsPanel {
     form: Option<SnippetForm>,
     confirm: Option<DeleteConfirm>,
     error: Option<SharedString>,
+    /// The timers that take away the marks of the commands that ended well.
+    expiring: HashMap<u64, Task<()>>,
 }
 
 impl SnippetsPanel {
@@ -249,6 +253,7 @@ impl SnippetsPanel {
             form: None,
             confirm: None,
             error: None,
+            expiring: HashMap::new(),
         }
     }
 
@@ -346,10 +351,35 @@ impl SnippetsPanel {
         }
     }
 
+    /// Starts the time of each mark of success in sight. Opening its output or running the command
+    /// again stops it.
+    fn expire_successes(&mut self, cx: &mut Context<Self>) {
+        if self.store.kind() == SnippetKind::Prompt {
+            return;
+        }
+        for id in self.store.entries().iter().map(|entry| entry.id) {
+            let run = CommandRunId(id);
+            if !self.handle.read(|m| m.command_runs.is_settled(run)) {
+                self.expiring.remove(&id);
+                continue;
+            }
+            self.expiring.entry(id).or_insert_with(|| {
+                cx.spawn(async move |panel, cx| {
+                    cx.background_executor().timer(SUCCESS_SHOWN).await;
+                    _ = panel.update(cx, |panel, cx| {
+                        panel.handle.forget_command_run(run);
+                        cx.notify();
+                    });
+                })
+            });
+        }
+    }
+
     /// Runs a command in the background, or sends a prompt: writes it into the focused pane and
     /// presses Enter.
     fn run(&mut self, entry: &Snippet, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.kind() == SnippetKind::Command {
+            self.expiring.remove(&entry.id);
             self.handle.run_command(CommandRunId(entry.id), &entry.text);
         } else if let Some(session) = self.handle.write_to_focused(&entry.text) {
             self.centre_focus.focus(window, cx);
@@ -486,6 +516,7 @@ impl SnippetsPanel {
         )
         .icon(Icon::new(icon).text_color(color))
         .on_click(cx.listener(move |panel, _, _, cx| {
+            panel.expiring.remove(&id);
             panel.handle.toggle_command_output(CommandRunId(id));
             cx.notify();
         }));
@@ -651,6 +682,7 @@ fn snippet_menu(
 impl ToolPanel for SnippetsPanel {
     fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
+        self.expiring.clear();
     }
 }
 
@@ -704,6 +736,7 @@ impl Focusable for SnippetsPanel {
 
 impl Render for SnippetsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.expire_successes(cx);
         let has_target = self.has_target();
         let entries = self.store.entries();
         let warning = self.store.warning().map(|message| {
@@ -921,6 +954,52 @@ mod tests {
         assert!(has_output(cx));
         click(cx, ("snippet-result", 1u64));
         assert!(!has_output(cx));
+    }
+
+    /// Lets `time` pass with the panel in sight.
+    fn wait(cx: &mut VisualTestContext, time: Duration) {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.background_executor.advance_clock(time);
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_mark_of_a_success_goes_away_by_itself(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "cargo test");
+        let result = ("snippet-result", 1u64);
+        let almost = SUCCESS_SHOWN - Duration::from_secs(1);
+
+        click(cx, ("snippet", 1u64));
+        finish(&daemon, cx, Some(0), "42 passed");
+        wait(cx, almost);
+        assert!(is_shown(cx, result));
+        wait(cx, Duration::from_secs(1));
+        assert!(!is_shown(cx, result));
+
+        // The time of a run does not count for the next one.
+        click(cx, ("snippet", 1u64));
+        finish(&daemon, cx, Some(0), "42 passed");
+        wait(cx, almost);
+        click(cx, ("snippet", 1u64));
+        finish(&daemon, cx, Some(0), "42 passed");
+        wait(cx, almost);
+        assert!(is_shown(cx, result));
+
+        // Its output stays while it is open.
+        click(cx, result);
+        wait(cx, SUCCESS_SHOWN * 2);
+        assert!(has_output(cx));
+        click(cx, result);
+        wait(cx, SUCCESS_SHOWN);
+        assert!(!is_shown(cx, result));
+
+        // A failure waits for the user, also with its output closed.
+        click(cx, ("snippet", 1u64));
+        finish(&daemon, cx, Some(101), "1 failed");
+        click(cx, result);
+        wait(cx, SUCCESS_SHOWN * 2);
+        assert!(is_shown(cx, result));
     }
 
     #[gpui_kit::test]
