@@ -1,10 +1,14 @@
-//! Dockable Prompts and Commands panels: reusable texts that go into the focused pane.
+//! Dockable Prompts and Commands panels: reusable texts, one click away.
+//!
+//! A prompt goes to the agent in the focused pane. A command needs no pane: it runs in the
+//! background, or is pasted in a shell of its own.
 
 use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, SharedString, Subscription,
+    WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, Sizable as _,
@@ -16,22 +20,27 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        spinner::Spinner,
     },
     div,
-    prelude::{InteractiveElement as _, ParentElement as _, Styled as _},
+    prelude::{
+        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    },
     px, rems,
 };
+use trm_proto::CommandRunId;
 
 use super::{
     catalogue::{COMMANDS_PANEL_NAME, PROMPTS_PANEL_NAME},
     controls::{
-        CONTROL_HEIGHT, button_row, confirm_card, empty_state, keep_control_keys, notice,
-        text_button,
+        CONTROL_HEIGHT, button_row, code_block, confirm_card, empty_state, icon_button,
+        keep_control_keys, notice, text_button,
     },
     tool_panel::ToolPanel,
 };
 use crate::{
-    client::Handle,
+    client::{Handle, Model},
+    command_runs::CommandRun,
     snippets::{Snippet, SnippetKind, SnippetStore},
 };
 
@@ -40,13 +49,19 @@ const TEXT_ROWS: (usize, usize) = (3, 8);
 /// Short pause between bracketed-paste text and Enter so TUI agents (`claude`, `agy`, `opencode`)
 /// finish handling the paste event before receiving the submit keypress.
 pub(crate) const SUBMIT_DELAY: Duration = Duration::from_millis(50);
+/// How long a new shell may take to say that its prompt is ready before a command is pasted
+/// anyway: `sh` never says it.
+const PROMPT_LIMIT: Duration = Duration::from_secs(5);
+/// Most height the output of a command takes before scrolling.
+const OUTPUT_HEIGHT: f32 = 240.0;
 
 /// How a panel words what depends on the kind it lists.
 struct Wording {
     /// The noun at the start of a label.
     noun: &'static str,
-    /// The menu item that writes the text and presses Enter.
+    /// The menu item for what a click does.
     run: &'static str,
+    paste: &'static str,
     title_example: &'static str,
     text_hint: &'static str,
     empty: &'static str,
@@ -58,6 +73,7 @@ fn wording(kind: SnippetKind) -> Wording {
         SnippetKind::Prompt => Wording {
             noun: "Prompt",
             run: "Send",
+            paste: "Paste",
             title_example: "e.g. Commit and push",
             text_hint: "Prompt for the agent in the focused pane",
             empty: "Save prompts you reuse, and send or paste them into the focused pane.",
@@ -65,11 +81,12 @@ fn wording(kind: SnippetKind) -> Wording {
         },
         SnippetKind::Command => Wording {
             noun: "Command",
-            run: "Run",
+            run: "Run in background",
+            paste: "Paste in a new shell",
             title_example: "e.g. Run the tests",
-            text_hint: "Command for the shell in the focused pane",
-            empty: "Save commands you reuse, and run or paste them into the focused pane.",
-            no_target: "Focus a pane to run a command.",
+            text_hint: "Shell command, run in the folder of the project",
+            empty: "Save commands you reuse, and run them in the background or paste them in a new shell.",
+            no_target: "Open a project to run a command.",
         },
     }
 }
@@ -313,9 +330,31 @@ impl SnippetsPanel {
         cx.notify();
     }
 
-    /// Writes `text` into the focused pane and presses Enter.
-    fn run(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.handle.write_to_focused(text) {
+    /// Whether there is somewhere to send a prompt, or to run a command.
+    fn has_target(&self) -> bool {
+        let kind = self.store.kind();
+        self.handle.read(|m: &Model| match kind {
+            SnippetKind::Prompt => m.focused.is_some_and(|id| m.panes.contains_key(&id)),
+            SnippetKind::Command => m.active_project().is_some(),
+        })
+    }
+
+    /// The last run of a command. Prompts have none, and share their ids with the commands.
+    fn last_run(&self, id: u64) -> Option<CommandRun> {
+        match self.store.kind() {
+            SnippetKind::Prompt => None,
+            SnippetKind::Command => self
+                .handle
+                .read(|m| m.command_runs.get(CommandRunId(id)).cloned()),
+        }
+    }
+
+    /// Runs a command in the background, or sends a prompt: writes it into the focused pane and
+    /// presses Enter.
+    fn run(&mut self, entry: &Snippet, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.kind() == SnippetKind::Command {
+            self.handle.run_command(CommandRunId(entry.id), &entry.text);
+        } else if let Some(session) = self.handle.write_to_focused(&entry.text) {
             self.centre_focus.focus(window, cx);
             let handle = self.handle.clone();
             cx.spawn_in(window, async move |_, cx| {
@@ -327,14 +366,21 @@ impl SnippetsPanel {
         cx.notify();
     }
 
-    /// Writes `text` into the focused pane and leaves it there to be edited or sent by hand.
-    fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Writes the text into the focused pane, or a command into a new shell, and leaves it there
+    /// to be edited or sent by hand.
+    fn paste(&mut self, entry: &Snippet, window: &mut Window, cx: &mut Context<Self>) {
         // Without bracketed paste a line break at the end is an Enter, which would run it.
-        if self
-            .handle
-            .write_to_focused(text.trim_end_matches('\n'))
-            .is_some()
-        {
+        let text = entry.text.trim_end_matches('\n');
+        if self.store.kind() == SnippetKind::Command {
+            self.handle.paste_in_new_shell(text);
+            self.centre_focus.focus(window, cx);
+            let handle = self.handle.clone();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(PROMPT_LIMIT).await;
+                handle.paste_without_prompt();
+            })
+            .detach();
+        } else if self.handle.write_to_focused(text).is_some() {
             self.centre_focus.focus(window, cx);
         }
         cx.notify();
@@ -416,37 +462,133 @@ impl SnippetsPanel {
         .into_any_element()
     }
 
+    /// What a command that ended left: its result, and its output if it is open.
+    fn render_result(
+        &self,
+        id: u64,
+        exit_code: Option<i32>,
+        output: &str,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) -> (Button, Option<Div>) {
+        let theme = cx.theme();
+        let (icon, color, result) = match exit_code {
+            Some(0) => (IconName::CircleCheck, theme.success, "Finished".to_owned()),
+            Some(code) => (
+                IconName::CircleX,
+                theme.danger,
+                format!("Failed with code {code}"),
+            ),
+            None => (IconName::CircleX, theme.danger, "Did not finish".to_owned()),
+        };
+        let action = if shown { "Hide" } else { "Show" };
+        let toggle = icon_button(
+            ("snippet-result", id),
+            icon,
+            format!("{result}. {action} its output"),
+        )
+        .icon(Icon::new(icon).text_color(color))
+        .on_click(cx.listener(move |panel, _, _, cx| {
+            panel.handle.toggle_command_output(CommandRunId(id));
+            cx.notify();
+        }));
+        let output = match output.trim_end() {
+            "" => "(no output)".to_owned(),
+            text => text.to_owned(),
+        };
+        let details = shown.then(|| {
+            div()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .rounded(theme.radius)
+                .bg(theme.secondary)
+                .text_xs()
+                .child(result)
+                .child(
+                    div()
+                        .id(("snippet-output", id))
+                        .debug_selector(|| "snippet-output".to_owned())
+                        .max_h(px(OUTPUT_HEIGHT))
+                        .overflow_y_scroll()
+                        .child(code_block(output, cx)),
+                )
+        });
+        (toggle, details)
+    }
+
     /// The button of a snippet. A click runs it, and a right click opens its actions.
     fn render_row(&self, entry: &Snippet, has_target: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = entry.id;
         let panel = cx.weak_entity();
-        let run = wording(self.store.kind()).run;
+        let wording = wording(self.store.kind());
+        let last_run = self.last_run(id);
+        let running = matches!(last_run, Some(CommandRun::Running { .. }));
+        let (result, details) = match &last_run {
+            Some(CommandRun::Finished {
+                exit_code,
+                output,
+                shown,
+            }) => {
+                let (toggle, details) = self.render_result(id, *exit_code, output, *shown, cx);
+                (Some(toggle), details)
+            }
+            Some(CommandRun::Running { .. }) | None => (None, None),
+        };
         let entry = Rc::new(entry.clone());
         let button = Button::new(("snippet", id))
             .xsmall()
             .h(px(CONTROL_HEIGHT))
             .px(px(8.0))
-            .w_full()
+            .flex_1()
+            .flex_shrink(1.0)
             .min_w(px(0.0))
-            .disabled(!has_target)
-            .tooltip(entry.text.clone())
+            .disabled(!has_target || running)
+            .tooltip(if running {
+                format!("Running: {}", entry.text)
+            } else {
+                entry.text.clone()
+            })
             .child(
                 div()
                     .w_full()
                     .min_w(px(0.0))
-                    .truncate()
-                    .text_left()
-                    .child(entry.title.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_left()
+                            .child(entry.title.clone()),
+                    )
+                    .children(running.then(|| Spinner::new().xsmall())),
             )
             .on_click(cx.listener({
                 let entry = Rc::clone(&entry);
-                move |panel, _, window, cx| panel.run(&entry.text, window, cx)
+                move |panel, _, window, cx| panel.run(&entry, window, cx)
             }));
         div()
             .id(("snippet-row", id))
             .flex_none()
-            .child(button)
-            .context_menu(move |menu, _, _| snippet_menu(menu, &panel, &entry, run, has_target))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(button)
+                    .children(result),
+            )
+            .children(details)
+            .context_menu(move |menu, _, _| {
+                snippet_menu(menu, &panel, &entry, &wording, has_target, running)
+            })
             .into_any_element()
     }
 
@@ -466,13 +608,15 @@ impl SnippetsPanel {
     }
 }
 
-/// Fills the menu of a snippet. `run` names the action that also presses Enter.
+/// Fills the menu of a snippet. A command that is `running` can be stopped but not deleted, or
+/// nothing would be left to stop it with.
 fn snippet_menu(
     menu: PopupMenu,
     panel: &WeakEntity<SnippetsPanel>,
     entry: &Rc<Snippet>,
-    run: &'static str,
+    wording: &Wording,
     has_target: bool,
+    running: bool,
 ) -> PopupMenu {
     let item =
         |label: &'static str,
@@ -482,21 +626,18 @@ fn snippet_menu(
                 _ = panel.update(cx, |panel, cx| act(panel, &entry, window, cx));
             })
         };
-    menu.item(
-        item(run, |panel, entry, window, cx| {
-            panel.run(&entry.text, window, cx);
+    menu.item(if running {
+        item("Stop", |panel, entry, _, cx| {
+            panel.handle.stop_command(CommandRunId(entry.id));
+            cx.notify();
         })
-        .disabled(!has_target),
-    )
+    } else {
+        item(wording.run, SnippetsPanel::run).disabled(!has_target)
+    })
     .item(item("Copy", |_, entry, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(entry.text.clone()));
     }))
-    .item(
-        item("Paste", |panel, entry, window, cx| {
-            panel.paste(&entry.text, window, cx);
-        })
-        .disabled(!has_target),
-    )
+    .item(item(wording.paste, SnippetsPanel::paste).disabled(!has_target))
     .separator()
     .item(item("Edit", |panel, entry, window, cx| {
         panel.open_form(Some(entry), window, cx);
@@ -505,7 +646,8 @@ fn snippet_menu(
         item("Delete…", |panel, entry, window, cx| {
             panel.ask_delete(entry.id, entry.title.clone(), window, cx);
         })
-        .danger(),
+        .danger()
+        .disabled(running),
     )
 }
 
@@ -565,9 +707,7 @@ impl Focusable for SnippetsPanel {
 
 impl Render for SnippetsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_target = self
-            .handle
-            .read(|m| m.focused.is_some_and(|id| m.panes.contains_key(&id)));
+        let has_target = self.has_target();
         let entries = self.store.entries();
         let warning = self.store.warning().map(|message| {
             Alert::warning("snippets-warning", message.to_owned())
@@ -706,9 +846,9 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn saved(text: &str) -> SnippetStore {
+    fn saved(kind: SnippetKind, text: &str) -> SnippetStore {
         SnippetStore::in_memory(
-            SnippetKind::Command,
+            kind,
             vec![Snippet {
                 id: 1,
                 title: "Very long button title that must truncate cleanly".into(),
@@ -717,10 +857,191 @@ mod tests {
         )
     }
 
+    /// Ends the command as the daemon would.
+    fn finish(
+        daemon: &TestDaemon,
+        cx: &mut VisualTestContext,
+        exit_code: Option<i32>,
+        output: &str,
+    ) {
+        daemon.answer(ServerMessage::CommandFinished {
+            run: CommandRunId(1),
+            exit_code,
+            output: output.into(),
+        });
+        cx.run_until_parked();
+    }
+
+    fn has_output(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.debug_bounds("snippet-output").is_some()
+    }
+
+    /// The panel with one command, and a pane in which something else may be running.
+    fn open_commands<'a>(
+        daemon: &TestDaemon,
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> &'a mut VisualTestContext {
+        let handle = daemon.handle();
+        let store = saved(SnippetKind::Command, text);
+        let (_, cx) = open_narrow(daemon, cx, move |_, cx| {
+            SnippetsPanel::new(handle, store, cx.focus_handle(), cx)
+        });
+        attach_focused_pane(daemon, cx);
+        cx
+    }
+
+    #[gpui_kit::test]
+    fn a_command_runs_in_the_background_and_shows_only_its_failure(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "cargo test");
+        let run = ClientMessage::RunCommand {
+            run: CommandRunId(1),
+            project: ProjectId(1),
+            cwd: None,
+            command: "cargo test".into(),
+        };
+
+        // Nothing is typed in the pane, and one that is running is not started twice.
+        click(cx, ("snippet", 1u64));
+        cx.background_executor.advance_clock(SUBMIT_DELAY);
+        cx.run_until_parked();
+        assert_eq!(daemon.next_request().as_ref(), Some(&run));
+        click(cx, ("snippet", 1u64));
+        assert_eq!(daemon.next_request(), None);
+        assert!(!is_shown(cx, ("snippet-result", 1u64)));
+
+        finish(&daemon, cx, Some(0), "42 passed");
+        assert!(!has_output(cx));
+        click(cx, ("snippet-result", 1u64));
+        assert!(has_output(cx));
+
+        click(cx, ("snippet", 1u64));
+        assert_eq!(daemon.next_request().as_ref(), Some(&run));
+        assert!(!has_output(cx));
+        finish(&daemon, cx, Some(101), "1 failed");
+        assert!(has_output(cx));
+        click(cx, ("snippet-result", 1u64));
+        assert!(!has_output(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_running_command_is_stopped_from_its_menu(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "sleep 300");
+        click(cx, ("snippet", 1u64));
+        while daemon.next_request().is_some() {}
+
+        choose(cx, 1);
+        assert_eq!(
+            daemon.next_request(),
+            Some(ClientMessage::KillCommand {
+                run: CommandRunId(1)
+            })
+        );
+        finish(&daemon, cx, None, "killed by the user");
+        assert!(!is_shown(cx, ("snippet-result", 1u64)));
+        // The first action is the one that runs it again.
+        choose(cx, 1);
+        assert!(matches!(
+            daemon.next_request(),
+            Some(ClientMessage::RunCommand { .. })
+        ));
+    }
+
+    /// The shell that was asked for, as the daemon announces it.
+    fn open_shell(daemon: &TestDaemon, cx: &mut VisualTestContext) {
+        assert!(matches!(
+            daemon.next_request(),
+            Some(ClientMessage::CreatePane { command: None, .. })
+        ));
+        let pane = |id| Layout::Pane(SessionId(id));
+        daemon.answer(ServerMessage::PaneCreated {
+            pane: PaneInfo {
+                id: SessionId(2),
+                tab: TabId(1),
+                name: "pane-2".into(),
+                running: true,
+                pinned_cells: None,
+            },
+            tab: TabInfo {
+                id: TabId(1),
+                project: ProjectId(1),
+                title: "tab 1".into(),
+                layout: Some(Layout::Split {
+                    axis: trm_proto::SplitAxis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(pane(1)),
+                    second: Box::new(pane(2)),
+                }),
+            },
+        });
+        cx.run_until_parked();
+    }
+
+    fn typed(data: &[u8]) -> Option<ClientMessage> {
+        Some(ClientMessage::PtyInput {
+            session: SessionId(2),
+            data: data.to_vec(),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_pasted_command_waits_for_the_prompt_of_its_own_shell(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "cd /tmp\nls\n");
+        choose(cx, 3);
+        open_shell(&daemon, cx);
+
+        // Before the prompt, a line break would run the first line.
+        daemon.print(SessionId(2), b"Welcome\r\n");
+        assert_eq!(daemon.next_request(), None);
+        daemon.print(SessionId(2), b"\x1b[?2004h$ ");
+        assert_eq!(
+            daemon.next_request(),
+            typed(b"\x1b[200~cd /tmp\rls\x1b[201~")
+        );
+
+        // It is pasted once.
+        daemon.print(SessionId(2), b"\x1b[?2004h$ ");
+        cx.background_executor.advance_clock(PROMPT_LIMIT);
+        cx.run_until_parked();
+        assert_eq!(daemon.next_request(), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_shell_that_never_announces_its_prompt_gets_the_command_too(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "ls\n");
+        choose(cx, 3);
+        open_shell(&daemon, cx);
+        daemon.print(SessionId(2), b"$ ");
+        assert_eq!(daemon.next_request(), None);
+        cx.background_executor.advance_clock(PROMPT_LIMIT);
+        cx.run_until_parked();
+        assert_eq!(daemon.next_request(), typed(b"ls"));
+    }
+
+    #[gpui_kit::test]
+    fn the_command_of_a_shell_that_did_not_open_goes_nowhere_else(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let cx = open_commands(&daemon, cx, "ls");
+        choose(cx, 3);
+        daemon.answer(ServerMessage::Error(
+            trm_proto::ProtocolError::SessionStartFailed {
+                reason: "no more terminals".into(),
+            },
+        ));
+        open_shell(&daemon, cx);
+        daemon.print(SessionId(2), b"\x1b[?2004h$ ");
+        assert_eq!(daemon.next_request(), None);
+    }
+
     #[gpui_kit::test]
     fn every_control_fits_in_the_narrowest_dock(cx: &mut TestAppContext) {
         let daemon = TestDaemon::new();
-        let store = saved("Commit all staged changes and push to origin");
+        let store = saved(SnippetKind::Command, "cargo test --workspace");
         let handle = daemon.handle();
         let (panel, cx) = open_narrow(&daemon, cx, move |_, cx| {
             SnippetsPanel::new(handle, store, cx.focus_handle(), cx)
@@ -732,6 +1053,22 @@ mod tests {
             cx.run_until_parked();
             if width == MIN_DOCK_EXTENT {
                 assert_fit(cx, [ElementId::from(("snippet", 1u64))]);
+                click(cx, ("snippet", 1u64));
+                finish(
+                    &daemon,
+                    cx,
+                    Some(1),
+                    "a line of output much longer than the dock",
+                );
+                assert_fit(
+                    cx,
+                    [
+                        ElementId::from(("snippet", 1u64)),
+                        ElementId::from(("snippet-result", 1u64)),
+                    ],
+                );
+                let output = cx.debug_bounds("snippet-output");
+                assert!(output.is_some_and(|b| b.right() <= px(MIN_DOCK_EXTENT)));
             }
         }
 
@@ -864,7 +1201,12 @@ mod tests {
         let daemon = TestDaemon::new();
         let handle = daemon.handle();
         let (_, cx) = open_narrow(&daemon, cx, move |_, cx| {
-            SnippetsPanel::new(handle, saved("cargo test\n"), cx.focus_handle(), cx)
+            SnippetsPanel::new(
+                handle,
+                saved(SnippetKind::Prompt, "cargo test\n"),
+                cx.focus_handle(),
+                cx,
+            )
         });
         attach_focused_pane(&daemon, cx);
 
@@ -877,7 +1219,12 @@ mod tests {
         let daemon = TestDaemon::new();
         let handle = daemon.handle();
         let (_, cx) = open_narrow(&daemon, cx, move |_, cx| {
-            SnippetsPanel::new(handle, saved("cargo test"), cx.focus_handle(), cx)
+            SnippetsPanel::new(
+                handle,
+                saved(SnippetKind::Prompt, "cargo test"),
+                cx.focus_handle(),
+                cx,
+            )
         });
 
         // The actions that need a pane are disabled, so the first one that can be taken is Copy.

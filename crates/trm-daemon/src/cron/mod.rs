@@ -28,7 +28,7 @@ use std::{
 };
 
 use trm_proto::{
-    CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE,
+    CommandRunId, CronArtifactInfo, CronJobId, CronJobInfo, CronMode, CronRunId, CronRunStatus, DEFAULT_TIMEZONE,
     MAX_FS_READ, Placement, ProjectId, ProtocolError, SessionId,
     schedule::{Schedule, ScheduleError},
 };
@@ -89,16 +89,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What is running in the background: a scheduled job, or a command of a client's connection.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RunKey {
+    Cron(CronRunId),
+    Command(u64, CommandRunId),
+}
+
 struct RunningCron {
     project: Option<ProjectId>,
     marker: Marker,
     killed: Arc<AtomicBool>,
 }
 
-/// Tracks active background cron runs and allows manual triggers and force-kills.
+/// Tracks active background runs, of jobs and of clients' commands, and allows manual triggers
+/// and force-kills.
 #[derive(Default)]
 pub struct CronRegistry {
-    runs: Mutex<HashMap<CronRunId, RunningCron>>,
+    runs: Mutex<HashMap<RunKey, RunningCron>>,
     scheduler: OnceLock<Arc<Scheduler>>,
     runs_root: OnceLock<PathBuf>,
 }
@@ -193,9 +201,36 @@ impl CronRegistry {
     /// Force-kills a running background cron run and its descendants.
     /// Succeeds if the run has already finished.
     pub fn kill_run(&self, run: CronRunId) -> Result<(), ProtocolError> {
+        self.kill(RunKey::Cron(run))
+    }
+
+    /// Force-kills a command that `connection` started and its descendants.
+    /// Succeeds if it has already finished.
+    pub fn kill_command(&self, connection: u64, run: CommandRunId) -> Result<(), ProtocolError> {
+        self.kill(RunKey::Command(connection, run))
+    }
+
+    /// Runs `command` in `dir` and waits for it, at most as long as for a job. Returns its exit
+    /// code, if it ended by itself, and the end of its output.
+    pub fn run_command(
+        &self,
+        connection: u64,
+        run: CommandRunId,
+        project: ProjectId,
+        dir: &str,
+        command: &str,
+    ) -> (Option<i32>, String) {
+        let tracked = Some((RunKey::Command(connection, run), Some(project), self));
+        match execute(command, RUN_TIMEOUT, Some(dir), tracked, None) {
+            Ok(done) => (done.exit_code, done.summary),
+            Err(e) => (None, format!("could not run: {e}")),
+        }
+    }
+
+    fn kill(&self, key: RunKey) -> Result<(), ProtocolError> {
         let marker = {
             let runs = lock(&self.runs);
-            let Some(entry) = runs.get(&run) else {
+            let Some(entry) = runs.get(&key) else {
                 return Ok(());
             };
             entry.killed.store(true, Ordering::Release);
@@ -207,7 +242,7 @@ impl CronRegistry {
         Ok(())
     }
 
-    /// Force-kills all running background cron runs for `project`.
+    /// Force-kills everything running in the background for `project`.
     pub fn kill_project_runs(&self, project: ProjectId) -> Result<(), ProtocolError> {
         let markers: Vec<Marker> = {
             let runs = lock(&self.runs);
@@ -228,7 +263,7 @@ impl CronRegistry {
         Ok(())
     }
 
-    /// Returns whether any background cron run is active for `project`.
+    /// Returns whether anything is running in the background for `project`.
     pub fn has_running_for(&self, project: ProjectId) -> bool {
         lock(&self.runs)
             .values()
@@ -502,7 +537,7 @@ impl Scheduler {
             &shell_line,
             RUN_TIMEOUT,
             root.as_deref(),
-            Some((run, job.project, &self.registry)),
+            Some((RunKey::Cron(run), job.project, &self.registry)),
             workspace.as_ref().map(|ws| (job.id, run, ws)),
         );
         let artifact_count = workspace
@@ -754,7 +789,7 @@ fn execute(
     command: &str,
     timeout: Duration,
     root: Option<&str>,
-    tracked: Option<(CronRunId, Option<ProjectId>, &CronRegistry)>,
+    tracked: Option<(RunKey, Option<ProjectId>, &CronRegistry)>,
     workspace: Option<(CronJobId, CronRunId, &RunWorkspace)>,
 ) -> std::io::Result<Finished> {
     let token = reaper::new_token()?;

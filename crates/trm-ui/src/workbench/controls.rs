@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use trm_proto::AgentStatus;
 
-use crate::client::Status;
+use crate::{FONT_FAMILY, client::Status};
 
 /// Height of every control in a panel: small text, but a target that is easy to hit.
 pub const CONTROL_HEIGHT: f32 = 24.0;
@@ -114,6 +114,19 @@ pub fn section_heading(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// Commands and their output.
+pub fn code_block(text: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .p(px(8.0))
+        .rounded(theme.radius)
+        .bg(theme.background)
+        .font_family(FONT_FAMILY)
+        .text_xs()
+        .text_color(theme.foreground)
         .child(text.into())
 }
 

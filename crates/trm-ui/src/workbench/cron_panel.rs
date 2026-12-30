@@ -32,8 +32,8 @@ use trm_proto::{
 use super::{
     catalogue::{CRON_GLOBAL_PANEL_NAME, CRON_PROJECT_PANEL_NAME},
     controls::{
-        self, button_row, confirm_card, disclosure_icon, icon_button, keep_control_keys,
-        row_button, text_button,
+        self, button_row, code_block, confirm_card, disclosure_icon, icon_button,
+        keep_control_keys, row_button, text_button,
     },
     cron_form::{self, JobForm},
     tool_panel::ToolPanel,
@@ -68,19 +68,6 @@ fn run_icon(status: CronRunStatus, cx: &App) -> Icon {
         CronRunStatus::Skipped => (IconName::Minus, theme.muted_foreground),
     };
     Icon::new(icon).xsmall().text_color(color)
-}
-
-/// Commands and their output.
-fn code_block(text: impl Into<SharedString>, cx: &App) -> Div {
-    let theme = cx.theme();
-    div()
-        .p(px(8.0))
-        .rounded(theme.radius)
-        .bg(theme.background)
-        .font_family(FONT_FAMILY)
-        .text_xs()
-        .text_color(theme.foreground)
-        .child(text.into())
 }
 
 /// What the log of a run says, or why there is nothing yet.

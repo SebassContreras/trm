@@ -9,6 +9,7 @@ mod blocks;
 mod changes;
 mod client;
 mod closing;
+mod command_runs;
 mod commands;
 mod cron;
 mod daemons;
@@ -491,6 +492,8 @@ impl TerminalView {
         if dirty.contains(DirtyFlags::AGENTS) {
             self.workbench.agents.update(cx, |_, cx| cx.notify());
             self.workbench.prompts.update(cx, |_, cx| cx.notify());
+        }
+        if dirty.contains(DirtyFlags::AGENTS) || dirty.contains(DirtyFlags::COMMANDS) {
             self.workbench.commands.update(cx, |_, cx| cx.notify());
         }
         if dirty.contains(DirtyFlags::FILES) {
@@ -2120,7 +2123,7 @@ mod gpui_tests {
     }
 
     #[gpui_kit::test]
-    fn commands_panel_keeps_its_keys_and_writes_to_focused_pane(cx: &mut TestAppContext) {
+    fn commands_panel_keeps_its_keys_and_runs_in_the_background(cx: &mut TestAppContext) {
         check_snippets_panel(workbench::catalogue::COMMANDS_PANEL_NAME, cx);
     }
 
@@ -2169,6 +2172,19 @@ mod gpui_tests {
         assert_eq!(typed_into_shell(&daemon), "");
         cx.simulate_input("ls");
         assert_eq!(typed_into_shell(&daemon), "ls");
+
+        // A command runs in the background and leaves the terminal and the keyboard alone.
+        if panel == workbench::catalogue::COMMANDS_PANEL_NAME {
+            click(cx, ("snippet", 1u64).into());
+            let requests = commands(&daemon);
+            assert!(
+                matches!(&requests[..], [ClientMessage::RunCommand { command, .. }] if command == "git push"),
+                "{requests:?}"
+            );
+            cx.simulate_input("ls");
+            assert_eq!(typed_into_shell(&daemon), "ls");
+            return;
+        }
 
         // A click writes the text and presses Enter, and so does the first action.
         for from_menu in [false, true] {

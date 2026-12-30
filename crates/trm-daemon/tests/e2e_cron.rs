@@ -14,7 +14,7 @@ use std::{
 
 use tempfile::TempDir;
 use trm_proto::{
-    ClientMessage, CronCommand, CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus,
+    ClientMessage, CommandRunId, CronCommand, CronJobId, CronJobInfo, CronMode, CronRunInfo, CronRunStatus,
     MAX_CRON_COMMAND_LEN, MAX_CRON_TYPED_LEN, PROTOCOL_VERSION, ProjectId, ProtocolError, ServerMessage, SessionId, read_frame, write_frame,
 };
 
@@ -587,4 +587,88 @@ fn manual_run_fires_disabled_job_without_changing_schedule() -> TestResult {
     );
 
     Ok(())
+}
+
+#[test]
+fn a_command_of_a_client_runs_in_the_background_and_tells_how_it_ended() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let root = daemon.root()?;
+    let project = client.project("p", &root)?;
+    let run = |id: u64, project, command: &str| ClientMessage::RunCommand {
+        run: CommandRunId(id),
+        project,
+        cwd: None,
+        command: command.to_owned(),
+    };
+    let finished = |reply| match reply {
+        ServerMessage::CommandFinished {
+            run,
+            exit_code,
+            output,
+        } => Ok((run.0, exit_code, output)),
+        other => Err(format!("expected CommandFinished, got {other:?}")),
+    };
+
+    let done = finished(client.call(&run(1, project, "pwd; echo err >&2; exit 3"))?)?;
+    assert_eq!(done, (1, Some(3), format!("{root}\nerr\n")));
+
+    // What cannot start is told the same way, or the client would wait for it forever.
+    let (id, code, output) = finished(client.call(&run(2, ProjectId(99), "true"))?)?;
+    assert_eq!((id, code), (2, None));
+    assert!(output.contains("no such project"), "{output}");
+
+    // One that goes on does not hold up the rest, and another client cannot end it.
+    let marker = daemon.dir.path().join("started");
+    let long = format!("echo > {}; sleep 300", marker.display());
+    write_frame(&mut client.stream, &run(3, project, &long))?;
+    eventually("the long command", || Ok(marker.exists().then_some(())))?;
+    let kill = ClientMessage::KillCommand {
+        run: CommandRunId(3),
+    };
+    let mut other = daemon.client()?;
+    write_frame(&mut other.stream, &kill)?;
+    assert!(matches!(
+        other.call(&ClientMessage::Ping { seq: 1 })?,
+        ServerMessage::Pong { seq: 1 }
+    ));
+    assert_eq!(finished(client.call(&run(4, project, "true"))?)?.0, 4);
+
+    let (id, code, output) = finished(client.call(&kill)?)?;
+    assert_eq!((id, code), (3, None));
+    assert!(output.contains("killed by the user"), "{output}");
+    // Nothing of this is a job, so it leaves no history.
+    assert!(client.runs(None)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_client_that_leaves_is_let_go_while_its_command_goes_on() -> TestResult {
+    let daemon = Daemon::start()?;
+    let mut client = daemon.client()?;
+    let project = client.project("p", &daemon.root()?)?;
+    let dir = daemon.dir.path();
+    let (started, gone, ended) = (dir.join("started"), dir.join("gone"), dir.join("ended"));
+    write_frame(
+        &mut client.stream,
+        &ClientMessage::RunCommand {
+            run: CommandRunId(1),
+            project,
+            cwd: None,
+            command: format!(
+                "echo > {}; until [ -e {} ]; do sleep 0.1; done; echo > {}",
+                started.display(),
+                gone.display(),
+                ended.display()
+            ),
+        },
+    )?;
+    eventually("the command", || Ok(started.exists().then_some(())))?;
+
+    // The daemon closes its end at once instead of when the command ends.
+    client.stream.shutdown(std::net::Shutdown::Write)?;
+    client.stream.set_read_timeout(Some(TIMEOUT))?;
+    assert!(read_frame::<ServerMessage, _>(&mut client.stream)?.is_none());
+    fs::write(&gone, "")?;
+    eventually("the end of the command", || Ok(ended.exists().then_some(())))
 }

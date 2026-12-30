@@ -28,7 +28,8 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use trm_proto::{
-    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, AgentUsage, ClientMessage, CronArtifactInfo,
+    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, AgentUsage, ClientMessage, CommandRunId,
+    CronArtifactInfo,
     CronJobId, CronJobInfo, CronMode, CronRunId, CronRunInfo, FrameError, Layout,
     PROTOCOL_VERSION, PaneGitInfo, PaneInfo,
     Placement, ProcessInfo, ProjectId, ProjectInfo, ProtocolError, ServerMessage, SessionId,
@@ -39,6 +40,7 @@ use trm_proto::{
 use crate::{
     changes::{DiffView, GitView},
     closing::{self, CloseTarget, Closing},
+    command_runs::CommandRuns,
     askpass::{self, Answers},
     daemons::DaemonTransport,
     files::{Listing, Preview, parent_of},
@@ -185,6 +187,8 @@ pub struct PaneView {
     pub rows: u16,
     /// The daemon has been asked to attach us, so resizes are accepted.
     ready: bool,
+    /// Text to paste as soon as the shell of this new pane shows its prompt.
+    waiting_paste: Option<String>,
 }
 
 impl PaneView {
@@ -213,6 +217,7 @@ impl PaneView {
             cols,
             rows,
             ready: false,
+            waiting_paste: None,
         }
     }
 
@@ -348,6 +353,10 @@ pub struct Model {
     pending_template_for_root: Option<String>,
     /// Command and optional worktree cwd waiting for `TabCreated` when launching with no open tabs.
     pending_launch: Option<(ProjectId, Option<Vec<String>>, Option<String>)>,
+    /// Texts for the shells that have been asked for and are not there yet, oldest first.
+    pending_pastes: VecDeque<String>,
+    /// The commands of the Commands panel, which run without a pane.
+    pub command_runs: CommandRuns,
 }
 
 /// Every agent state, the one that needs the user most first.
@@ -415,6 +424,8 @@ impl Model {
             apply_global_template_on_add: false,
             pending_template_for_root: None,
             pending_launch: None,
+            pending_pastes: VecDeque::new(),
+            command_runs: CommandRuns::default(),
         }
     }
 
@@ -675,7 +686,8 @@ impl DirtyFlags {
     pub const PROCESSES: Self = Self(1 << 7);
     pub const SETTINGS: Self = Self(1 << 8);
     pub const USAGE: Self = Self(1 << 9);
-    pub const ALL: Self = Self((1 << 10) - 1);
+    pub const COMMANDS: Self = Self(1 << 10);
+    pub const ALL: Self = Self((1 << 11) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1069,6 +1081,62 @@ impl Handle {
         })?;
         self.send_paste(session, &crate::keys::paste_bytes(text, bracketed));
         Some(session)
+    }
+
+    /// Runs a command without a pane in the active project, or in the worktree chosen for it.
+    /// Does nothing if the previous run is still going.
+    pub fn run_command(&self, run: CommandRunId, command: &str) {
+        let request = {
+            let mut model = lock(&self.shared.model);
+            let Some(project) = model.active_project() else {
+                return;
+            };
+            if matches!(model.status, Status::Failed(_)) || !model.command_runs.start(run) {
+                return;
+            }
+            ClientMessage::RunCommand {
+                run,
+                project,
+                cwd: model.launch_worktree.get(&project).cloned(),
+                command: command.to_owned(),
+            }
+        };
+        self.shared.post(request);
+        self.shared.touch(DirtyFlags::COMMANDS);
+    }
+
+    pub fn stop_command(&self, run: CommandRunId) {
+        lock(&self.shared.model).command_runs.stop(run);
+        self.shared.post(ClientMessage::KillCommand { run });
+        self.shared.touch(DirtyFlags::COMMANDS);
+    }
+
+    pub fn toggle_command_output(&self, run: CommandRunId) {
+        lock(&self.shared.model).command_runs.toggle_output(run);
+        self.shared.touch(DirtyFlags::COMMANDS);
+    }
+
+    /// Opens a shell like `launch_bottom` does, and writes `text` at its prompt without running it.
+    pub fn paste_in_new_shell(&self, text: &str) {
+        {
+            let mut model = lock(&self.shared.model);
+            if model.active_project().is_none() {
+                return;
+            }
+            model.pending_pastes.push_back(text.to_owned());
+        }
+        self.launch_bottom(None);
+    }
+
+    /// Pastes what is still waiting for a prompt, for shells that never say that theirs is ready.
+    pub fn paste_without_prompt(&self) {
+        let waiting: Vec<SessionId> = self.read(|m| {
+            let waits = m.panes.iter().filter(|(_, p)| p.waiting_paste.is_some());
+            waits.map(|(id, _)| *id).collect()
+        });
+        for session in waiting {
+            self.shared.paste_waiting(session, true);
+        }
     }
 
     /// Resizes a pane locally and tells the daemon. No-op if the size is unchanged or the
@@ -1788,9 +1856,40 @@ impl Shared {
 
     fn fail(&self, message: String) {
         crate::daemons::log_event(&format!("daemon error: {message}"));
-        lock(&self.model).status = Status::Failed(message.clone());
+        {
+            let mut model = lock(&self.model);
+            model.status = Status::Failed(message.clone());
+            model.command_runs.connection_lost();
+            model.pending_pastes.clear();
+        }
         self.abort_browse(&message);
         self.touch(DirtyFlags::ALL);
+    }
+
+    /// Pastes the text that waits for the shell of `session`, if there is one and the shell is
+    /// ready: it turns bracketed paste on at its prompt. Before that, the terminal would take
+    /// each line break as an Enter. `anyway` skips that check.
+    fn paste_waiting(&self, session: SessionId, anyway: bool) {
+        let bytes = {
+            let mut model = lock(&self.model);
+            let Some(pane) = model.panes.get_mut(&session) else {
+                return;
+            };
+            let bracketed = pane.term.mode().contains(TermMode::BRACKETED_PASTE);
+            if !bracketed && !anyway {
+                return;
+            }
+            let Some(text) = pane.waiting_paste.take() else {
+                return;
+            };
+            crate::keys::paste_bytes(&text, bracketed)
+        };
+        for chunk in bytes.chunks(PASTE_CHUNK) {
+            self.post(ClientMessage::PtyInput {
+                session,
+                data: chunk.to_vec(),
+            });
+        }
     }
 
     fn close(&self, target: CloseTarget) {
@@ -2037,6 +2136,11 @@ impl Shared {
                 model.replace_tab(tab);
                 model.active_tab = Some(tab_id);
                 model.focused = Some(id);
+                if let Some(text) = model.pending_pastes.pop_front()
+                    && let Some(pane) = model.panes.get_mut(&id)
+                {
+                    pane.waiting_paste = Some(text);
+                }
                 DirtyFlags::TERMINAL
                     .union(DirtyFlags::PROJECTS)
                     .union(DirtyFlags::AGENTS)
@@ -2107,6 +2211,7 @@ impl Shared {
                 ) {
                     processor.advance(&mut pane.term, &data);
                 }
+                self.paste_waiting(session, false);
                 DirtyFlags::TERMINAL
             }
             // A full state transfer: the data starts with a terminal reset.
@@ -2124,6 +2229,7 @@ impl Shared {
                     pane.resize_local(cols, rows);
                     processor.advance(&mut pane.term, &data);
                 }
+                self.paste_waiting(session, false);
                 DirtyFlags::TERMINAL
             }
             ServerMessage::TabActivity {
@@ -2393,9 +2499,21 @@ impl Shared {
                 self.finish_browse(Err(e.to_string()));
                 DirtyFlags::NONE
             }
+            ServerMessage::CommandFinished {
+                run,
+                exit_code,
+                output,
+            } => {
+                lock(&self.model)
+                    .command_runs
+                    .finish(run, exit_code, output);
+                DirtyFlags::COMMANDS
+            }
             ServerMessage::Error(e) => {
                 crate::daemons::log_event(&format!("rpc error: {e}"));
                 let mut model = lock(&self.model);
+                // It may be about the shell they wait for, and the next pane is not theirs.
+                model.pending_pastes.clear();
                 model.git_fetching = false;
                 // Someone else closed it while the user was being asked.
                 let gone = match e {

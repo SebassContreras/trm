@@ -152,10 +152,13 @@ fn handle_connection(
     let write_half = stream.try_clone()?;
     let (queue, outbound) = sync_channel::<ServerMessage>(OUTBOUND_QUEUE);
     let writer = thread::spawn(move || write_loop(write_half, &outbound));
+    // The writer ends when nobody can send to it any more, so what may outlive the connection
+    // (a command in the background) only holds this weakly.
+    let queue = Arc::new(queue);
 
     let (slow_tx, slow_rx) = sync_channel::<SlowRpc>(SLOW_RPC_QUEUE);
     let slow_sessions = Arc::clone(sessions);
-    let slow_queue = queue.clone();
+    let slow_queue = SyncSender::clone(&queue);
     let slow_worker = thread::spawn(move || slow_rpc_loop(&slow_sessions, &slow_queue, &slow_rx));
 
     let mut attached: Vec<SessionId> = Vec::new();
@@ -326,7 +329,7 @@ struct ConnCtx<'a> {
     sessions: &'a Arc<Sessions>,
     cron: &'a Arc<cron::CronRegistry>,
     connection: u64,
-    queue: &'a SyncSender<ServerMessage>,
+    queue: &'a Arc<SyncSender<ServerMessage>>,
     slow_tx: &'a SyncSender<SlowRpc>,
     attached: &'a mut Vec<SessionId>,
     watches: &'a mut files::Watches,
@@ -631,7 +634,7 @@ fn serve_requests(
                 Ok(found) => {
                     // `Attached` goes first; the session then queues the `Snapshot` after it.
                     send(queue, ServerMessage::Attached { session })?;
-                    found.attach(connection, queue.clone());
+                    found.attach(connection, SyncSender::clone(queue));
                     attached.retain(|&id| id != session);
                     attached.push(session);
                     sessions.nudge_git_monitor();
@@ -764,6 +767,38 @@ fn serve_requests(
                 cron.run_now(job)
                     .map(|(run, pane)| ServerMessage::CronJobTriggered { job, run, pane }),
             )?,
+            ClientMessage::RunCommand {
+                run,
+                project,
+                cwd,
+                command,
+            } => {
+                let (sessions, cron) = (Arc::clone(sessions), Arc::clone(cron));
+                let queue = Arc::downgrade(queue);
+                thread::spawn(move || {
+                    // Never anywhere else, like the home directory: the command may delete files.
+                    let dir = project_root(&sessions, project).and_then(|root| {
+                        git::validate_pane_cwd(&root, cwd.as_deref().unwrap_or(&root))
+                    });
+                    let (exit_code, output) = match dir {
+                        Ok(dir) => cron.run_command(connection, run, project, &dir, &command),
+                        Err(e) => (None, format!("could not run: {e}")),
+                    };
+                    if let Some(queue) = queue.upgrade() {
+                        // The client may leave right now; then nobody is waiting for this.
+                        let _ = queue.send(ServerMessage::CommandFinished {
+                            run,
+                            exit_code,
+                            output,
+                        });
+                    }
+                });
+            }
+            ClientMessage::KillCommand { run } => {
+                if let Err(e) = cron.kill_command(connection, run) {
+                    reply_error(queue, "kill command", e)?;
+                }
+            }
             ClientMessage::ListCronRunArtifacts { run } => reply(
                 queue,
                 cron.list_run_artifacts(run)

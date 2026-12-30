@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 27;
+pub const PROTOCOL_VERSION: u16 = 28;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -105,6 +105,11 @@ pub struct CronJobId(pub u64);
 /// One execution of a scheduled job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CronRunId(pub u64);
+
+/// One command running in the background for a client. The client chooses it, different from
+/// those of the other commands it has running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CommandRunId(pub u64);
 
 /// How a job runs when it fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1281,6 +1286,20 @@ pub enum ClientMessage {
     RunCronJob {
         job: CronJobId,
     },
+    /// Runs a shell command without a pane, in `cwd` (the project's root or one of its git
+    /// worktrees; `None` uses the root). Answered with `CommandFinished` when it ends, however
+    /// it ends. It goes on if the client leaves.
+    RunCommand {
+        run: CommandRunId,
+        project: ProjectId,
+        cwd: Option<String>,
+        command: String,
+    },
+    /// Force-ends a command of this connection and its descendants; `CommandFinished` follows.
+    /// Does nothing if it already ended.
+    KillCommand {
+        run: CommandRunId,
+    },
     /// Lists regular files inside a background cron run's `artifacts/` directory.
     ListCronRunArtifacts {
         run: CronRunId,
@@ -1646,6 +1665,14 @@ pub enum ServerMessage {
     /// Answer to `KillCronRun`.
     CronRunKilled {
         run: CronRunId,
+    },
+    /// A command of `RunCommand` ended, or could not start.
+    CommandFinished {
+        run: CommandRunId,
+        /// `None` if it did not start or was killed; `output` says why.
+        exit_code: Option<i32>,
+        /// The end of what it printed, errors included.
+        output: String,
     },
     /// A launched command exited quickly with an error before the user could see it.
     LaunchFailed {
