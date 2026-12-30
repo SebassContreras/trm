@@ -1,10 +1,10 @@
-//! Dockable Prompts panel: reusable prompt buttons that send into the focused pane.
+//! Dockable Prompts and Commands panels: reusable texts that go into the focused pane.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Render, SharedString, Subscription, Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, Sizable as _,
@@ -14,7 +14,7 @@ use gpui_kit::{
         empty::{Empty, EmptyContent},
         form::{field, v_form},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
     div,
@@ -23,45 +23,81 @@ use gpui_kit::{
 };
 
 use super::{
-    catalogue::PROMPTS_PANEL_NAME,
+    catalogue::{COMMANDS_PANEL_NAME, PROMPTS_PANEL_NAME},
     controls::{
-        CONTROL_HEIGHT, button_row, confirm_card, empty_state, icon_button, keep_control_keys,
-        notice, text_button,
+        CONTROL_HEIGHT, button_row, confirm_card, empty_state, keep_control_keys, notice,
+        text_button,
     },
     tool_panel::ToolPanel,
 };
 use crate::{
     client::Handle,
-    prompts::{PromptEntry, PromptStore},
+    snippets::{Snippet, SnippetKind, SnippetStore},
 };
 
-/// Fewest and most rows the prompt textarea shows before scrolling.
-const PROMPT_ROWS: (usize, usize) = (3, 8);
+/// Fewest and most rows the text field shows before scrolling.
+const TEXT_ROWS: (usize, usize) = (3, 8);
 /// Short pause between bracketed-paste text and Enter so TUI agents (`claude`, `agy`, `opencode`)
 /// finish handling the paste event before receiving the submit keypress.
 pub(crate) const SUBMIT_DELAY: Duration = Duration::from_millis(50);
 
-struct PromptForm {
+/// How a panel words what depends on the kind it lists.
+struct Wording {
+    /// The noun at the start of a label.
+    noun: &'static str,
+    /// The menu item that writes the text and presses Enter.
+    run: &'static str,
+    title_example: &'static str,
+    text_hint: &'static str,
+    empty: &'static str,
+    no_target: &'static str,
+}
+
+fn wording(kind: SnippetKind) -> Wording {
+    match kind {
+        SnippetKind::Prompt => Wording {
+            noun: "Prompt",
+            run: "Send",
+            title_example: "e.g. Commit and push",
+            text_hint: "Prompt for the agent in the focused pane",
+            empty: "Save prompts you reuse, and send or paste them into the focused pane.",
+            no_target: "Focus a pane to send a prompt.",
+        },
+        SnippetKind::Command => Wording {
+            noun: "Command",
+            run: "Run",
+            title_example: "e.g. Run the tests",
+            text_hint: "Command for the shell in the focused pane",
+            empty: "Save commands you reuse, and run or paste them into the focused pane.",
+            no_target: "Focus a pane to run a command.",
+        },
+    }
+}
+
+struct SnippetForm {
+    kind: SnippetKind,
     editing: Option<u64>,
     title: Entity<InputState>,
-    prompt: Entity<TextareaState>,
+    text: Entity<TextareaState>,
     error: Option<SharedString>,
     /// Holds Tab inside the form so it cannot wander into the terminal.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
-impl PromptForm {
+impl SnippetForm {
     fn new(
-        entry: Option<&PromptEntry>,
+        kind: SnippetKind,
+        entry: Option<&Snippet>,
         window: &mut Window,
-        cx: &mut Context<PromptsPanel>,
+        cx: &mut Context<SnippetsPanel>,
     ) -> Self {
+        let wording = wording(kind);
         let mut subscriptions = Vec::new();
         let initial_title = entry.map(|e| e.title.clone()).unwrap_or_default();
         let title = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("e.g. Commit and push")
+                .placeholder(wording.title_example)
                 .default_value(initial_title)
         });
         subscriptions.push(cx.subscribe_in(
@@ -74,18 +110,18 @@ impl PromptForm {
             },
         ));
 
-        let initial_prompt = entry.map(|e| e.prompt.clone()).unwrap_or_default();
-        let prompt = cx.new(|cx| {
+        let initial_text = entry.map(|e| e.text.clone()).unwrap_or_default();
+        let text = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
-                .placeholder("Prompt to send to the focused pane (Ctrl+Enter saves)")
-                .auto_grow(PROMPT_ROWS.0, PROMPT_ROWS.1);
-            if !initial_prompt.is_empty() {
-                state.set_value(initial_prompt, window, cx);
+                .placeholder(wording.text_hint)
+                .auto_grow(TEXT_ROWS.0, TEXT_ROWS.1);
+            if !initial_text.is_empty() {
+                state.set_value(initial_text, window, cx);
             }
             state
         });
         subscriptions.push(cx.subscribe_in(
-            &prompt,
+            &text,
             window,
             |panel, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter {
@@ -97,20 +133,22 @@ impl PromptForm {
         ));
 
         Self {
+            kind,
             editing: entry.map(|e| e.id),
             title,
-            prompt,
+            text,
             error: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
 
-    fn render(&self, cx: &mut Context<PromptsPanel>) -> AnyElement {
+    fn render(&self, cx: &mut Context<SnippetsPanel>) -> AnyElement {
         let (heading, save_label) = if self.editing.is_some() {
-            ("Edit prompt", "Save changes")
+            (format!("Edit {}", self.kind), "Save changes".to_owned())
         } else {
-            ("Add prompt", "Add prompt")
+            let add = format!("Add {}", self.kind);
+            (add.clone(), add)
         };
         let fields = v_form()
             .label_text_size(rems(0.75))
@@ -118,14 +156,14 @@ impl PromptForm {
                 field().label("Title").child(
                     Input::new(&self.title)
                         .small()
-                        .aria_label("Prompt title"),
+                        .aria_label(format!("{} title", wording(self.kind).noun)),
                 ),
             )
             .child(
                 field()
-                    .label("Prompt")
-                    .child(Textarea::new(&self.prompt).small())
-                    .description("Sent to the focused pane when clicked. Ctrl+Enter saves."),
+                    .label(wording(self.kind).noun)
+                    .child(Textarea::new(&self.text).small())
+                    .description("Ctrl+Enter saves."),
             );
 
         div()
@@ -142,26 +180,26 @@ impl PromptForm {
             .children(
                 self.error
                     .clone()
-                    .map(|error| Alert::error("prompt-form-error", error).small().text_xs()),
+                    .map(|error| Alert::error("snippets-form-error", error).small().text_xs()),
             )
             .child(
                 button_row()
                     .child(
-                        text_button("prompts-form-cancel", "Cancel").on_click(cx.listener(
+                        text_button("snippets-form-cancel", "Cancel").on_click(cx.listener(
                             |panel, _, window, cx| {
                                 panel.close_form(window, cx);
                             },
                         )),
                     )
                     .child(
-                        text_button("prompts-form-save", save_label)
+                        text_button("snippets-form-save", save_label)
                             .primary()
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.save_form(window, cx);
                             })),
                     ),
             )
-            .focus_trap("prompt-form", &self.focus)
+            .focus_trap("snippets-form", &self.focus)
             .into_any_element()
     }
 }
@@ -172,20 +210,20 @@ struct DeleteConfirm {
     focus: FocusHandle,
 }
 
-pub struct PromptsPanel {
+pub struct SnippetsPanel {
     handle: Handle,
-    store: PromptStore,
+    store: SnippetStore,
     focus: FocusHandle,
     centre_focus: FocusHandle,
-    form: Option<PromptForm>,
+    form: Option<SnippetForm>,
     confirm: Option<DeleteConfirm>,
     error: Option<SharedString>,
 }
 
-impl PromptsPanel {
+impl SnippetsPanel {
     pub fn new(
         handle: Handle,
-        store: PromptStore,
+        store: SnippetStore,
         centre_focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -202,12 +240,12 @@ impl PromptsPanel {
 
     fn open_form(
         &mut self,
-        entry: Option<&PromptEntry>,
+        entry: Option<&Snippet>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.confirm = None;
-        let form = PromptForm::new(entry, window, cx);
+        let form = SnippetForm::new(self.store.kind(), entry, window, cx);
         form.title.update(cx, |title, cx| title.focus(window, cx));
         self.form = Some(form);
         cx.notify();
@@ -232,10 +270,10 @@ impl PromptsPanel {
             return;
         };
         let title = form.title.read(cx).value().to_string();
-        let prompt = form.prompt.read(cx).value().to_string();
+        let text = form.text.read(cx).value().to_string();
         let result = match form.editing {
-            Some(id) => self.store.update(id, title, prompt).map(|_| ()),
-            None => self.store.add(title, prompt).map(|_| ()),
+            Some(id) => self.store.update(id, title, text).map(|_| ()),
+            None => self.store.add(title, text).map(|_| ()),
         };
         match result {
             Ok(()) => {
@@ -275,7 +313,8 @@ impl PromptsPanel {
         cx.notify();
     }
 
-    fn trigger_prompt(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Writes `text` into the focused pane and presses Enter.
+    fn run(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.handle.write_to_focused(text) {
             self.centre_focus.focus(window, cx);
             let handle = self.handle.clone();
@@ -284,6 +323,19 @@ impl PromptsPanel {
                 handle.send_input(session, b"\r".to_vec());
             })
             .detach();
+        }
+        cx.notify();
+    }
+
+    /// Writes `text` into the focused pane and leaves it there to be edited or sent by hand.
+    fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Without bracketed paste a line break at the end is an Enter, which would run it.
+        if self
+            .handle
+            .write_to_focused(text.trim_end_matches('\n'))
+            .is_some()
+        {
+            self.centre_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -326,23 +378,28 @@ impl PromptsPanel {
     }
 
     fn render_confirm(&self, confirm: &DeleteConfirm, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.store.kind();
         confirm_card(
-            "Delete prompt?",
-            format!("Remove \"{}\" from your saved prompts.", confirm.title),
+            format!("Delete {kind}?"),
+            format!(
+                "Remove \"{}\" from your saved {}.",
+                confirm.title,
+                kind.plural()
+            ),
             cx,
         )
         .m(px(0.0))
         .child(
             button_row()
                 .child(
-                    text_button("prompts-delete-cancel", "Cancel").on_click(cx.listener(
+                    text_button("snippets-delete-cancel", "Cancel").on_click(cx.listener(
                         |panel, _, window, cx| {
                             panel.close_confirm(window, cx);
                         },
                     )),
                 )
                 .child(
-                    text_button("prompts-delete-confirm", "Delete prompt")
+                    text_button("snippets-delete-confirm", format!("Delete {kind}"))
                         .danger()
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.confirm_delete(window, cx);
@@ -355,33 +412,24 @@ impl PromptsPanel {
                 cx.stop_propagation();
             }
         }))
-        .focus_trap("prompt-delete-confirm", &confirm.focus)
+        .focus_trap("snippets-delete-question", &confirm.focus)
         .into_any_element()
     }
 
-    fn render_prompt_row(
-        &self,
-        entry: &PromptEntry,
-        has_target: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The button of a snippet. A click runs it, and a right click opens its actions.
+    fn render_row(&self, entry: &Snippet, has_target: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = entry.id;
-        let prompt_text = entry.prompt.clone();
-        let tooltip: SharedString = if has_target {
-            entry.prompt.clone().into()
-        } else {
-            "Focus a pane to send this prompt".into()
-        };
-
-        let run = Button::new(("prompt-run", id))
+        let panel = cx.weak_entity();
+        let run = wording(self.store.kind()).run;
+        let entry = Rc::new(entry.clone());
+        let button = Button::new(("snippet", id))
             .xsmall()
             .h(px(CONTROL_HEIGHT))
             .px(px(8.0))
-            .flex_1()
-            .flex_shrink(1.0)
+            .w_full()
             .min_w(px(0.0))
             .disabled(!has_target)
-            .tooltip(tooltip)
+            .tooltip(entry.text.clone())
             .child(
                 div()
                     .w_full()
@@ -390,53 +438,24 @@ impl PromptsPanel {
                     .text_left()
                     .child(entry.title.clone()),
             )
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                panel.trigger_prompt(&prompt_text, window, cx);
+            .on_click(cx.listener({
+                let entry = Rc::clone(&entry);
+                move |panel, _, window, cx| panel.run(&entry.text, window, cx)
             }));
-
-        let panel_ref = cx.weak_entity();
-        let edited = entry.clone();
-        let delete_title = entry.title.clone();
-        let menu = icon_button(("prompt-menu", id), IconName::Ellipsis, "Prompt actions")
-            .dropdown_menu(move |menu, _, _| {
-                let edit_panel = panel_ref.clone();
-                let edit_entry = edited.clone();
-                let delete_panel = panel_ref.clone();
-                let delete_title = delete_title.clone();
-                menu.item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
-                    _ = edit_panel.update(cx, |panel, cx| {
-                        panel.open_form(Some(&edit_entry), window, cx);
-                    });
-                }))
-                .item(
-                    PopupMenuItem::new("Delete…")
-                        .danger()
-                        .on_click(move |_, window, cx| {
-                            _ = delete_panel.update(cx, |panel, cx| {
-                                panel.ask_delete(id, delete_title.clone(), window, cx);
-                            });
-                        }),
-                )
-            });
-
         div()
+            .id(("snippet-row", id))
             .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(run)
-            .child(menu)
+            .child(button)
+            .context_menu(move |menu, _, _| snippet_menu(menu, &panel, &entry, run, has_target))
+            .into_any_element()
     }
 
-    fn render_empty(cx: &mut Context<Self>) -> Empty {
-        empty_state(
-            "No prompts",
-            "Save prompts you reuse and send them to the focused pane with one click.",
-        )
-        .content(
+    fn render_empty(&self, cx: &mut Context<Self>) -> Empty {
+        let kind = self.store.kind();
+        empty_state(format!("No {}", kind.plural()), wording(kind).empty).content(
             EmptyContent::new().child(
-                Button::new("prompts-empty-add")
-                    .label("Add prompt")
+                Button::new("snippets-empty-add")
+                    .label(format!("Add {kind}"))
                     .small()
                     .primary()
                     .on_click(cx.listener(|panel, _, window, cx| {
@@ -447,15 +466,61 @@ impl PromptsPanel {
     }
 }
 
-impl ToolPanel for PromptsPanel {
+/// Fills the menu of a snippet. `run` names the action that also presses Enter.
+fn snippet_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<SnippetsPanel>,
+    entry: &Rc<Snippet>,
+    run: &'static str,
+    has_target: bool,
+) -> PopupMenu {
+    let item =
+        |label: &'static str,
+         act: fn(&mut SnippetsPanel, &Snippet, &mut Window, &mut Context<SnippetsPanel>)| {
+            let (panel, entry) = (panel.clone(), Rc::clone(entry));
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                _ = panel.update(cx, |panel, cx| act(panel, &entry, window, cx));
+            })
+        };
+    menu.item(
+        item(run, |panel, entry, window, cx| {
+            panel.run(&entry.text, window, cx);
+        })
+        .disabled(!has_target),
+    )
+    .item(item("Copy", |_, entry, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(entry.text.clone()));
+    }))
+    .item(
+        item("Paste", |panel, entry, window, cx| {
+            panel.paste(&entry.text, window, cx);
+        })
+        .disabled(!has_target),
+    )
+    .separator()
+    .item(item("Edit", |panel, entry, window, cx| {
+        panel.open_form(Some(entry), window, cx);
+    }))
+    .item(
+        item("Delete…", |panel, entry, window, cx| {
+            panel.ask_delete(entry.id, entry.title.clone(), window, cx);
+        })
+        .danger(),
+    )
+}
+
+impl ToolPanel for SnippetsPanel {
     fn set_handle(&mut self, handle: Handle) {
         self.handle = handle;
     }
 }
 
-impl BasePanel for PromptsPanel {
+impl BasePanel for SnippetsPanel {
     fn panel_name(&self) -> &'static str {
-        PROMPTS_PANEL_NAME
+        match self.store.kind() {
+            SnippetKind::Prompt => PROMPTS_PANEL_NAME,
+            SnippetKind::Command => COMMANDS_PANEL_NAME,
+        }
     }
 
     fn closable(&self, _: &App) -> bool {
@@ -467,9 +532,12 @@ impl BasePanel for PromptsPanel {
     }
 }
 
-impl Panel for PromptsPanel {
+impl Panel for SnippetsPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Prompts"
+        match self.store.kind() {
+            SnippetKind::Prompt => "Prompts",
+            SnippetKind::Command => "Commands",
+        }
     }
 
     fn toolbar_buttons(
@@ -477,36 +545,37 @@ impl Panel for PromptsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<Button>> {
-        let add = Button::new("prompts-add")
+        let add = Button::new("snippets-add")
             .icon(Icon::new(IconName::Plus))
             .xsmall()
             .ghost()
-            .tooltip("Add prompt")
+            .tooltip(format!("Add {}", self.store.kind()))
             .on_click(cx.listener(|panel, _, window, cx| panel.open_form(None, window, cx)));
         Some(vec![add])
     }
 }
 
-impl EventEmitter<PanelEvent> for PromptsPanel {}
+impl EventEmitter<PanelEvent> for SnippetsPanel {}
 
-impl Focusable for PromptsPanel {
+impl Focusable for SnippetsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-impl Render for PromptsPanel {
+impl Render for SnippetsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_target = self
             .handle
             .read(|m| m.focused.is_some_and(|id| m.panes.contains_key(&id)));
         let entries = self.store.entries();
-        let warning = self
-            .store
-            .warning()
-            .map(|message| Alert::warning("prompts-warning", message.to_owned()).small().text_xs());
+        let warning = self.store.warning().map(|message| {
+            Alert::warning("snippets-warning", message.to_owned())
+                .small()
+                .text_xs()
+        });
         let error = self.error.clone().map(|message| {
-            Alert::error("prompts-error", message)
+            Alert::error("snippets-error", message)
                 .small()
                 .text_xs()
                 .on_close(cx.listener(|panel, _, _, cx| {
@@ -519,16 +588,16 @@ impl Render for PromptsPanel {
             .confirm
             .as_ref()
             .map(|confirm| self.render_confirm(confirm, cx));
-        let empty = (entries.is_empty() && form.is_none()).then(|| Self::render_empty(cx));
+        let empty = (entries.is_empty() && form.is_none()).then(|| self.render_empty(cx));
         let no_target_hint = (!entries.is_empty() && !has_target)
-            .then(|| notice("Focus a pane to send a prompt.", cx).p(px(4.0)));
-        let rows: Vec<Div> = entries
+            .then(|| notice(wording(self.store.kind()).no_target, cx).p(px(4.0)));
+        let rows: Vec<AnyElement> = entries
             .iter()
-            .map(|entry| self.render_prompt_row(entry, has_target, cx))
+            .map(|entry| self.render_row(entry, has_target, cx))
             .collect();
 
         div()
-            .id("prompts-panel")
+            .id(self.panel_name())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
@@ -555,7 +624,9 @@ impl Render for PromptsPanel {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{ElementId, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{
+        ElementId, TestAppContext, VisualTestContext, px, size, test::TestWindowExt as _,
+    };
     use trm_proto::{
         ClientMessage, Layout, PaneInfo, ProjectId, ProjectInfo, ServerMessage, SessionId, TabId,
         TabInfo,
@@ -620,17 +691,39 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Opens the menu of the snippet and takes its item number `item`, counting from 1.
+    fn choose(cx: &mut VisualTestContext, item: usize) {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.right_click(("snippet", 1u64), cx);
+        });
+        cx.run_until_parked();
+        for _ in 0..item {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        cx.background_executor.advance_clock(SUBMIT_DELAY);
+        cx.run_until_parked();
+    }
+
+    fn saved(text: &str) -> SnippetStore {
+        SnippetStore::in_memory(
+            SnippetKind::Command,
+            vec![Snippet {
+                id: 1,
+                title: "Very long button title that must truncate cleanly".into(),
+                text: text.into(),
+            }],
+        )
+    }
+
     #[gpui_kit::test]
     fn every_control_fits_in_the_narrowest_dock(cx: &mut TestAppContext) {
         let daemon = TestDaemon::new();
-        let store = PromptStore::in_memory(vec![PromptEntry {
-            id: 1,
-            title: "Very long prompt button title that must truncate cleanly".into(),
-            prompt: "Commit all staged changes and push to origin".into(),
-        }]);
+        let store = saved("Commit all staged changes and push to origin");
         let handle = daemon.handle();
         let (panel, cx) = open_narrow(&daemon, cx, move |_, cx| {
-            PromptsPanel::new(handle, store, cx.focus_handle(), cx)
+            SnippetsPanel::new(handle, store, cx.focus_handle(), cx)
         });
         attach_focused_pane(&daemon, cx);
 
@@ -638,13 +731,7 @@ mod tests {
             cx.simulate_resize(size(px(width), px(900.0)));
             cx.run_until_parked();
             if width == MIN_DOCK_EXTENT {
-                assert_fit(
-                    cx,
-                    [
-                        ElementId::from(("prompt-run", 1u64)),
-                        ElementId::from(("prompt-menu", 1u64)),
-                    ],
-                );
+                assert_fit(cx, [ElementId::from(("snippet", 1u64))]);
             }
         }
 
@@ -658,18 +745,18 @@ mod tests {
         cx.run_until_parked();
         assert_fit(
             cx,
-            ["prompts-form-cancel".into(), "prompts-form-save".into()],
+            ["snippets-form-cancel".into(), "snippets-form-save".into()],
         );
     }
 
     #[gpui_kit::test]
-    fn add_click_edit_and_delete_prompt(cx: &mut TestAppContext) {
+    fn add_run_edit_and_delete(cx: &mut TestAppContext) {
         let daemon = TestDaemon::new();
         let handle = daemon.handle();
         let (panel, cx) = open_narrow(&daemon, cx, move |_, cx| {
-            PromptsPanel::new(
+            SnippetsPanel::new(
                 handle,
-                PromptStore::in_memory(Vec::new()),
+                SnippetStore::in_memory(SnippetKind::Prompt, Vec::new()),
                 cx.focus_handle(),
                 cx,
             )
@@ -677,12 +764,12 @@ mod tests {
         attach_focused_pane(&daemon, cx);
 
         // Empty state opens the add form.
-        click(cx, "prompts-empty-add");
-        assert!(is_shown(cx, "prompts-form-save"));
+        click(cx, "snippets-empty-add");
+        assert!(is_shown(cx, "snippets-form-save"));
 
         // Submitting empty shows an error and keeps the form open.
-        click(cx, "prompts-form-save");
-        assert!(is_shown(cx, "prompts-form-save"));
+        click(cx, "snippets-form-save");
+        assert!(is_shown(cx, "snippets-form-save"));
         cx.update(|_, cx| {
             let panel = panel.read(cx);
             assert_eq!(
@@ -699,18 +786,18 @@ mod tests {
                     form.title.update(cx, |state, cx| {
                         state.set_value("Commit & push".to_owned(), window, cx);
                     });
-                    form.prompt.update(cx, |state, cx| {
+                    form.text.update(cx, |state, cx| {
                         state.set_value("Commitea y pushea los cambios".to_owned(), window, cx);
                     });
                 }
             });
         });
-        click(cx, "prompts-form-save");
-        assert!(!is_shown(cx, "prompts-form-save"));
-        assert!(is_shown(cx, ("prompt-run", 1u64)));
+        click(cx, "snippets-form-save");
+        assert!(!is_shown(cx, "snippets-form-save"));
+        assert!(is_shown(cx, ("snippet", 1u64)));
 
-        // Clicking the prompt button writes it to the focused pane and presses Enter.
-        click(cx, ("prompt-run", 1u64));
+        // Clicking its button writes it to the focused pane and presses Enter.
+        click(cx, ("snippet", 1u64));
         cx.background_executor.advance_clock(SUBMIT_DELAY);
         cx.run_until_parked();
         assert_eq!(drain_pty_input(&daemon), "Commitea y pushea los cambios\r");
@@ -718,7 +805,7 @@ mod tests {
         // Bracketed paste mode wraps the prompt text cleanly and sends Enter separately.
         daemon.print(SessionId(1), b"\x1b[?2004h");
         cx.run_until_parked();
-        click(cx, ("prompt-run", 1u64));
+        click(cx, ("snippet", 1u64));
         assert_eq!(
             drain_pty_input(&daemon),
             "\x1b[200~Commitea y pushea los cambios\x1b[201~"
@@ -733,14 +820,14 @@ mod tests {
                 let entry = panel.store.entries()[0].clone();
                 panel.open_form(Some(&entry), window, cx);
                 if let Some(form) = &panel.form {
-                    form.prompt.update(cx, |state, cx| {
+                    form.text.update(cx, |state, cx| {
                         state.set_value("Commit and push to main".to_owned(), window, cx);
                     });
                 }
             });
         });
-        click(cx, "prompts-form-save");
-        click(cx, ("prompt-run", 1u64));
+        click(cx, "snippets-form-save");
+        click(cx, ("snippet", 1u64));
         cx.background_executor.advance_clock(SUBMIT_DELAY);
         cx.run_until_parked();
         assert_eq!(
@@ -755,11 +842,11 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert!(is_shown(cx, "prompts-delete-confirm"));
+        assert!(is_shown(cx, "snippets-delete-confirm"));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert!(!is_shown(cx, "prompts-delete-confirm"));
-        assert!(is_shown(cx, ("prompt-run", 1u64)));
+        assert!(!is_shown(cx, "snippets-delete-confirm"));
+        assert!(is_shown(cx, ("snippet", 1u64)));
 
         cx.update(|window, cx| {
             panel.update(cx, |panel, cx| {
@@ -767,9 +854,40 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        click(cx, "prompts-delete-confirm");
-        assert!(!is_shown(cx, ("prompt-run", 1u64)));
-        assert!(is_shown(cx, "prompts-empty-add"));
+        click(cx, "snippets-delete-confirm");
+        assert!(!is_shown(cx, ("snippet", 1u64)));
+        assert!(is_shown(cx, "snippets-empty-add"));
+    }
+
+    #[gpui_kit::test]
+    fn pasting_never_presses_enter(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let handle = daemon.handle();
+        let (_, cx) = open_narrow(&daemon, cx, move |_, cx| {
+            SnippetsPanel::new(handle, saved("cargo test\n"), cx.focus_handle(), cx)
+        });
+        attach_focused_pane(&daemon, cx);
+
+        choose(cx, 3);
+        assert_eq!(drain_pty_input(&daemon), "cargo test");
+    }
+
+    #[gpui_kit::test]
+    fn without_a_pane_a_snippet_can_only_be_copied_or_managed(cx: &mut TestAppContext) {
+        let daemon = TestDaemon::new();
+        let handle = daemon.handle();
+        let (_, cx) = open_narrow(&daemon, cx, move |_, cx| {
+            SnippetsPanel::new(handle, saved("cargo test"), cx.focus_handle(), cx)
+        });
+
+        // The actions that need a pane are disabled, so the first one that can be taken is Copy.
+        choose(cx, 1);
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("cargo test".to_owned())
+        );
+        choose(cx, 3);
+        assert!(is_shown(cx, "snippets-delete-confirm"));
     }
 
     #[gpui_kit::test]
@@ -777,18 +895,18 @@ mod tests {
         let daemon = TestDaemon::new();
         let handle = daemon.handle();
         let (_, cx) = open_narrow(&daemon, cx, move |_, cx| {
-            PromptsPanel::new(
+            SnippetsPanel::new(
                 handle,
-                PromptStore::in_memory(Vec::new()),
+                SnippetStore::in_memory(SnippetKind::Prompt, Vec::new()),
                 cx.focus_handle(),
                 cx,
             )
         });
-        click(cx, "prompts-empty-add");
-        assert!(is_shown(cx, "prompts-form-save"));
+        click(cx, "snippets-empty-add");
+        assert!(is_shown(cx, "snippets-form-save"));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert!(!is_shown(cx, "prompts-form-save"));
-        assert!(is_shown(cx, "prompts-empty-add"));
+        assert!(!is_shown(cx, "snippets-form-save"));
+        assert!(is_shown(cx, "snippets-empty-add"));
     }
 }

@@ -20,8 +20,8 @@ pub mod layout_persistence;
 pub mod processes_panel_view;
 mod project_drag;
 pub mod projects_panel;
-pub mod prompts_panel;
 pub mod settings_panel;
+pub mod snippets_panel;
 pub mod tool_panel;
 pub mod usage_meter;
 pub mod worktree_form;
@@ -54,11 +54,11 @@ use self::{
     layout_persistence::{WORKBENCH_LAYOUT_VERSION, parse_side_docks, serialize_side_docks},
     processes_panel_view::ProcessesPanel,
     projects_panel::ProjectsPanel,
-    prompts_panel::PromptsPanel,
     settings_panel::{SettingsAction, SettingsPanel},
+    snippets_panel::SnippetsPanel,
     tool_panel::ToolPanelView,
 };
-use crate::{client::Handle, daemons::DaemonManager, keymap::Keymap, prompts::PromptStore};
+use crate::{client::Handle, daemons::DaemonManager, keymap::Keymap, snippets::SnippetStores};
 
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -77,7 +77,8 @@ pub struct Workbench {
     pub cron_project: Entity<CronPanel>,
     pub cron_global: Entity<CronPanel>,
     pub processes: Entity<ProcessesPanel>,
-    pub prompts: Entity<PromptsPanel>,
+    pub prompts: Entity<SnippetsPanel>,
+    pub commands: Entity<SnippetsPanel>,
     pub daemons: Entity<DaemonsPanel>,
     pub settings: Entity<SettingsPanel>,
     pub cron_form_request: Rc<Cell<Option<CronFormRequest>>>,
@@ -126,7 +127,7 @@ fn register_workbench_panels(wb: &Workbench, cx: &mut App) {
 pub fn create_workbench(
     handle: Handle,
     daemons: DaemonManager,
-    prompts: PromptStore,
+    snippets: SnippetStores,
     keymap: Keymap,
     cell_width: gpui_kit::Pixels,
     window: &mut Window,
@@ -160,7 +161,9 @@ pub fn create_workbench(
         )
     });
     let processes = cx.new(|cx| ProcessesPanel::new(handle.clone(), cx));
-    let prompts_panel = cx.new(|cx| PromptsPanel::new(handle.clone(), prompts, centre_focus, cx));
+    let [prompts, commands] = [snippets.prompts, snippets.commands].map(|store| {
+        cx.new(|cx| SnippetsPanel::new(handle.clone(), store, centre_focus.clone(), cx))
+    });
     let daemons_panel = cx.new(|cx| DaemonsPanel::new(daemons, cx));
     let settings = cx.new(|cx| {
         SettingsPanel::new(
@@ -181,7 +184,8 @@ pub fn create_workbench(
         Rc::new(cron_project.clone()),
         Rc::new(cron_global.clone()),
         Rc::new(processes.clone()),
-        Rc::new(prompts_panel.clone()),
+        Rc::new(prompts.clone()),
+        Rc::new(commands.clone()),
         Rc::new(daemons_panel.clone()),
         Rc::new(settings.clone()),
     ];
@@ -196,7 +200,8 @@ pub fn create_workbench(
         cron_project,
         cron_global,
         processes,
-        prompts: prompts_panel,
+        prompts,
+        commands,
         daemons: daemons_panel,
         settings,
         cron_form_request,
@@ -508,7 +513,7 @@ mod gpui_tests {
             let mut wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -576,7 +581,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -655,7 +660,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -687,7 +692,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -733,7 +738,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -794,7 +799,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,
@@ -836,7 +841,7 @@ mod gpui_tests {
             let wb = create_workbench(
                 handle.clone(),
                 DaemonManager::single_for_test(handle.clone()),
-                PromptStore::in_memory(Vec::new()),
+                SnippetStores::in_memory(),
                 crate::keymap::Keymap::defaults(),
                 px(9.0),
                 window,

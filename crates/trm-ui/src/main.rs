@@ -19,8 +19,8 @@ mod keymap;
 mod keys;
 mod palette;
 mod processes_panel;
-mod prompts;
 mod schedule;
+mod snippets;
 mod theme;
 mod transport;
 mod usage;
@@ -237,8 +237,8 @@ impl TerminalView {
         let handle = daemons
             .active_handle()
             .unwrap_or_else(|| Handle::start(daemon_path, socket, INITIAL_COLS, INITIAL_ROWS));
-        let prompts = prompts::PromptStore::load_default();
-        Self::new_with_daemons(handle, daemons, prompts, keymap, keymap_problems, window, cx)
+        let snippets = snippets::SnippetStores::load_default();
+        Self::new_with_daemons(handle, daemons, snippets, keymap, keymap_problems, window, cx)
     }
 
     #[cfg(test)]
@@ -250,8 +250,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let daemons = daemons::DaemonManager::single_for_test(handle.clone());
-        let prompts = prompts::PromptStore::in_memory(Vec::new());
-        Self::new_with_daemons(handle, daemons, prompts, keymap, keymap_problems, window, cx)
+        let snippets = snippets::SnippetStores::in_memory();
+        Self::new_with_daemons(handle, daemons, snippets, keymap, keymap_problems, window, cx)
     }
 
     fn spawn_dirty_watcher(
@@ -299,7 +299,7 @@ impl TerminalView {
     fn new_with_daemons(
         handle: Handle,
         daemons: daemons::DaemonManager,
-        prompts: prompts::PromptStore,
+        snippets: snippets::SnippetStores,
         keymap: Keymap,
         keymap_problems: Vec<String>,
         window: &mut Window,
@@ -355,7 +355,7 @@ impl TerminalView {
         let mut workbench = workbench::create_workbench(
             handle.clone(),
             daemons.clone(),
-            prompts,
+            snippets,
             keymap.clone(),
             cell_width,
             window,
@@ -491,6 +491,7 @@ impl TerminalView {
         if dirty.contains(DirtyFlags::AGENTS) {
             self.workbench.agents.update(cx, |_, cx| cx.notify());
             self.workbench.prompts.update(cx, |_, cx| cx.notify());
+            self.workbench.commands.update(cx, |_, cx| cx.notify());
         }
         if dirty.contains(DirtyFlags::FILES) {
             self.workbench.files.update(cx, |_, cx| cx.notify());
@@ -2115,55 +2116,94 @@ mod gpui_tests {
 
     #[gpui_kit::test]
     fn prompts_panel_keeps_its_keys_and_writes_to_focused_pane(cx: &mut TestAppContext) {
+        check_snippets_panel(workbench::catalogue::PROMPTS_PANEL_NAME, cx);
+    }
+
+    #[gpui_kit::test]
+    fn commands_panel_keeps_its_keys_and_writes_to_focused_pane(cx: &mut TestAppContext) {
+        check_snippets_panel(workbench::catalogue::COMMANDS_PANEL_NAME, cx);
+    }
+
+    fn check_snippets_panel(panel: &'static str, cx: &mut TestAppContext) {
         let daemon = TestDaemon::new();
         let (view, cx) = open_app(&daemon, cx);
+        let click = |cx: &mut VisualTestContext, id: ElementId| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            });
+            cx.run_until_parked();
+        };
 
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
-                workbench::open_or_focus_panel(
-                    &view.workbench,
-                    workbench::catalogue::PROMPTS_PANEL_NAME,
-                    window,
-                    cx,
-                );
+                workbench::open_or_focus_panel(&view.workbench, panel, window, cx);
             });
         });
         cx.run_until_parked();
         commands(&daemon);
 
         // Opening the form and typing in its fields must not leak keys to the terminal.
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click("prompts-empty-add", cx);
-        });
-        cx.run_until_parked();
+        click(cx, "snippets-empty-add".into());
         cx.simulate_input("Ship");
         cx.simulate_keystrokes("tab");
-        cx.simulate_input("Commit and push");
+        cx.simulate_input("git push");
         cx.run_until_parked();
+        click(cx, "snippets-form-save".into());
         assert_eq!(typed_into_shell(&daemon), "");
 
-        // Saving adds a prompt button; clicking it writes the prompt into the focused pane
-        // and returns keyboard focus to the terminal.
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click("prompts-form-save", cx);
-        });
+        let open_menu = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.right_click(("snippet", 1u64), cx);
+            });
+            cx.run_until_parked();
+        };
+
+        // With the menu open the keys are for the menu, and closing it returns them.
+        focus_terminal(&view, cx);
+        open_menu(cx);
+        cx.simulate_input("rm");
+        cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(typed_into_shell(&daemon), "");
-
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click(("prompt-run", 1u64), cx);
-        });
-        cx.background_executor
-            .advance_clock(workbench::prompts_panel::SUBMIT_DELAY);
-        cx.run_until_parked();
-        assert_eq!(typed_into_shell(&daemon), "Commit and push\r");
-
-        // Subsequent typing goes straight to the terminal.
         cx.simulate_input("ls");
         assert_eq!(typed_into_shell(&daemon), "ls");
+
+        // A click writes the text and presses Enter, and so does the first action.
+        for from_menu in [false, true] {
+            if from_menu {
+                open_menu(cx);
+                cx.simulate_keystrokes("down enter");
+            } else {
+                click(cx, ("snippet", 1u64).into());
+            }
+            cx.background_executor
+                .advance_clock(workbench::snippets_panel::SUBMIT_DELAY);
+            cx.run_until_parked();
+            assert_eq!(typed_into_shell(&daemon), "git push\r");
+        }
+
+        // The second one copies it, and leaves the keyboard in the terminal.
+        open_menu(cx);
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("git push".to_owned())
+        );
+        cx.simulate_input("ls");
+        assert_eq!(typed_into_shell(&daemon), "ls");
+
+        // The third one only writes it, and what is typed next goes after it.
+        open_menu(cx);
+        cx.simulate_keystrokes("down down down enter");
+        cx.background_executor
+            .advance_clock(workbench::snippets_panel::SUBMIT_DELAY);
+        cx.run_until_parked();
+        assert_eq!(typed_into_shell(&daemon), "git push");
+        cx.simulate_input(" -f");
+        assert_eq!(typed_into_shell(&daemon), " -f");
     }
 
     #[gpui_kit::test]

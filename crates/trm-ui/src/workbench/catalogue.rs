@@ -21,6 +21,7 @@ pub const CRON_PROJECT_PANEL_NAME: &str = "trm.cron_project";
 pub const CRON_GLOBAL_PANEL_NAME: &str = "trm.cron_global";
 pub const PROCESSES_PANEL_NAME: &str = "trm.processes";
 pub const PROMPTS_PANEL_NAME: &str = "trm.prompts";
+pub const COMMANDS_PANEL_NAME: &str = "trm.commands";
 pub const DAEMONS_PANEL_NAME: &str = "trm.daemons";
 pub const SETTINGS_PANEL_NAME: &str = "trm.settings";
 
@@ -102,6 +103,14 @@ pub const PANEL_CATALOGUE: &[PanelEntry] = &[
         icon: "message-square",
         default_dock: DefaultDock::Right,
         default_order: 2,
+        default_height: None,
+    },
+    PanelEntry {
+        panel_name: COMMANDS_PANEL_NAME,
+        title: "Commands",
+        icon: "square-terminal",
+        default_dock: DefaultDock::Right,
+        default_order: 3,
         default_height: None,
     },
     PanelEntry {
@@ -218,7 +227,7 @@ mod tests {
     #[test]
     fn catalogue_has_unique_names_and_default_places() {
         assert!(validate_catalogue(PANEL_CATALOGUE).is_ok());
-        assert_eq!(PANEL_CATALOGUE.len(), 10);
+        assert_eq!(PANEL_CATALOGUE.len(), 11);
         assert_eq!(
             default_dock_panels(PANEL_CATALOGUE, DefaultDock::Left),
             vec![
