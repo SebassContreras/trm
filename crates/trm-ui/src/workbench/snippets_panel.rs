@@ -61,7 +61,6 @@ struct Wording {
     noun: &'static str,
     /// The menu item for what a click does.
     run: &'static str,
-    paste: &'static str,
     title_example: &'static str,
     text_hint: &'static str,
     empty: &'static str,
@@ -73,7 +72,6 @@ fn wording(kind: SnippetKind) -> Wording {
         SnippetKind::Prompt => Wording {
             noun: "Prompt",
             run: "Send",
-            paste: "Paste",
             title_example: "e.g. Commit and push",
             text_hint: "Prompt for the agent in the focused pane",
             empty: "Save prompts you reuse, and send or paste them into the focused pane.",
@@ -81,8 +79,7 @@ fn wording(kind: SnippetKind) -> Wording {
         },
         SnippetKind::Command => Wording {
             noun: "Command",
-            run: "Run in background",
-            paste: "Paste in a new shell",
+            run: "Run",
             title_example: "e.g. Run the tests",
             text_hint: "Shell command, run in the folder of the project",
             empty: "Save commands you reuse, and run them in the background or paste them in a new shell.",
@@ -637,7 +634,7 @@ fn snippet_menu(
     .item(item("Copy", |_, entry, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(entry.text.clone()));
     }))
-    .item(item(wording.paste, SnippetsPanel::paste).disabled(!has_target))
+    .item(item("Paste", SnippetsPanel::paste).disabled(!has_target))
     .separator()
     .item(item("Edit", |panel, entry, window, cx| {
         panel.open_form(Some(entry), window, cx);
