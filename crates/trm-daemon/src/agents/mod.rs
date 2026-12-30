@@ -12,6 +12,7 @@ pub mod claude;
 pub mod launch;
 pub mod opencode;
 mod screen;
+mod shells;
 mod tracker;
 
 use std::{
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use trm_proto::{AgentKind, AgentModelInfo, AgentStatusLine, agent::normalize_effort};
+use trm_proto::{AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, agent::normalize_effort};
 
 pub use agy::{
     parse_models as parse_agy_models, statusline_settings as agy_statusline_settings,
@@ -30,7 +31,7 @@ pub use claude::{
     read_live_session_id as read_claude_live_session_id,
     read_settings_effort as read_claude_settings_effort,
 };
-pub use screen::{classify, is_rate_limit_error, screen_status};
+pub use screen::{classify, is_rate_limit_error};
 pub use tracker::{Tracker, hook_status};
 
 /// Minimum interval between read-only disk metadata polls for the same foreground agent PID.
@@ -63,6 +64,25 @@ pub fn detect(cmdline: &[u8]) -> Option<AgentKind> {
 
 pub(crate) fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The state of the agent `kind` with process `pid` from its screen and the shells it runs.
+pub fn observed_status(kind: AgentKind, pid: i32, screen: &[String]) -> AgentStatus {
+    match screen::screen_status(kind, screen) {
+        AgentStatus::WaitingShells
+            if kind == AgentKind::Claude && !claude_waits_for_shells(pid, screen) =>
+        {
+            AgentStatus::Idle
+        }
+        status => status,
+    }
+}
+
+/// Whether Claude has commands in the background that will end, and not just servers. Its footer
+/// counts them also while it works.
+pub fn claude_waits_for_shells(pid: i32, screen: &[String]) -> bool {
+    let running = screen::background_shells(screen);
+    running > 0 && running > shells::serving(pid)
 }
 
 /// Passively parses an agent's native terminal UI (startup banner, native footer, mode line)

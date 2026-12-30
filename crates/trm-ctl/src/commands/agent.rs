@@ -17,6 +17,7 @@ pub fn status_name(status: AgentStatus) -> &'static str {
     match status {
         AgentStatus::Idle => "idle",
         AgentStatus::WaitingSubagents => "waiting-subagents",
+        AgentStatus::WaitingShells => "waiting-shells",
         AgentStatus::Working => "working",
         AgentStatus::WaitingApproval => "waiting-approval",
         AgentStatus::RateLimited => "rate-limited",

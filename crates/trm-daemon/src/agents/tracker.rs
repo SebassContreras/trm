@@ -30,6 +30,7 @@ pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, Agent
         }
         "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
         "agy:waiting_subagents" => Some((AgentKind::Agy, AgentStatus::WaitingSubagents)),
+        "agy:waiting_shells" => Some((AgentKind::Agy, AgentStatus::WaitingShells)),
         "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
         "agy:rate_limited" => Some((AgentKind::Agy, AgentStatus::RateLimited)),
         "agy:error" => {
@@ -114,6 +115,18 @@ impl Tracker {
         self.transition((kind, status))
     }
 
+    /// Applies Claude's `Stop` hook when commands it waits for still run in the background, so that
+    /// its turn is not announced as finished until the next look at the screen.
+    pub fn apply_stop_with_shells(&mut self) -> Option<(AgentKind, AgentStatus)> {
+        self.hook = Some(HookState {
+            kind: AgentKind::Claude,
+            status: AgentStatus::Idle,
+            after_stop_failure: false,
+        });
+        self.contradicted_since = None;
+        self.transition((AgentKind::Claude, AgentStatus::WaitingShells))
+    }
+
     /// `None` means no agent is running in the pane. Returns the event to announce, if the
     /// state changed.
     pub fn observe(
@@ -168,6 +181,12 @@ impl Tracker {
         {
             self.contradicted_since = None;
             return self.transition((AgentKind::Claude, AgentStatus::WaitingSubagents));
+        }
+
+        // The same goes for commands in the background, but those are also there while it works.
+        if screen_status == AgentStatus::WaitingShells && hook.status == AgentStatus::Idle {
+            self.contradicted_since = None;
+            return self.transition((AgentKind::Claude, AgentStatus::WaitingShells));
         }
 
         // After `StopFailure` without a structured error payload, a strict rate-limit banner
@@ -230,12 +249,11 @@ impl Tracker {
             return self.transition((AgentKind::Agy, AgentStatus::RateLimited));
         }
 
-        // Authoritative `Working` (including background commands with `task_count > 0`) and
-        // `WaitingSubagents` show no spinner on screen, so screen polling must never downgrade
-        // them to `Idle`.
+        // Authoritative `Working`, `WaitingSubagents` and `WaitingShells` may show no spinner on
+        // screen, so screen polling must never downgrade them to `Idle`.
         if matches!(
             hook_status,
-            AgentStatus::Working | AgentStatus::WaitingSubagents
+            AgentStatus::Working | AgentStatus::WaitingSubagents | AgentStatus::WaitingShells
         ) {
             self.contradicted_since = None;
             return self.transition((AgentKind::Agy, hook_status));
@@ -392,13 +410,47 @@ mod tests {
         for (kind, event) in [
             (AgentKind::Agy, "agy:waiting_subagents"),
             (AgentKind::Opencode, "opencode:waiting_subagents"),
+            (AgentKind::Agy, "agy:waiting_shells"),
         ] {
             let mut tracker = Tracker::default();
-            let waiting = Some((kind, AgentStatus::WaitingSubagents));
+            let waiting = hook_status(event, None);
+            assert_eq!(waiting.map(|(kind, _)| kind), Some(kind));
             assert_eq!(tracker.apply_hook(event, None), waiting);
             assert_eq!(tracker.observe(Some((kind, AgentStatus::Idle))), None);
             assert_eq!(tracker.current(), waiting);
         }
+    }
+
+    #[test]
+    fn waiting_for_shells_starts_with_the_stop_and_never_while_working() {
+        let claude = |status| Some((AgentKind::Claude, status));
+        let mut tracker = Tracker::default();
+        tracker.apply_hook("UserPromptSubmit", None);
+        // Between two tools the footer already counts the shells.
+        assert_eq!(tracker.observe(claude(AgentStatus::WaitingShells)), None);
+        // No `Idle` in between, which would look like a finished turn.
+        assert_eq!(
+            tracker.apply_stop_with_shells(),
+            claude(AgentStatus::WaitingShells)
+        );
+        // The last frame of the spinner is still on the screen.
+        assert_eq!(tracker.observe(claude(AgentStatus::Working)), None);
+        assert_eq!(tracker.observe(claude(AgentStatus::WaitingShells)), None);
+        assert_eq!(
+            tracker.apply_hook("UserPromptSubmit", None),
+            claude(AgentStatus::Working)
+        );
+        // A `Stop` that came before the footer showed them is corrected at once, and so is the
+        // wait when the user ends them.
+        tracker.apply_hook("Stop", None);
+        assert_eq!(
+            tracker.observe(claude(AgentStatus::WaitingShells)),
+            claude(AgentStatus::WaitingShells)
+        );
+        assert_eq!(
+            tracker.observe(claude(AgentStatus::Idle)),
+            claude(AgentStatus::Idle)
+        );
     }
 
     #[test]

@@ -364,11 +364,12 @@ pub struct Model {
 }
 
 /// Every agent state, the one that needs the user most first.
-const BY_URGENCY: [AgentStatus; 6] = [
+const BY_URGENCY: [AgentStatus; 7] = [
     AgentStatus::WaitingApproval,
     AgentStatus::RateLimited,
     AgentStatus::Working,
     AgentStatus::WaitingSubagents,
+    AgentStatus::WaitingShells,
     AgentStatus::Done,
     AgentStatus::Idle,
 ];
@@ -666,7 +667,11 @@ impl Model {
             AgentStatus::Idle
                 if matches!(
                     prev,
-                    Some(AgentStatus::Working | AgentStatus::WaitingSubagents)
+                    Some(
+                        AgentStatus::Working
+                            | AgentStatus::WaitingSubagents
+                            | AgentStatus::WaitingShells
+                    )
                 ) =>
             {
                 self.unseen_turns.insert(session);
@@ -3589,6 +3594,17 @@ mod tab_tests {
 
         // WaitingSubagents -> Idle also promotes to Done.
         m.apply_agent_status(pane, agent, AgentStatus::WaitingSubagents);
+        m.apply_agent_status(pane, agent, AgentStatus::Idle);
+        assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
+
+        // Shells in the background are not a finished turn until they end.
+        m.apply_agent_status(pane, agent, AgentStatus::Working);
+        m.apply_agent_status(pane, agent, AgentStatus::WaitingShells);
+        assert_eq!(
+            m.agents.get(&pane),
+            Some(&(agent, AgentStatus::WaitingShells))
+        );
+        assert!(!m.acknowledge_agent(pane));
         m.apply_agent_status(pane, agent, AgentStatus::Idle);
         assert_eq!(m.agents.get(&pane), Some(&(agent, AgentStatus::Done)));
 

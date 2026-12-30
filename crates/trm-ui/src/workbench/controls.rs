@@ -17,7 +17,12 @@ use gpui_kit::{
 
 use trm_proto::{AgentKind, AgentStatus};
 
-use crate::{FONT_FAMILY, client::Status, icons::agent_logo, theme::SUBAGENTS_COLOR};
+use crate::{
+    FONT_FAMILY,
+    client::Status,
+    icons::agent_logo,
+    theme::{SHELLS_COLOR, SUBAGENTS_COLOR},
+};
 
 /// Height of every control in a panel: small text, but a target that is easy to hit.
 pub const CONTROL_HEIGHT: f32 = 24.0;
@@ -210,6 +215,7 @@ pub fn agent_status_icon(status: AgentStatus, cx: &App) -> Icon {
         AgentStatus::RateLimited => IconName::TriangleAlert,
         AgentStatus::Working => IconName::CircleDot,
         AgentStatus::WaitingSubagents => IconName::Hourglass,
+        AgentStatus::WaitingShells => IconName::SquareTerminal,
         AgentStatus::Done => IconName::CircleCheck,
         AgentStatus::Idle => IconName::Circle,
     };
@@ -233,6 +239,7 @@ fn agent_status_color(status: AgentStatus, cx: &App) -> Hsla {
         AgentStatus::RateLimited => theme.danger,
         AgentStatus::Working => theme.primary,
         AgentStatus::WaitingSubagents => rgb(SUBAGENTS_COLOR).into(),
+        AgentStatus::WaitingShells => rgb(SHELLS_COLOR).into(),
         AgentStatus::Done => theme.success,
         AgentStatus::Idle => theme.muted_foreground,
     }

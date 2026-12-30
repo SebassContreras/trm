@@ -138,8 +138,11 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<Str
         .get("pending_input_count")
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0);
-    if has_running_tasks || has_pending_input {
+    if has_pending_input {
         return Some(("agy:working", None));
+    }
+    if has_running_tasks {
+        return Some(("agy:waiting_shells", None));
     }
 
     if agy_active_quota_exhausted(value) {
@@ -455,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"idle","task_count":1}"#),
-            Some(("agy:working", None))
+            Some(("agy:waiting_shells", None))
         );
         assert_eq!(
             parse_agy_hook_event(

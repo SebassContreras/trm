@@ -21,6 +21,7 @@ pub fn status_label(status: AgentStatus) -> &'static str {
         AgentStatus::RateLimited => "Rate limited",
         AgentStatus::Working => "Working",
         AgentStatus::WaitingSubagents => "Subagent",
+        AgentStatus::WaitingShells => "Shell",
         AgentStatus::Done => "Done",
         AgentStatus::Idle => "Idle",
     }
@@ -32,8 +33,9 @@ fn urgency_rank(status: AgentStatus) -> u8 {
         AgentStatus::RateLimited => 1,
         AgentStatus::Working => 2,
         AgentStatus::WaitingSubagents => 3,
-        AgentStatus::Done => 4,
-        AgentStatus::Idle => 5,
+        AgentStatus::WaitingShells => 4,
+        AgentStatus::Done => 5,
+        AgentStatus::Idle => 6,
     }
 }
 

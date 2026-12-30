@@ -293,6 +293,117 @@ time.sleep(0.15)
     Ok(())
 }
 
+/// The footer of Claude Code 2.1.358 counts its background shells, also while it works.
+#[test]
+fn claude_waits_for_its_shells_after_the_stop_but_not_for_servers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    write_executable(
+        &bin_dir.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, os, signal, socket, subprocess, sys, time
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+
+def run_hook(name):
+    cmd = settings["hooks"][name][0]["hooks"][0]["command"]
+    subprocess.run(cmd, shell=True, input=b"{}", check=True)
+
+def draw(footer):
+    line = "\u2500" * 20
+    sys.stdout.write(f"\x1b[2J\x1b[H{line}\r\n\u276f\r\n{line}\r\n  \u23f5\u23f5 auto mode on{footer}")
+    sys.stdout.flush()
+    time.sleep(0.4)
+
+def shell(command):
+    return subprocess.Popen(["bash", "-c", command + "; :"], start_new_session=True)
+
+def end(process):
+    os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+# 1. The turn ends while tests run in the background.
+run_hook("UserPromptSubmit")
+tests = shell("sleep 60")
+draw(" \u00b7 1 shell \u00b7 esc to interrupt \u00b7 \u2193 to manage")
+run_hook("Stop")
+draw(" \u00b7 1 shell \u00b7 \u2193 to manage")
+end(tests)
+
+# 2. They finish and Claude goes on, now with a server.
+run_hook("UserPromptSubmit")
+low = int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0])
+for port in range(low - 1, low - 200, -1):
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+            break
+        except OSError:
+            continue
+server = shell(f"timeout 60 python3 -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1")
+while True:
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        break
+    except OSError:
+        time.sleep(0.05)
+draw(" \u00b7 1 shell \u00b7 esc to interrupt \u00b7 \u2193 to manage")
+run_hook("Stop")
+draw(" \u00b7 1 shell \u00b7 \u2193 to manage")
+
+# 3. Tests next to the server.
+run_hook("UserPromptSubmit")
+tests = shell("sleep 60")
+draw(" \u00b7 2 shells \u00b7 esc to interrupt \u00b7 \u2193 to manage")
+run_hook("Stop")
+draw(" \u00b7 2 shells \u00b7 \u2193 to manage")
+end(tests)
+end(server)
+"#,
+    )?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["claude".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    // The screen may be polled before the first hook.
+    let mut seen = vec![client.next_agent_status(pane.id)?.1];
+    seen.retain(|status| *status != AgentStatus::Idle);
+    while seen.len() < 6 {
+        seen.push(client.next_agent_status(pane.id)?.1);
+    }
+    // Ends the shells too, which are in sessions of their own.
+    client.call(&ClientMessage::KillSession { session: pane.id })?;
+    assert_eq!(
+        seen,
+        [
+            AgentStatus::Working,
+            AgentStatus::WaitingShells,
+            AgentStatus::Working,
+            AgentStatus::Idle,
+            AgentStatus::Working,
+            AgentStatus::WaitingShells,
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn trm_hook_exits_zero_silently_when_daemon_is_gone() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -348,7 +459,7 @@ emit({"agent_state": "working", "model": {"display_name": "Gemini Neon (High)"}}
 time.sleep(0.2)
 
 # 2. Background command running after turn ended (`agent_state` is idle, `task_count` is 1,
-#    and screen has NO spinner) -> must stay Working.
+#    and screen has NO spinner) -> is WaitingShells.
 emit({"agent_state": "idle", "task_count": 1, "model": {"display_name": "Gemini Neon (High)"}})
 time.sleep(0.5)
 
@@ -413,6 +524,10 @@ time.sleep(0.3)
         }
     };
     assert_eq!(first, (AgentKind::Agy, AgentStatus::Working));
+    assert_eq!(
+        client.next_agent_status(pane.id)?,
+        (AgentKind::Agy, AgentStatus::WaitingShells)
+    );
     assert_eq!(
         client.next_agent_status(pane.id)?,
         (AgentKind::Agy, AgentStatus::WaitingApproval)

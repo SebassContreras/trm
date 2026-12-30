@@ -158,10 +158,15 @@ fn wait_says_how_an_agent_stopped() -> TestResult {
     assert_eq!(code(&still), Some(4));
 
     // It goes on by itself when they finish, so it has not stopped.
-    fx.ok(&["send", &agent, "agy:waiting_subagents", "--enter"])?;
-    status("waiting-subagents")?;
-    let still = fx.trm(&["wait", &agent, "--agent", "--timeout", "3"])?;
-    assert_eq!(code(&still), Some(4));
+    for (event, name) in [
+        ("agy:waiting_subagents", "waiting-subagents"),
+        ("agy:waiting_shells", "waiting-shells"),
+    ] {
+        fx.ok(&["send", &agent, event, "--enter"])?;
+        status(name)?;
+        let still = fx.trm(&["wait", &agent, "--agent", "--timeout", "3"])?;
+        assert_eq!(code(&still), Some(4));
+    }
 
     fx.ok(&["send", &agent, "agy:waiting_approval", "--enter"])?;
     status("waiting-approval")?;

@@ -128,7 +128,9 @@ pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
                     AgentStatus::Done => {
                         return Err(CtlError::Unexpected("the agent ended".to_owned()));
                     }
-                    AgentStatus::Working | AgentStatus::WaitingSubagents => None,
+                    AgentStatus::Working
+                    | AgentStatus::WaitingSubagents
+                    | AgentStatus::WaitingShells => None,
                     // The daemon repeats the state when this client falls behind.
                     _ if agent.is_some_and(|(known, _)| known == status) => agent,
                     AgentStatus::Idle | AgentStatus::WaitingApproval | AgentStatus::RateLimited => {

@@ -75,11 +75,11 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     {
         return AgentStatus::WaitingSubagents;
     }
-    if has_active_agy_tasks_footer(&bottom) {
-        return AgentStatus::Working;
-    }
     if is_rate_limited_screen(&raw_bottom) {
         return AgentStatus::RateLimited;
+    }
+    if has_active_agy_tasks_footer(&bottom) || background_shells(screen) > 0 {
+        return AgentStatus::WaitingShells;
     }
     AgentStatus::Idle
 }
@@ -241,14 +241,35 @@ fn is_time(word: &str) -> bool {
 }
 
 /// Whether Claude's footer reports running local/background subagents
-/// (e.g. `⏵⏵ auto mode on · 1 local agent · ↓ to manage`), ignoring background shells such as
-/// long-running dev servers (`1 shell · ↓ to manage`).
+/// (e.g. `⏵⏵ auto mode on · 1 local agent · ↓ to manage`).
 fn has_subagents_footer(bottom: &[String]) -> bool {
     bottom.iter().take(3).any(|line| {
         line.contains("↓ to manage")
             && line.contains('·')
             && (line.contains("local agent") || line.contains("background agent"))
     })
+}
+
+/// How many commands Claude's footer says that run in the background, as in
+/// `⏵⏵ auto mode on · 2 shells · ↓ to manage`. It calls them `background tasks` when they are of
+/// several kinds.
+pub(super) fn background_shells(screen: &[String]) -> usize {
+    let Some(input_end) = screen.iter().rposition(|line| line.starts_with('─')) else {
+        return 0;
+    };
+    screen
+        .iter()
+        .skip(input_end + 1)
+        .flat_map(|line| line.split(['·', ',']))
+        .filter_map(|part| part.trim().split_once(' '))
+        .filter(|(_, what)| {
+            matches!(
+                *what,
+                "shell" | "shells" | "background task" | "background tasks"
+            )
+        })
+        .filter_map(|(count, _)| count.parse::<usize>().ok())
+        .sum()
 }
 
 /// Detects `agy`'s built-in footer indicator for running background tasks
@@ -388,31 +409,31 @@ mod tests {
             classify(&screen(
                 "● [13:10:03] cargo test running\n────────\n>\n────────\n? for shortcuts   accept-edits · Gemini Neon · high · 1 task(s) · /tasks"
             )),
-            AgentStatus::Working
+            AgentStatus::WaitingShells
         );
         assert_eq!(
             classify(&screen(
                 "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ← 1 agent · ↓ to manage"
             )),
-            AgentStatus::Idle
+            AgentStatus::WaitingShells
         );
         assert_eq!(
             classify(&screen(
                 "● Dev server running on :3000\n────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage"
             )),
-            AgentStatus::Idle
+            AgentStatus::WaitingShells
         );
         assert_eq!(
             classify(&screen(
                 "────────\n❯\n────────\n  ⏵⏵ auto mode on · 2 shells · ↓ to manage"
             )),
-            AgentStatus::Idle
+            AgentStatus::WaitingShells
         );
         assert_eq!(
             classify(&screen(
                 "────────\n❯\n────────\n  ⏵⏵ auto mode on · 2 background tasks · ↓ to manage"
             )),
-            AgentStatus::Idle
+            AgentStatus::WaitingShells
         );
         assert_eq!(
             classify(&screen(
@@ -431,6 +452,13 @@ mod tests {
                 "────────\n❯\n────────\n  ⏵⏵ auto mode on · 1 shell · 1 background agent · ↓ to manage"
             )),
             AgentStatus::WaitingSubagents
+        );
+        // The same words in the conversation or in the input box say nothing about now.
+        assert_eq!(
+            classify(&screen(
+                "● auto mode on · 1 shell · ↓ to manage\n────────\n❯ 1 shell\n────────\n  ⏵⏵ auto mode on"
+            )),
+            AgentStatus::Idle
         );
         assert_eq!(
             classify(&screen(

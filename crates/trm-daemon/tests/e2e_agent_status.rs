@@ -46,6 +46,20 @@ draw '● finished\\n\\n' ''
 read step
 ";
 
+/// Claude ends its turn with a command in the background, which then reports back.
+const SHELL_SCRIPT: &str = "#!/bin/sh
+stty -echo
+draw() { printf '\\033[2J\\033[H%b────────\\n❯\\n────────\\n  ⏵⏵ auto mode on%s\\n' \"$1\" \"$2\"; }
+draw '✻ Hyperspacing… (0s · thinking)\\n' ' · 1 shell · esc to interrupt · ↓ to manage'
+read step
+draw '● Te aviso cuando terminen.\\n\\n' ' · 1 shell · ↓ to manage'
+read step
+draw '✻ Hyperspacing… (0s · thinking)\\n' ' · esc to interrupt'
+read step
+draw '● finished\\n\\n' ''
+read step
+";
+
 struct Daemon {
     child: Child,
     socket: PathBuf,
@@ -277,6 +291,35 @@ fn claude_waits_for_its_subagents_until_they_report_back() -> TestResult {
         _ => None,
     })?;
     assert_eq!(last, AgentStatus::Idle);
+    Ok(())
+}
+
+/// Without hooks, as when a managed policy blocks them, the screen is all there is.
+#[test]
+fn claude_waits_for_its_shells_when_its_hooks_never_run() -> TestResult {
+    let daemon = Daemon::start_with(SHELL_SCRIPT)?;
+    let mut client = daemon.client()?;
+    let session = client.create_session()?;
+    let next = |client: &Client| {
+        client.wait_for(|m| match m {
+            ServerMessage::AgentStatus {
+                session: s, status, ..
+            } if *s == session => Some(*status),
+            _ => None,
+        })
+    };
+
+    client.type_line(session, "claude")?;
+    assert_eq!(client.next_status(session)?.1, AgentStatus::Working);
+    // An `Idle` in between would look like a finished turn.
+    for expected in [
+        AgentStatus::WaitingShells,
+        AgentStatus::Working,
+        AgentStatus::Idle,
+    ] {
+        client.type_line(session, "")?;
+        assert_eq!(next(&client)?, expected);
+    }
     Ok(())
 }
 

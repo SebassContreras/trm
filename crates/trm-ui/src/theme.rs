@@ -94,6 +94,8 @@ pub const OPENCODE_LOGO: u32 = 0xeeeeee;
 
 /// An agent that waits for its subagents, apart from the blue of one that works itself.
 pub const SUBAGENTS_COLOR: u32 = 0xc084fc;
+/// An agent that waits for the commands it left in the background.
+pub const SHELLS_COLOR: u32 = 0x22d3ee;
 
 /// Tint of an agent card for the mode the agent runs in.
 pub struct ModeTint {
@@ -336,6 +338,8 @@ mod tests {
                     check(&format!("close on a {name} card"), t.danger, back, 3.0);
                     let subagents = fixed(SUBAGENTS_COLOR);
                     check(&format!("subagents on a {name} card"), subagents, back, 3.0);
+                    let shells = fixed(SHELLS_COLOR);
+                    check(&format!("shells on a {name} card"), shells, back, 3.0);
                 }
             }
             for (name, logo) in [
@@ -343,6 +347,7 @@ mod tests {
                 ("antigravity logo", ANTIGRAVITY_LOGO),
                 ("opencode logo", OPENCODE_LOGO),
                 ("agent waiting for subagents", SUBAGENTS_COLOR),
+                ("agent waiting for shells", SHELLS_COLOR),
             ] {
                 for back in [BAR_COLOR, DIVIDER_COLOR, SIDEBAR_COLOR] {
                     check(name, fixed(logo), fixed(back), 3.0);

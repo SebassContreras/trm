@@ -464,7 +464,9 @@ impl Session {
     fn refresh_agent(&self) {
         let screen = self.screen_lines();
         let fg = self.foreground_agent();
-        let seen = fg.as_ref().map(|(kind, _, _)| (*kind, agents::screen_status(*kind, &screen)));
+        let seen = fg
+            .as_ref()
+            .map(|(kind, pid, _)| (*kind, agents::observed_status(*kind, *pid, &screen)));
         let event = lock(&self.agent).observe(seen);
         if let Some((agent, status)) = event {
             let message = ServerMessage::AgentStatus {
@@ -583,7 +585,19 @@ impl Session {
                 reason: "invalid session token".to_owned(),
             });
         }
-        if let Some((agent, status)) = lock(&self.agent).apply_hook(event, error) {
+        let waits_for_shells = event == "Stop"
+            && self.foreground_agent().is_some_and(|(_, pid, _)| {
+                agents::claude_waits_for_shells(pid, &self.screen_lines())
+            });
+        let changed = {
+            let mut tracker = lock(&self.agent);
+            if waits_for_shells {
+                tracker.apply_stop_with_shells()
+            } else {
+                tracker.apply_hook(event, error)
+            }
+        };
+        if let Some((agent, status)) = changed {
             let message = ServerMessage::AgentStatus {
                 session: self.id,
                 agent,
