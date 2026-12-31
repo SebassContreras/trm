@@ -10,14 +10,14 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 use rustix::fs::{Mode, OFlags};
 use serde_json::Value;
 use trm_proto::{AgentKind, ChatEntry, ChatRole, MAX_TRANSCRIPT_ITEMS, is_valid_agent_session_id};
 
-use super::{claude, truncate_chars};
+use super::{claude, opencode, truncate_chars};
 
 /// Maximum tail bytes read from a single transcript file on disk (1 MiB).
 const MAX_TRANSCRIPT_BYTES: u64 = 1024 * 1024;
@@ -47,12 +47,15 @@ pub struct ParsedTranscript {
     pub truncated: bool,
 }
 
-/// Locates and defensively parses the JSONL transcript of `agent` for `session_id` under `home`.
+/// Locates and defensively parses the JSONL transcript of `agent` for `session_id` under `home`
+/// (or `state_dir` for OpenCode's plugin-exported transcripts).
 ///
-/// Returns `None` when the agent has no supported transcript format, `session_id` is invalid, or
-/// the transcript file does not exist or fails confinement checks.
+/// Returns `None` when the agent has no supported transcript format, `session_id` is invalid,
+/// the transcript file does not exist or fails confinement checks, or tail truncation leaves no
+/// parseable entries (allowing the caller to degrade cleanly to `fallback_screen`).
 pub fn read_agent_transcript(
-    home: &Path,
+    home: Option<&Path>,
+    state_dir: Option<&Path>,
     agent: AgentKind,
     session_id: Option<&str>,
     pid: Option<i32>,
@@ -60,13 +63,16 @@ pub fn read_agent_transcript(
     max_items: u32,
 ) -> Option<ParsedTranscript> {
     let limit = usize::try_from(max_items.clamp(1, MAX_TRANSCRIPT_ITEMS)).unwrap_or(200);
-    let (base_dir, path) = resolve_transcript_path(home, agent, session_id, pid, cwd)?;
-    let (raw, file_truncated) = read_jsonl_tail(&base_dir, &path)?;
+    let file = open_transcript_file(home, state_dir, agent, session_id, pid, cwd)?;
+    let (raw, file_truncated) = read_jsonl_tail(file)?;
     let (entries, list_truncated) = match agent {
         AgentKind::Claude => parse_claude_jsonl(&raw, limit),
         AgentKind::Agy => parse_agy_jsonl(&raw, limit),
-        AgentKind::Opencode => return None,
+        AgentKind::Opencode => parse_opencode_jsonl(&raw, limit),
     };
+    if file_truncated && entries.is_empty() {
+        return None;
+    }
     Some(ParsedTranscript {
         entries,
         truncated: file_truncated || list_truncated,
@@ -100,44 +106,52 @@ pub(crate) fn open_confined_regular_file(base_dir: &Path, path: &Path) -> Option
     meta.is_file().then_some(file)
 }
 
-fn resolve_transcript_path(
-    home: &Path,
+fn open_transcript_file(
+    home: Option<&Path>,
+    state_dir: Option<&Path>,
     agent: AgentKind,
     session_id: Option<&str>,
     pid: Option<i32>,
     cwd: &Path,
-) -> Option<(PathBuf, PathBuf)> {
+) -> Option<File> {
     match agent {
         AgentKind::Claude => {
+            let home = home?;
             let base = home.join(".claude/projects");
             if let Some(id) = session_id.filter(|id| is_valid_agent_session_id(id)) {
                 let direct = claude::transcript_path(home, &cwd.to_string_lossy(), id);
-                if open_confined_regular_file(&base, &direct).is_some() {
-                    return Some((base, direct));
+                if let Some(file) = open_confined_regular_file(&base, &direct) {
+                    return Some(file);
                 }
             }
             if let Some(pid) = pid
                 && let Some(live) = claude::live_transcript_path(home, pid)
-                && open_confined_regular_file(&base, &live).is_some()
+                && let Some(file) = open_confined_regular_file(&base, &live)
             {
-                return Some((base, live));
+                return Some(file);
             }
             None
         }
         AgentKind::Agy => {
+            let home = home?;
             let id = session_id.filter(|id| is_valid_agent_session_id(id))?;
             let base = home.join(".gemini/antigravity-cli/brain");
             let path = base
                 .join(id)
                 .join(".system_generated/logs/transcript.jsonl");
-            open_confined_regular_file(&base, &path).map(|_| (base, path))
+            open_confined_regular_file(&base, &path)
         }
-        AgentKind::Opencode => None,
+        AgentKind::Opencode => {
+            let id = session_id.filter(|id| is_valid_agent_session_id(id))?;
+            let dir = state_dir?;
+            let base = opencode::transcripts_dir(dir);
+            let path = opencode::transcript_path(dir, id);
+            open_confined_regular_file(&base, &path)
+        }
     }
 }
 
-fn read_jsonl_tail(base_dir: &Path, path: &Path) -> Option<(String, bool)> {
-    let mut file = open_confined_regular_file(base_dir, path)?;
+fn read_jsonl_tail(mut file: File) -> Option<(String, bool)> {
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(MAX_TRANSCRIPT_BYTES);
     let truncated = start > 0;
@@ -455,6 +469,183 @@ pub fn parse_agy_jsonl(raw: &str, max_items: usize) -> (Vec<ChatEntry>, bool) {
     window.finish()
 }
 
+/// Defensively parses OpenCode plugin-exported JSONL transcripts into structured chat entries.
+///
+/// Accepts both flat records (`{"role", "text"}`) and OpenCode multi-part session records
+/// (`{"role" | "info": {"role"}, "parts": [{"type": "text" | "tool", ...}]}`). Unknown record
+/// shapes, unknown parts, and malformed JSON lines are silently skipped.
+pub fn parse_opencode_jsonl(raw: &str, max_items: usize) -> (Vec<ChatEntry>, bool) {
+    let mut window = EntryWindow::new(max_items, MAX_TRANSCRIPT_WIRE_BYTES);
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let info = val.get("info").filter(|v| v.is_object()).unwrap_or(&val);
+        let role_str = info
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let timestamp = parse_opencode_timestamp(info);
+
+        let role = match role_str.as_str() {
+            "user" => ChatRole::User,
+            "assistant" => ChatRole::Assistant,
+            "tool" => ChatRole::Tool,
+            "system" => ChatRole::System,
+            _ => continue,
+        };
+
+        if role == ChatRole::Tool {
+            let name = info
+                .get("tool_name")
+                .or_else(|| info.get("tool"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let name_short = truncate_chars(name, MAX_TOOL_NAME_CHARS);
+            let text = info
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, MAX_TOOL_SUMMARY_CHARS))
+                .unwrap_or_else(|| name_short.clone());
+            let detail = info
+                .get("tool_detail")
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s, MAX_TOOL_DETAIL_CHARS))
+                .or_else(|| info.get("input").and_then(format_tool_detail));
+            let is_error = info
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            window.push(
+                ChatRole::Tool,
+                text,
+                Some(name_short),
+                detail,
+                is_error,
+                timestamp,
+            );
+            continue;
+        }
+
+        if let Some(parts) = val.get("parts").and_then(Value::as_array) {
+            let mut text_chunks = Vec::new();
+            for part in parts {
+                let Some(part_type) = part.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                match part_type {
+                    "text" => {
+                        if let Some(t) = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            text_chunks.push(t.to_owned());
+                        }
+                    }
+                    "tool" | "tool-invocation" | "tool_use" => {
+                        if !text_chunks.is_empty() {
+                            let joined = text_chunks.join("\n\n");
+                            text_chunks.clear();
+                            window.push(role, joined, None, None, false, timestamp.clone());
+                        }
+                        push_opencode_tool_part(&mut window, part, timestamp.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if !text_chunks.is_empty() {
+                window.push(
+                    role,
+                    text_chunks.join("\n\n"),
+                    None,
+                    None,
+                    false,
+                    timestamp,
+                );
+            }
+        } else if let Some(text) = info
+            .get("text")
+            .or_else(|| info.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            window.push(role, text.to_owned(), None, None, false, timestamp);
+        }
+    }
+
+    window.finish()
+}
+
+fn parse_opencode_timestamp(info: &Value) -> Option<String> {
+    let raw = info
+        .get("timestamp")
+        .or_else(|| info.get("created_at"))
+        .or_else(|| info.get("time").and_then(|t| t.get("created")))?;
+    match raw {
+        Value::String(s) if !s.trim().is_empty() => Some(truncate_chars(s.trim(), MAX_TIMESTAMP_CHARS)),
+        Value::Number(n) => Some(truncate_chars(&n.to_string(), MAX_TIMESTAMP_CHARS)),
+        _ => None,
+    }
+}
+
+fn push_opencode_tool_part(window: &mut EntryWindow, part: &Value, timestamp: Option<String>) {
+    let name = part
+        .get("tool")
+        .or_else(|| part.get("name"))
+        .or_else(|| part.get("toolName"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let name_short = truncate_chars(name, MAX_TOOL_NAME_CHARS);
+    let state = part.get("state").filter(|v| v.is_object());
+    let input = state
+        .and_then(|s| s.get("input"))
+        .or_else(|| part.get("input"))
+        .or_else(|| part.get("args"));
+    let summary = summarize_tool_call(&name_short, input);
+    let detail = input.and_then(format_tool_detail).or_else(|| {
+        state
+            .and_then(|s| s.get("error").or_else(|| s.get("output")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, MAX_TOOL_DETAIL_CHARS))
+    });
+    let status = state
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_error_value = state.and_then(|s| s.get("error")).is_some_and(|e| match e {
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Null | Value::Number(_) => false,
+    });
+    let is_error = status.eq_ignore_ascii_case("error")
+        || status.eq_ignore_ascii_case("failed")
+        || part.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+        || has_error_value;
+    window.push(
+        ChatRole::Tool,
+        summary,
+        Some(name_short),
+        detail,
+        is_error,
+        timestamp,
+    );
+}
+
 fn strip_user_request_tags(raw: &str) -> String {
     let trimmed = raw.trim();
     let inner = trimmed
@@ -611,18 +802,63 @@ mod tests {
     }
 
     #[test]
+    fn parses_opencode_jsonl_flat_multipart_tools_and_malformed_payloads() {
+        let jsonl = concat!(
+            "not json\n",
+            "[]\n",
+            r#"{"role":"unknown","text":"ignore"}"#, "\n",
+            r#"{"role":"user","timestamp":1735640000,"parts":[{"type":"text","text":"Explain main.rs"}]}"#, "\n",
+            r#"{"info":{"role":"assistant","time":{"created":"2026-12-31T10:00:01Z"}},"parts":[{"type":"reasoning","text":"hidden"},{"type":"tool","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"}}},{"type":"text","text":"Here is **main.rs**."}]}"#, "\n",
+            r#"{"role":"assistant","parts":[{"type":"tool","tool":"bash","state":{"status":"error","input":{"command":"cargo check"},"error":"compile error"}}]}"#, "\n",
+            r#"{"role":"assistant","parts":[{"type":"tool","tool":"read","state":{"status":"completed","error":false,"input":{"path":"a.rs"}}}]}"#, "\n",
+            r#"{"role":"user","text":"Thanks"}"#, "\n",
+            r#"{"role":"assistant","parts":"not-an-array"}"#, "\n",
+        );
+
+        let (entries, truncated) = parse_opencode_jsonl(jsonl, 50);
+        assert!(!truncated);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].role, ChatRole::User);
+        assert_eq!(entries[0].text, "Explain main.rs");
+        assert_eq!(entries[0].timestamp.as_deref(), Some("1735640000"));
+        assert_eq!(entries[1].role, ChatRole::Tool);
+        assert_eq!(entries[1].tool_name.as_deref(), Some("read"));
+        assert_eq!(entries[1].text, "read: src/main.rs");
+        assert!(!entries[1].is_error);
+        assert_eq!(entries[2].role, ChatRole::Assistant);
+        assert_eq!(entries[2].text, "Here is **main.rs**.");
+        assert_eq!(entries[3].role, ChatRole::Tool);
+        assert_eq!(entries[3].tool_name.as_deref(), Some("bash"));
+        assert!(entries[3].is_error);
+        assert_eq!(entries[4].role, ChatRole::Tool);
+        assert!(!entries[4].is_error, "error: false must not mark tool as failed");
+        assert_eq!(entries[5].role, ChatRole::User);
+        assert_eq!(entries[5].text, "Thanks");
+    }
+
+    #[test]
     fn rejects_invalid_traversal_and_symlink_transcripts() -> Result<(), Box<dyn std::error::Error>>
     {
         let home = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
         for bad in ["..", ".", "../../etc/passwd", "../escape"] {
             assert_eq!(
-                read_agent_transcript(home.path(), AgentKind::Agy, Some(bad), None, home.path(), 50),
+                read_agent_transcript(
+                    Some(home.path()),
+                    Some(state.path()),
+                    AgentKind::Agy,
+                    Some(bad),
+                    None,
+                    home.path(),
+                    50
+                ),
                 None,
                 "agy should reject {bad:?}"
             );
             assert_eq!(
                 read_agent_transcript(
-                    home.path(),
+                    Some(home.path()),
+                    Some(state.path()),
                     AgentKind::Claude,
                     Some(bad),
                     None,
@@ -631,6 +867,19 @@ mod tests {
                 ),
                 None,
                 "claude should reject {bad:?}"
+            );
+            assert_eq!(
+                read_agent_transcript(
+                    None,
+                    Some(state.path()),
+                    AgentKind::Opencode,
+                    Some(bad),
+                    None,
+                    home.path(),
+                    50
+                ),
+                None,
+                "opencode should reject {bad:?}"
             );
         }
 
@@ -647,9 +896,47 @@ mod tests {
         std::os::unix::fs::symlink(&secret, agy_logs.join("transcript.jsonl"))?;
         assert_eq!(
             read_agent_transcript(
-                home.path(),
+                Some(home.path()),
+                Some(state.path()),
                 AgentKind::Agy,
                 Some("sym-test"),
+                None,
+                home.path(),
+                50
+            ),
+            None
+        );
+
+        // Symlink inside opencode-transcripts must also be rejected.
+        let oc_dir = opencode::transcripts_dir(state.path());
+        std::fs::create_dir_all(&oc_dir)?;
+        std::os::unix::fs::symlink(&secret, oc_dir.join("sym-oc.jsonl"))?;
+        assert_eq!(
+            read_agent_transcript(
+                None,
+                Some(state.path()),
+                AgentKind::Opencode,
+                Some("sym-oc"),
+                None,
+                home.path(),
+                50
+            ),
+            None
+        );
+
+        // A truncated file whose only trailing line exceeds MAX_TRANSCRIPT_BYTES must return None
+        // so the caller degrades cleanly to fallback_screen rather than an empty chat.
+        let oversized = format!(
+            "{{\"role\":\"user\",\"text\":\"{}\"}}\n",
+            "x".repeat((MAX_TRANSCRIPT_BYTES as usize) + 128)
+        );
+        std::fs::write(oc_dir.join("oversized.jsonl"), oversized)?;
+        assert_eq!(
+            read_agent_transcript(
+                None,
+                Some(state.path()),
+                AgentKind::Opencode,
+                Some("oversized"),
                 None,
                 home.path(),
                 50

@@ -6,15 +6,20 @@
 //! their `plugins` are read (never written) and repeated in front of ours.
 
 use std::{
-    fs, io,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
 use trm_proto::{AgentModelInfo, AgentStatus, AgentStatusLine};
 
 use super::screen::is_rate_limited_screen;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Inline CLI settings for one OpenCode process.
 pub const CLI_CONFIG_VAR: &str = "OPENCODE_CLI_CONFIG_CONTENT";
@@ -39,6 +44,49 @@ pub fn use_private_server(argv: &mut Vec<String>) {
     }
 }
 
+/// Private directory inside `trm-daemon`'s state directory where `tui.ts` writes bounded
+/// JSONL chat transcripts for OpenCode sessions.
+pub fn transcripts_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("opencode-transcripts")
+}
+
+/// Path to one OpenCode session transcript inside [`transcripts_dir`].
+pub fn transcript_path(state_dir: &Path, session_id: &str) -> PathBuf {
+    transcripts_dir(state_dir).join(format!("{session_id}.jsonl"))
+}
+
+/// Ensures `dir` exists as a non-symlink directory owned by the current UID with `0700`
+/// permissions (failing closed if an existing entry is a symlink, wrong type, wrong owner, or
+/// group/world-accessible).
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} must be a regular directory",
+                    dir.display()
+                )));
+            }
+            let my_uid = rustix::process::geteuid().as_raw();
+            if meta.uid() != my_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not owned by the current user", dir.display()),
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir),
+        Err(e) => Err(e),
+    }
+}
+
 /// Installs the status plugin in `state_dir` and returns the [`CLI_CONFIG_VAR`] value that
 /// loads it on top of the user's own plugins.
 pub fn cli_config(state_dir: &Path, trm_exe: &Path) -> io::Result<String> {
@@ -47,18 +95,55 @@ pub fn cli_config(state_dir: &Path, trm_exe: &Path) -> io::Result<String> {
         None => Vec::new(),
     };
     let plugin = install_plugin(state_dir)?;
-    plugins.push(json!({ "package": plugin, "options": { "trm": trm_exe } }));
+    let transcripts = transcripts_dir(state_dir);
+    ensure_private_dir(&transcripts)?;
+    plugins.push(json!({
+        "package": plugin,
+        "options": {
+            "trm": trm_exe,
+            "transcriptDir": transcripts,
+        }
+    }));
     Ok(json!({ "plugins": plugins }).to_string())
 }
 
 fn install_plugin(state_dir: &Path) -> io::Result<PathBuf> {
     let dir = state_dir.join("opencode-plugin");
+    ensure_private_dir(&dir)?;
     let file = dir.join("tui.ts");
-    if !fs::read_to_string(&file).is_ok_and(|current| current == PLUGIN_SOURCE) {
-        fs::create_dir_all(&dir)?;
-        fs::write(&file, PLUGIN_SOURCE)?;
+    let up_to_date = fs::symlink_metadata(&file).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.permissions().mode() & 0o077 == 0
+    }) && fs::read_to_string(&file).is_ok_and(|current| current == PLUGIN_SOURCE);
+    if !up_to_date {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tui.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc_o_nofollow())
+                .open(&tmp)?;
+            f.write_all(PLUGIN_SOURCE.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, &file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     Ok(dir)
+}
+
+fn libc_o_nofollow() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
 fn user_config_dir() -> Option<PathBuf> {

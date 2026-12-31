@@ -1339,6 +1339,7 @@ impl Sessions {
         max_items: u32,
     ) -> Result<ServerMessage, ProtocolError> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        let state_dir = self.socket.parent();
         if let Some(session) = lock(&self.map).get(&id).cloned() {
             let fg = session.foreground_agent();
             let tracked = lock(&session.agent).current().map(|(k, _)| k);
@@ -1347,10 +1348,10 @@ impl Sessions {
             let session_id = lock(&session.agent_session_id).clone();
             let cwd = session.live_cwd();
 
-            if let (Some(home), Some(kind @ (AgentKind::Claude | AgentKind::Agy))) =
-                (home.as_deref(), agent)
+            if let Some(kind @ (AgentKind::Claude | AgentKind::Agy | AgentKind::Opencode)) = agent
                 && let Some(parsed) = agents::transcript::read_agent_transcript(
-                    home,
+                    home.as_deref(),
+                    state_dir,
                     kind,
                     session_id.as_deref(),
                     pid,
@@ -1395,10 +1396,10 @@ impl Sessions {
             .as_deref()
             .and_then(agents::detect_argv);
         let cwd = PathBuf::from(&record.root);
-        if let (Some(home), Some(kind @ (AgentKind::Claude | AgentKind::Agy))) =
-            (home.as_deref(), agent)
+        if let Some(kind @ (AgentKind::Claude | AgentKind::Agy | AgentKind::Opencode)) = agent
             && let Some(parsed) = agents::transcript::read_agent_transcript(
-                home,
+                home.as_deref(),
+                state_dir,
                 kind,
                 record.agent_session_id.as_deref(),
                 None,
