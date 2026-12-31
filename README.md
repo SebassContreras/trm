@@ -60,6 +60,46 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl -p trm-daemon -p trm-ctl
 ```
 
+### Remote `trm-ui` over Tailscale SSH (Optional)
+
+Connect a second computer running `trm-ui` to your main WSL2 or Linux `trm-daemon` without opening any public TCP ports:
+
+1. **Install Tailscale `>= 1.104.4`** on both machines (includes the fixes for TS-2026-005, TS-2026-009, and TS-2026-014..017).
+2. On the host running `trm-daemon` (WSL2 or Linux), enable Tailscale SSH with an `accept` rule in your tailnet ACLs:
+   ```bash
+   sudo tailscale up --ssh
+   ```
+   > **Note:** Tailscale SSH `action: "check"` (interactive browser re-authentication) is not supported because `trm-ui` disables keyboard-interactive SSH prompts; use `action: "accept"`.
+3. On the second computer, open the **Daemons** panel in `trm-ui`, add a daemon, and fill in:
+   - **Where does trm-daemon run?** `Another computer`
+   - **Address:** `<host>.<tailnet>.ts.net` (MagicDNS name or Tailscale IP)
+   - **How do you sign in there?** `SSH key` (OpenSSH tries `none` auth first, which Tailscale SSH accepts automatically without requiring an SSH key or password)
+   - **User (optional):** `<linux-user>`
+   - **Use the keys and `~/.ssh/config` of WSL…:** leave unchecked to use Windows `ssh.exe` (prompts to trust the host key on first connect). Check it only if Tailscale runs exclusively inside WSL on the second computer, and run `ssh <linux-user>@<host>.<tailnet>.ts.net` once in WSL first to record the host key.
+   - **Advanced → WSL distro there:** leave empty when Tailscale SSH runs directly inside WSL2/Linux; set it only when connecting to Windows OpenSSH Server on the remote PC.
+   - **Advanced → Daemon binary:** leave as `trm-daemon` (searched in `~/.cargo/bin` and `~/.local/bin`) or set an explicit path.
+
+> **Multi-window resize note:** `trm-daemon` shares one PTY size (`TIOCSWINSZ`) among attached `trm-ui` clients, so two `trm-ui` windows attached to the same pane will resize each other. The mobile PWA (`trm-web`) never attaches to a PTY and never resizes panes.
+
+### Mobile PWA over Tailscale Serve (Optional)
+
+Monitor panes, chat with agents, approve prompts, run commands, and receive lock-screen Web Push alerts from your phone over your private tailnet (zero TCP ports exposed):
+
+```bash
+# 1. Build the mobile frontend (embedded into trm-web) and install trm-web
+npm --prefix web ci
+npm --prefix web run build
+cargo install --locked --path crates/trm-web
+
+# 2. Start trm-web on its private Unix socket (~/.local/state/trm/web.sock)
+trm-web --owner <your-tailscale-login>
+
+# 3. Expose the Unix socket privately over HTTPS via Tailscale Serve (Tailscale >= 1.104.4)
+sudo tailscale serve --bg unix:/home/<linux-user>/.local/state/trm/web.sock
+```
+
+Open `https://<host>.<tailnet>.ts.net` on your phone. On iOS/iPadOS, add the site to your Home Screen first so lock-screen Web Push can be enabled in **Settings**.
+
 ## Quick Start
 
 Once `trm` is running, control panes and agents from any terminal or inside a pane:
