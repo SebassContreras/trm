@@ -1,24 +1,62 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { AgentLauncher } from "./components/AgentLauncher";
 import { AlertBanner } from "./components/AlertBanner";
 import { ChatView } from "./components/ChatView";
+import { SettingsView, type ThemePreference } from "./components/SettingsView";
+import { ToolsView } from "./components/ToolsView";
 import { WorkspaceList } from "./components/WorkspaceList";
 import { useLiveWorkspace } from "./lib/sse";
 import type { PaneDto, TabDto } from "./types/generated";
 
 type NavTab = "agents" | "chat" | "tools" | "settings";
-type ThemePreference = "system" | "dark" | "light";
+
+function loadThemePref(): ThemePreference {
+  try {
+    const raw = window.localStorage.getItem("trm.theme");
+    if (raw === "dark" || raw === "light" || raw === "system") return raw;
+  } catch {
+    // Ignore storage unavailability.
+  }
+  return "system";
+}
+
+function loadAlertsPref(): boolean {
+  try {
+    return window.localStorage.getItem("trm.alerts") !== "off";
+  } catch {
+    return true;
+  }
+}
 
 export function App() {
   const { workspace, streamConnected, ackAlert } = useLiveWorkspace();
   const [tab, setTab] = useState<NavTab>("agents");
-  const [theme, setTheme] = useState<ThemePreference>("system");
+  const [theme, setTheme] = useState<ThemePreference>(loadThemePref);
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(loadAlertsPref);
   const [activePaneId, setActivePaneId] = useState<number | null>(null);
   const [pendingLaunched, setPendingLaunched] = useState<{
     pane: PaneDto;
     tab: TabDto;
   } | null>(null);
   const [launcherProjectId, setLauncherProjectId] = useState<number | null>(null);
+  const prevDaemonIdRef = useRef<string>(workspace.daemon_id);
+
+  // Clear daemon-scoped selections whenever the active daemon node changes so numeric SQLite
+  // IDs from one daemon never silently target a different daemon's pane or project.
+  useEffect(() => {
+    if (
+      prevDaemonIdRef.current &&
+      workspace.daemon_id &&
+      prevDaemonIdRef.current !== workspace.daemon_id
+    ) {
+      setActivePaneId(null);
+      setPendingLaunched(null);
+      setLauncherProjectId(null);
+    }
+    if (workspace.daemon_id) {
+      prevDaemonIdRef.current = workspace.daemon_id;
+    }
+  }, [workspace.daemon_id]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -27,7 +65,21 @@ export function App() {
     } else {
       root.setAttribute("data-theme", theme);
     }
+    try {
+      window.localStorage.setItem("trm.theme", theme);
+    } catch {
+      // Ignore storage errors.
+    }
   }, [theme]);
+
+  const handleToggleAlerts = (next: boolean) => {
+    setAlertsEnabled(next);
+    try {
+      window.localStorage.setItem("trm.alerts", next ? "on" : "off");
+    } catch {
+      // Ignore storage errors.
+    }
+  };
 
   useEffect(() => {
     if (
@@ -104,12 +156,14 @@ export function App() {
       </header>
 
       <main class="content">
-        <AlertBanner
-          alerts={workspace.alerts}
-          onAck={(id) => {
-            void ackAlert(id);
-          }}
-        />
+        {alertsEnabled && (
+          <AlertBanner
+            alerts={workspace.alerts}
+            onAck={(id) => {
+              void ackAlert(id);
+            }}
+          />
+        )}
 
         {waitingPanes.length > 0 && (
           <section class="waiting-strip" aria-label="Agents waiting for input">
@@ -176,18 +230,24 @@ export function App() {
             </div>
           )
         ) : tab === "tools" ? (
-          <div class="empty-card">
-            <h2>Prompts, Commands & Processes</h2>
-            <p>Quick actions and process controls arrive in upcoming mobile slices.</p>
-          </div>
+          <ToolsView
+            daemonId={workspace.daemon_id}
+            projects={workspace.projects}
+            panes={workspace.panes}
+            activePaneId={activePaneId}
+            daemonConnected={workspace.daemon_connected}
+          />
         ) : (
-          <div class="empty-card">
-            <h2>Settings & Notifications</h2>
-            <p>
-              Theme is set to <strong>{theme}</strong>. Lock-screen Web Push and daemon
-              switching arrive in upcoming slices.
-            </p>
-          </div>
+          <SettingsView
+            daemonId={workspace.daemon_id}
+            theme={theme}
+            onChangeTheme={setTheme}
+            alertsEnabled={alertsEnabled}
+            onToggleAlerts={handleToggleAlerts}
+            streamConnected={streamConnected}
+            daemonConnected={workspace.daemon_connected}
+            daemonError={workspace.daemon_error}
+          />
         )}
       </main>
 

@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use trm_proto::{
-    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, ApprovalKind, ApprovalOption,
-    ChatEntry, ChatRole, CronPermission, PaneInfo, PendingApproval, ProjectInfo, TabInfo,
+    AgentCronCommand, AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, AgentUsage,
+    ApprovalKind, ApprovalOption, ChatEntry, ChatRole, CronCommand, CronJobInfo, CronMode,
+    CronPermission, CronRunInfo, CronRunStatus, GitChange, GitChangeKind, PaneGitInfo, PaneInfo,
+    PendingApproval, ProcessInfo, ProcessState, ProjectInfo, TabInfo, UsageGroup, UsageWindow,
+    UsageWindowKind,
 };
 
 /// Canonical string identifier for a `trm_proto::AgentKind`, delegating to `AgentKind::name`.
@@ -221,6 +224,7 @@ pub struct DoneAlertDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
+    pub daemon_id: String,
     pub daemon_connected: bool,
     pub daemon_error: Option<String>,
     pub projects: Vec<ProjectDto>,
@@ -274,11 +278,12 @@ pub const ALL_CHAT_ROLES: &[ChatRole] = &[
     ChatRole::System,
 ];
 
-/// Parses the mobile allow-listed launch agents (`claude` and `agy`; OpenCode follows in MOB-S8).
+/// Parses the mobile allow-listed launch agents (`claude`, `agy`, and `opencode`).
 pub fn parse_launch_agent(name: &str) -> Option<AgentKind> {
     match name.trim() {
         "claude" => Some(AgentKind::Claude),
         "agy" => Some(AgentKind::Agy),
+        "opencode" => Some(AgentKind::Opencode),
         _ => None,
     }
 }
@@ -417,6 +422,492 @@ impl ApiErrorBody {
             preview: None,
         }
     }
+}
+
+/// Canonical kebab-case identifier for a `trm_proto::ProcessState`.
+pub fn process_state_str(state: ProcessState) -> &'static str {
+    match state {
+        ProcessState::Running => "running",
+        ProcessState::Closing => "closing",
+    }
+}
+
+/// All `ProcessState` values for TypeScript union generation.
+pub const ALL_PROCESS_STATES: &[ProcessState] = &[ProcessState::Running, ProcessState::Closing];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetDto {
+    pub id: u64,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertSnippetRequest {
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendSavedPromptRequest {
+    pub session: u64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunSavedCommandRequest {
+    pub project: u64,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRunStatusDto {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRunDto {
+    pub id: u64,
+    pub daemon_id: String,
+    pub command_id: u64,
+    pub title: String,
+    pub command: String,
+    pub project: u64,
+    pub project_name: String,
+    pub status: CommandRunStatusDto,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessDto {
+    pub session: u64,
+    pub pid: u32,
+    pub project: String,
+    pub tab: String,
+    pub pane_name: String,
+    pub started: u64,
+    pub agent: Option<String>,
+    pub agent_status: Option<String>,
+    pub foreground_cmd: Option<String>,
+    pub subscribers: u32,
+    pub state: String,
+}
+
+impl From<&ProcessInfo> for ProcessDto {
+    fn from(p: &ProcessInfo) -> Self {
+        Self {
+            session: p.session.0,
+            pid: p.pid,
+            project: p.project.clone(),
+            tab: p.tab.clone(),
+            pane_name: p.pane_name.clone(),
+            started: p.started,
+            agent: p.agent.map(|(k, _)| agent_kind_str(k).to_owned()),
+            agent_status: p.agent.map(|(_, s)| agent_status_str(s).to_owned()),
+            foreground_cmd: p.foreground_cmd.clone(),
+            subscribers: p.subscribers,
+            state: process_state_str(p.state).to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessKillTarget {
+    Session,
+    CronRun,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KillProcessRequest {
+    pub target: ProcessKillTarget,
+    pub id: u64,
+}
+
+/// Canonical kebab-case identifier for a `trm_proto::GitChangeKind`.
+pub fn git_change_kind_str(kind: GitChangeKind) -> &'static str {
+    match kind {
+        GitChangeKind::Modified => "modified",
+        GitChangeKind::Added => "added",
+        GitChangeKind::Deleted => "deleted",
+        GitChangeKind::Renamed => "renamed",
+        GitChangeKind::Copied => "copied",
+        GitChangeKind::TypeChanged => "type-changed",
+        GitChangeKind::Untracked => "untracked",
+        GitChangeKind::Conflicted => "conflicted",
+    }
+}
+
+/// All `GitChangeKind` values for TypeScript union generation.
+pub const ALL_GIT_CHANGE_KINDS: &[GitChangeKind] = &[
+    GitChangeKind::Modified,
+    GitChangeKind::Added,
+    GitChangeKind::Deleted,
+    GitChangeKind::Renamed,
+    GitChangeKind::Copied,
+    GitChangeKind::TypeChanged,
+    GitChangeKind::Untracked,
+    GitChangeKind::Conflicted,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSummaryDto {
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub detached_oid: Option<String>,
+    pub default_branch: Option<String>,
+    pub dirty_count: u32,
+    pub stash: u32,
+    pub has_upstream: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub non_default_branch: bool,
+}
+
+impl From<&PaneGitInfo> for GitSummaryDto {
+    fn from(info: &PaneGitInfo) -> Self {
+        Self {
+            worktree: info.worktree.clone(),
+            branch: info.branch.clone(),
+            detached_oid: info.detached_oid.clone(),
+            default_branch: info.default_branch.clone(),
+            dirty_count: info.dirty_count,
+            stash: info.stash,
+            has_upstream: info.has_upstream,
+            ahead: info.ahead,
+            behind: info.behind,
+            non_default_branch: info.is_non_default_branch(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChangeDto {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub staged: Option<String>,
+    pub unstaged: Option<String>,
+}
+
+impl From<&GitChange> for GitChangeDto {
+    fn from(c: &GitChange) -> Self {
+        Self {
+            path: c.path.clone(),
+            old_path: c.old_path.clone(),
+            staged: c.staged.map(|k| git_change_kind_str(k).to_owned()),
+            unstaged: c.unstaged.map(|k| git_change_kind_str(k).to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusDto {
+    pub project: u64,
+    pub session: Option<u64>,
+    pub branch: Option<String>,
+    pub summary: Option<GitSummaryDto>,
+    pub changes: Vec<GitChangeDto>,
+    pub truncated: bool,
+}
+
+/// Canonical kebab-case identifier for a `trm_proto::CronMode`.
+pub fn cron_mode_str(mode: CronMode) -> &'static str {
+    match mode {
+        CronMode::Background => "background",
+        CronMode::PersistentPane => "persistent-pane",
+    }
+}
+
+/// All `CronMode` values for TypeScript union generation.
+pub const ALL_CRON_MODES: &[CronMode] = &[CronMode::Background, CronMode::PersistentPane];
+
+pub fn parse_cron_mode(name: &str) -> Result<CronMode, &'static str> {
+    match name.trim() {
+        "background" => Ok(CronMode::Background),
+        "persistent-pane" => Ok(CronMode::PersistentPane),
+        _ => Err("invalid cron mode (use 'background' or 'persistent-pane')"),
+    }
+}
+
+/// Canonical kebab-case identifier for a `trm_proto::CronRunStatus`.
+pub fn cron_run_status_str(status: CronRunStatus) -> &'static str {
+    match status {
+        CronRunStatus::Running => "running",
+        CronRunStatus::Succeeded => "succeeded",
+        CronRunStatus::Failed => "failed",
+        CronRunStatus::Skipped => "skipped",
+    }
+}
+
+/// All `CronRunStatus` values for TypeScript union generation.
+pub const ALL_CRON_RUN_STATUSES: &[CronRunStatus] = &[
+    CronRunStatus::Running,
+    CronRunStatus::Succeeded,
+    CronRunStatus::Failed,
+    CronRunStatus::Skipped,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CronCommandDto {
+    Shell {
+        command: String,
+        #[serde(default)]
+        sudo: bool,
+    },
+    Agent {
+        agent: String,
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        permission: Option<String>,
+    },
+}
+
+impl From<&CronCommand> for CronCommandDto {
+    fn from(cmd: &CronCommand) -> Self {
+        match cmd {
+            CronCommand::Shell { command, sudo } => Self::Shell {
+                command: command.clone(),
+                sudo: *sudo,
+            },
+            CronCommand::Agent(spec) => Self::Agent {
+                agent: agent_kind_str(spec.agent).to_owned(),
+                prompt: spec.prompt.clone(),
+                model: spec.model.clone(),
+                effort: spec.effort.clone(),
+                permission: Some(permission_str(spec.permission).to_owned()),
+            },
+        }
+    }
+}
+
+impl CronCommandDto {
+    pub fn into_proto(self) -> Result<CronCommand, &'static str> {
+        match self {
+            Self::Shell { command, sudo } => Ok(CronCommand::Shell { command, sudo }),
+            Self::Agent {
+                agent,
+                prompt,
+                model,
+                effort,
+                permission,
+            } => {
+                let kind = match agent.trim() {
+                    "claude" => AgentKind::Claude,
+                    "agy" => AgentKind::Agy,
+                    "opencode" => AgentKind::Opencode,
+                    _ => return Err("invalid agent kind"),
+                };
+                let perm = parse_permission(permission.as_deref())?;
+                let model = match model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(m) => {
+                        if m.starts_with('-')
+                            || m.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
+                            return Err("invalid model identifier");
+                        }
+                        Some(m.to_owned())
+                    }
+                    None => None,
+                };
+                let effort = match effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(e) => {
+                        let norm = trm_proto::agent::normalize_effort(e)
+                            .ok_or("invalid reasoning effort")?;
+                        Some(norm.to_owned())
+                    }
+                    None => None,
+                };
+                let mut spec = AgentCronCommand::new(kind, prompt);
+                spec.model = model;
+                spec.effort = effort;
+                spec.permission = perm;
+                Ok(CronCommand::Agent(Box::new(spec)))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobDto {
+    pub id: u64,
+    pub project: Option<u64>,
+    pub name: String,
+    pub schedule: String,
+    pub command: CronCommandDto,
+    pub mode: String,
+    pub enabled: bool,
+    pub next_run: Option<u64>,
+}
+
+impl From<&CronJobInfo> for CronJobDto {
+    fn from(j: &CronJobInfo) -> Self {
+        Self {
+            id: j.id.0,
+            project: j.project.map(|p| p.0),
+            name: j.name.clone(),
+            schedule: j.schedule.clone(),
+            command: CronCommandDto::from(&j.command),
+            mode: cron_mode_str(j.mode).to_owned(),
+            enabled: j.enabled,
+            next_run: j.next_run,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronOverviewDto {
+    pub timezone: String,
+    pub jobs: Vec<CronJobDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronRunDto {
+    pub id: u64,
+    pub job: u64,
+    pub started: u64,
+    pub finished: Option<u64>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    pub pane: Option<u64>,
+    pub artifact_count: u32,
+}
+
+impl From<&CronRunInfo> for CronRunDto {
+    fn from(r: &CronRunInfo) -> Self {
+        Self {
+            id: r.id.0,
+            job: r.job.0,
+            started: r.started,
+            finished: r.finished,
+            status: cron_run_status_str(r.status).to_owned(),
+            exit_code: r.exit_code,
+            summary: r.summary.clone(),
+            pane: r.pane.map(|p| p.0),
+            artifact_count: r.artifact_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateCronJobRequest {
+    pub project: Option<u64>,
+    pub name: String,
+    pub schedule: String,
+    pub mode: String,
+    pub command: CronCommandDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateCronJobRequest {
+    pub name: String,
+    pub schedule: String,
+    pub mode: String,
+    pub command: CronCommandDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToggleCronRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCronResponse {
+    pub run: u64,
+}
+
+/// Canonical identifier for a `trm_proto::UsageWindowKind`.
+pub fn usage_window_kind_str(kind: UsageWindowKind) -> &'static str {
+    match kind {
+        UsageWindowKind::Session => "session",
+        UsageWindowKind::Week => "week",
+    }
+}
+
+/// All `UsageWindowKind` values for TypeScript union generation.
+pub const ALL_USAGE_WINDOW_KINDS: &[UsageWindowKind] =
+    &[UsageWindowKind::Session, UsageWindowKind::Week];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindowDto {
+    pub kind: String,
+    pub remaining_percent: u8,
+    pub resets_at: Option<i64>,
+}
+
+impl From<&UsageWindow> for UsageWindowDto {
+    fn from(w: &UsageWindow) -> Self {
+        Self {
+            kind: usage_window_kind_str(w.kind).to_owned(),
+            remaining_percent: w.remaining_percent,
+            resets_at: w.resets_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageGroupDto {
+    pub name: String,
+    pub windows: Vec<UsageWindowDto>,
+}
+
+impl From<&UsageGroup> for UsageGroupDto {
+    fn from(g: &UsageGroup) -> Self {
+        Self {
+            name: g.name.clone(),
+            windows: g.windows.iter().map(UsageWindowDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsageDto {
+    pub agent: String,
+    pub groups: Vec<UsageGroupDto>,
+    pub read_at: i64,
+}
+
+impl From<&AgentUsage> for AgentUsageDto {
+    fn from(u: &AgentUsage) -> Self {
+        Self {
+            agent: agent_kind_str(u.agent).to_owned(),
+            groups: u.groups.iter().map(UsageGroupDto::from).collect(),
+            read_at: u.read_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonNodeDto {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub active: bool,
+    pub connected: Option<bool>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonListDto {
+    pub active_id: String,
+    pub daemons: Vec<DaemonNodeDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SelectDaemonRequest {
+    pub id: String,
 }
 
 #[cfg(test)]

@@ -7735,6 +7735,7 @@ dependencies = [
  "http-body-util",
  "jiff 0.2.46",
  "postcard",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

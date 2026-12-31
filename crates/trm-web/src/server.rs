@@ -21,25 +21,30 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use tokio::{net::UnixListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use trm_proto::{
-    ClientMessage, MAX_PTY_CHUNK, MAX_TRANSCRIPT_ITEMS, ProjectId, ProtocolError, ServerMessage,
-    SessionId, TabId,
+    ClientMessage, CronRunId, MAX_PTY_CHUNK, MAX_TRANSCRIPT_ITEMS, ProjectId, ProtocolError,
+    ServerMessage, SessionId, TabId,
 };
 
 use crate::{
     api::{
-        AckAlertRequest, AgentModelDto, ApiErrorBody, ChatEntryDto, LaunchAgentRequest,
-        LaunchAgentResponse, PaneChatDto, PaneDto, RespondApprovalRequest, SendPromptRequest,
-        SseEvent, StopAgentRequest, TabDto, WorkspaceSnapshot, agent_kind_str, parse_launch_agent,
+        AckAlertRequest, AgentModelDto, ApiErrorBody, ChatEntryDto, KillProcessRequest,
+        LaunchAgentRequest, LaunchAgentResponse, PaneChatDto, PaneDto, ProcessDto,
+        ProcessKillTarget, RespondApprovalRequest, RunSavedCommandRequest, SendPromptRequest,
+        SendSavedPromptRequest, SnippetDto, SseEvent, StopAgentRequest, TabDto,
+        UpsertSnippetRequest, WorkspaceSnapshot, agent_kind_str, parse_launch_agent,
         parse_permission,
     },
     assets,
+    command_runs::{CommandRunManager, KillOutcome, StartCommandRun, StartRunError},
     daemon::{BridgeError, DaemonHub},
+    routes_mob,
     security::{SecurityConfig, auth_and_origin_guard, security_headers},
+    snippets::{Snippet, SnippetError, SnippetStores},
 };
 
 const SSE_CLIENT_BUFFER: usize = 64;
@@ -47,8 +52,10 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
-struct AppState {
-    hub: DaemonHub,
+pub(crate) struct AppState {
+    pub(crate) hub: DaemonHub,
+    snippets: SnippetStores,
+    runs: CommandRunManager,
 }
 
 /// Owned private Unix socket listener paired with its exclusive lockfile so two `trm-web`
@@ -58,10 +65,23 @@ pub struct PrivateUnixListener {
     _lock: File,
 }
 
+/// Builds the full `axum::Router` using in-memory snippet stores.
+pub fn build_router(hub: DaemonHub, security: SecurityConfig) -> Router {
+    build_router_with_stores(hub, security, SnippetStores::in_memory())
+}
+
 /// Builds the full `axum::Router` protected by Tailscale identity, Funnel rejection, `Origin`
 /// validation on mutating routes, and strict CSP/security headers on every response.
-pub fn build_router(hub: DaemonHub, security: SecurityConfig) -> Router {
-    let app_state = AppState { hub };
+pub fn build_router_with_stores(
+    hub: DaemonHub,
+    security: SecurityConfig,
+    snippets: SnippetStores,
+) -> Router {
+    let app_state = AppState {
+        hub,
+        snippets,
+        runs: CommandRunManager::new(),
+    };
     Router::new()
         .route("/api/workspace", get(get_workspace))
         .route("/api/events", get(sse_events))
@@ -72,6 +92,40 @@ pub fn build_router(hub: DaemonHub, security: SecurityConfig) -> Router {
         .route("/api/panes/{id}/stop", post(stop_pane_agent))
         .route("/api/agents/launch", post(launch_agent))
         .route("/api/agents/{kind}/models", get(list_agent_models))
+        .route("/api/prompts", get(list_prompts).post(create_prompt))
+        .route(
+            "/api/prompts/{id}",
+            put(update_prompt).delete(delete_prompt),
+        )
+        .route("/api/prompts/{id}/send", post(send_saved_prompt))
+        .route("/api/commands", get(list_commands).post(create_command))
+        .route(
+            "/api/commands/{id}",
+            put(update_command).delete(delete_command),
+        )
+        .route("/api/commands/{id}/run", post(run_saved_command))
+        .route("/api/command-runs", get(list_command_runs))
+        .route("/api/command-runs/{id}/kill", post(kill_command_run))
+        .route("/api/processes", get(list_processes))
+        .route("/api/processes/kill", post(kill_process))
+        .route(
+            "/api/projects/{id}/git",
+            get(routes_mob::get_project_git_status),
+        )
+        .route(
+            "/api/crons",
+            get(routes_mob::list_crons).post(routes_mob::create_cron),
+        )
+        .route("/api/crons/runs", get(routes_mob::list_cron_runs))
+        .route(
+            "/api/crons/{id}",
+            put(routes_mob::update_cron).delete(routes_mob::delete_cron),
+        )
+        .route("/api/crons/{id}/toggle", post(routes_mob::toggle_cron))
+        .route("/api/crons/{id}/run", post(routes_mob::run_cron))
+        .route("/api/usage", get(routes_mob::get_usage))
+        .route("/api/daemons", get(routes_mob::list_daemons))
+        .route("/api/daemons/select", post(routes_mob::select_daemon))
         .route("/api", axum::routing::any(api_not_found))
         .route("/api/{*rest}", axum::routing::any(api_not_found))
         .fallback(assets::serve_asset)
@@ -129,11 +183,7 @@ async fn get_pane_chat(
             fallback_screen,
         })
         .into_response(),
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
@@ -160,11 +210,7 @@ async fn send_pane_prompt(
         .await
     {
         Ok(ServerMessage::PromptSent { .. }) => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
@@ -199,11 +245,7 @@ async fn respond_pane_approval(
         .await
     {
         Ok(ServerMessage::ApprovalResponded { .. }) => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
@@ -225,11 +267,7 @@ async fn stop_pane_agent(
             state.hub.nudge_refresh();
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
@@ -242,7 +280,7 @@ async fn launch_agent(
         return (
             StatusCode::BAD_REQUEST,
             Json(ApiErrorBody::simple(
-                "only claude and agy can be launched from mobile",
+                "only claude, agy, and opencode can be launched from mobile",
             )),
         )
             .into_response();
@@ -279,11 +317,7 @@ async fn launch_agent(
             )
                 .into_response()
         }
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
@@ -311,16 +345,275 @@ async fn list_agent_models(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Ok(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ApiErrorBody::simple("unexpected reply from daemon")),
-        )
-            .into_response(),
+        Ok(_) => unexpected_reply(),
         Err(err) => map_bridge_error(err),
     }
 }
 
-fn map_bridge_error(err: BridgeError) -> Response {
+fn snippet_dto(s: Snippet) -> SnippetDto {
+    SnippetDto {
+        id: s.id,
+        title: s.title,
+        text: s.text,
+    }
+}
+
+fn map_snippet_error(err: SnippetError) -> Response {
+    match err {
+        SnippetError::NotFound(_, _) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::simple(err.to_string())),
+        )
+            .into_response(),
+        SnippetError::EmptyTitle
+        | SnippetError::TitleTooLong
+        | SnippetError::EmptyText(_)
+        | SnippetError::TextTooLong(_)
+        | SnippetError::TooMany(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple(err.to_string())),
+        )
+            .into_response(),
+        SnippetError::Io { .. } | SnippetError::Json(_) => {
+            eprintln!("trm-web: snippet persistence failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiErrorBody::simple("could not persist snippet")),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn list_prompts(State(state): State<AppState>) -> Json<Vec<SnippetDto>> {
+    Json(
+        state
+            .snippets
+            .prompts
+            .list()
+            .into_iter()
+            .map(snippet_dto)
+            .collect(),
+    )
+}
+
+async fn create_prompt(
+    State(state): State<AppState>,
+    Json(body): Json<UpsertSnippetRequest>,
+) -> Response {
+    match state.snippets.prompts.add(body.title, body.text) {
+        Ok(s) => (StatusCode::CREATED, Json(snippet_dto(s))).into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn update_prompt(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+    Json(body): Json<UpsertSnippetRequest>,
+) -> Response {
+    match state.snippets.prompts.update(id, body.title, body.text) {
+        Ok(s) => Json(snippet_dto(s)).into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn delete_prompt(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+) -> Response {
+    match state.snippets.prompts.delete(id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn send_saved_prompt(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+    Json(body): Json<SendSavedPromptRequest>,
+) -> Response {
+    let Some(prompt) = state.snippets.prompts.get(id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::simple("prompt not found")),
+        )
+            .into_response();
+    };
+    if prompt.text.len() > MAX_PTY_CHUNK {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple("prompt exceeds maximum allowed size")),
+        )
+            .into_response();
+    }
+    match state
+        .hub
+        .rpc(&ClientMessage::SendPrompt {
+            session: SessionId(body.session),
+            text: prompt.text,
+            force: body.force,
+        })
+        .await
+    {
+        Ok(ServerMessage::PromptSent { .. }) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => unexpected_reply(),
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+async fn list_commands(State(state): State<AppState>) -> Json<Vec<SnippetDto>> {
+    Json(
+        state
+            .snippets
+            .commands
+            .list()
+            .into_iter()
+            .map(snippet_dto)
+            .collect(),
+    )
+}
+
+async fn create_command(
+    State(state): State<AppState>,
+    Json(body): Json<UpsertSnippetRequest>,
+) -> Response {
+    match state.snippets.commands.add(body.title, body.text) {
+        Ok(s) => (StatusCode::CREATED, Json(snippet_dto(s))).into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn update_command(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+    Json(body): Json<UpsertSnippetRequest>,
+) -> Response {
+    match state.snippets.commands.update(id, body.title, body.text) {
+        Ok(s) => Json(snippet_dto(s)).into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn delete_command(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+) -> Response {
+    match state.snippets.commands.delete(id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_snippet_error(err),
+    }
+}
+
+async fn run_saved_command(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+    Json(body): Json<RunSavedCommandRequest>,
+) -> Response {
+    let Some(cmd) = state.snippets.commands.get(id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::simple("command not found")),
+        )
+            .into_response();
+    };
+    let (daemon_id, socket, project_name) = state.hub.active_target_and_project(body.project);
+    match state
+        .runs
+        .start(
+            &state.hub,
+            StartCommandRun {
+                daemon_id,
+                socket,
+                command_id: cmd.id,
+                title: cmd.title,
+                command: cmd.text,
+                project: ProjectId(body.project),
+                project_name,
+                cwd: body.cwd,
+            },
+        )
+        .await
+    {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(StartRunError::TooManyActive) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ApiErrorBody::simple(
+                "too many commands are already running; wait or kill one first",
+            )),
+        )
+            .into_response(),
+        Err(StartRunError::Bridge(err)) => map_bridge_error(err),
+    }
+}
+
+async fn list_command_runs(State(state): State<AppState>) -> Json<Vec<crate::api::CommandRunDto>> {
+    let daemon_id = state.hub.active_daemon_id();
+    Json(state.runs.list(&daemon_id))
+}
+
+async fn kill_command_run(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+) -> Response {
+    let daemon_id = state.hub.active_daemon_id();
+    match state.runs.kill(&daemon_id, id) {
+        KillOutcome::Signaled | KillOutcome::AlreadyFinished => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        KillOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::simple("command run not found")),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_processes(State(state): State<AppState>) -> Response {
+    match state.hub.rpc(&ClientMessage::ListProcesses).await {
+        Ok(ServerMessage::Processes { processes }) => Json(
+            processes
+                .iter()
+                .map(ProcessDto::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Ok(_) => unexpected_reply(),
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+async fn kill_process(
+    State(state): State<AppState>,
+    Json(body): Json<KillProcessRequest>,
+) -> Response {
+    let msg = match body.target {
+        ProcessKillTarget::Session => ClientMessage::KillSession {
+            session: SessionId(body.id),
+        },
+        ProcessKillTarget::CronRun => ClientMessage::KillCronRun {
+            run: CronRunId(body.id),
+        },
+    };
+    match state.hub.rpc(&msg).await {
+        Ok(ServerMessage::SessionKilled { .. } | ServerMessage::CronRunKilled { .. }) => {
+            state.hub.nudge_refresh();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(_) => unexpected_reply(),
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+pub(crate) fn unexpected_reply() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(ApiErrorBody::simple("unexpected reply from daemon")),
+    )
+        .into_response()
+}
+
+pub(crate) fn map_bridge_error(err: BridgeError) -> Response {
     match err {
         BridgeError::Protocol(ProtocolError::DraftDetected { preview, .. }) => (
             StatusCode::CONFLICT,
@@ -382,6 +675,16 @@ fn map_bridge_error(err: BridgeError) -> Response {
             Json(ApiErrorBody::simple("pane not found")),
         )
             .into_response(),
+        BridgeError::Protocol(ProtocolError::UnknownCronJob { .. }) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::simple("cron job not found")),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::ProcessLookupFailed { reason }) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiErrorBody::simple(reason)),
+        )
+            .into_response(),
         BridgeError::Protocol(ProtocolError::UnknownProject { .. }) => (
             StatusCode::NOT_FOUND,
             Json(ApiErrorBody::simple("project not found")),
@@ -394,6 +697,32 @@ fn map_bridge_error(err: BridgeError) -> Response {
             .into_response(),
         BridgeError::Protocol(ProtocolError::InvalidCommand { reason }) => (
             StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple(reason)),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::InvalidSchedule { reason }) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple(reason)),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::GlobalCronCannotUsePane) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple(
+                "global cron jobs only run in background mode",
+            )),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::NotAGitRepository { .. }) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                error: "project folder is not inside a git repository".to_owned(),
+                code: Some("not_a_git_repo".to_owned()),
+                preview: None,
+            }),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::GitFailed { reason }) => (
+            StatusCode::BAD_GATEWAY,
             Json(ApiErrorBody::simple(reason)),
         )
             .into_response(),

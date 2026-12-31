@@ -6,6 +6,11 @@ export type AgentStatus = "idle" | "waiting-subagents" | "waiting-shells" | "wor
 export type ChatRole = "user" | "assistant" | "tool" | "system";
 export type ApprovalKind = "permission" | "question";
 export type PermissionMode = "standard" | "auto" | "accept-edits" | "plan" | "dont-ask";
+export type ProcessState = "running" | "closing";
+export type GitChangeKind = "modified" | "added" | "deleted" | "renamed" | "copied" | "type-changed" | "untracked" | "conflicted";
+export type CronMode = "background" | "persistent-pane";
+export type CronRunStatus = "running" | "succeeded" | "failed" | "skipped";
+export type UsageWindowKind = "session" | "week";
 
 export interface ProjectDto {
   id: number;
@@ -72,6 +77,7 @@ export interface DoneAlertDto {
 }
 
 export interface WorkspaceSnapshot {
+  daemon_id: string;
   daemon_connected: boolean;
   daemon_error: string | null;
   projects: ProjectDto[];
@@ -120,7 +126,7 @@ export interface LaunchAgentRequest {
   project: number;
   tab?: number | null;
   name?: string | null;
-  agent: "claude" | "agy";
+  agent: AgentKind;
   prompt?: string | null;
   model?: string | null;
   effort?: string | null;
@@ -141,6 +147,173 @@ export interface AgentModelDto {
   label: string;
 }
 
+export interface SnippetDto {
+  id: number;
+  title: string;
+  text: string;
+}
+
+export interface UpsertSnippetRequest {
+  title: string;
+  text: string;
+}
+
+export type CommandRunStatus = "running" | "succeeded" | "failed";
+
+export interface CommandRunDto {
+  id: number;
+  daemon_id: string;
+  command_id: number;
+  title: string;
+  command: string;
+  project: number;
+  project_name: string;
+  status: CommandRunStatus;
+  exit_code: number | null;
+  output: string;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export interface ProcessDto {
+  session: number;
+  pid: number;
+  project: string;
+  tab: string;
+  pane_name: string;
+  started: number;
+  agent: AgentKind | null;
+  agent_status: AgentStatus | null;
+  foreground_cmd: string | null;
+  subscribers: number;
+  state: ProcessState;
+}
+
+export type ProcessKillTarget = "session" | "cron_run";
+
+export interface KillProcessRequest {
+  target: ProcessKillTarget;
+  id: number;
+}
+
+export interface GitSummaryDto {
+  worktree: string | null;
+  branch: string | null;
+  detached_oid: string | null;
+  default_branch: string | null;
+  dirty_count: number;
+  stash: number;
+  has_upstream: boolean;
+  ahead: number;
+  behind: number;
+  non_default_branch: boolean;
+}
+
+export interface GitChangeDto {
+  path: string;
+  old_path: string | null;
+  staged: GitChangeKind | null;
+  unstaged: GitChangeKind | null;
+}
+
+export interface GitStatusDto {
+  project: number;
+  session: number | null;
+  branch: string | null;
+  summary: GitSummaryDto | null;
+  changes: GitChangeDto[];
+  truncated: boolean;
+}
+
+export type CronCommandDto =
+  | { kind: "shell"; command: string; sudo?: boolean }
+  | {
+      kind: "agent";
+      agent: AgentKind;
+      prompt: string;
+      model?: string | null;
+      effort?: string | null;
+      permission?: PermissionMode | null;
+    };
+
+export interface CronJobDto {
+  id: number;
+  project: number | null;
+  name: string;
+  schedule: string;
+  command: CronCommandDto;
+  mode: CronMode;
+  enabled: boolean;
+  next_run: number | null;
+}
+
+export interface CronOverviewDto {
+  timezone: string;
+  jobs: CronJobDto[];
+}
+
+export interface CronRunDto {
+  id: number;
+  job: number;
+  started: number;
+  finished: number | null;
+  status: CronRunStatus;
+  exit_code: number | null;
+  summary: string;
+  pane: number | null;
+  artifact_count: number;
+}
+
+export interface CreateCronJobRequest {
+  project: number | null;
+  name: string;
+  schedule: string;
+  mode: CronMode;
+  command: CronCommandDto;
+}
+
+export interface UpdateCronJobRequest {
+  name: string;
+  schedule: string;
+  mode: CronMode;
+  command: CronCommandDto;
+}
+
+export interface RunCronResponse {
+  run: number;
+}
+
+export interface UsageWindowDto {
+  kind: UsageWindowKind;
+  remaining_percent: number;
+  resets_at: number | null;
+}
+
+export interface UsageGroupDto {
+  name: string;
+  windows: UsageWindowDto[];
+}
+
+export interface AgentUsageDto {
+  agent: AgentKind;
+  groups: UsageGroupDto[];
+  read_at: number;
+}
+
+export interface DaemonNodeDto {
+  id: string;
+  name: string;
+  kind: string;
+  active: boolean;
+  connected: boolean | null;
+  error: string | null;
+}
+
+export interface DaemonListDto {
+  active_id: string;
+  daemons: DaemonNodeDto[];
+}
+
 export interface ApiErrorBody {
   error: string;
   code?:
@@ -150,6 +323,7 @@ export interface ApiErrorBody {
     | "input_blocked"
     | "approval_stale"
     | "approval_unsupported"
+    | "not_a_git_repo"
     | string;
   preview?: string;
 }

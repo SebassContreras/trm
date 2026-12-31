@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import type { SseEvent, WorkspaceSnapshot } from "../types/generated";
 
 const EMPTY_WORKSPACE: WorkspaceSnapshot = {
+  daemon_id: "",
   daemon_connected: false,
   daemon_error: null,
   projects: [],
@@ -20,6 +21,7 @@ export function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnap
   switch (ev.type) {
     case "snapshot":
       return {
+        daemon_id: ev.daemon_id,
         daemon_connected: ev.daemon_connected,
         daemon_error: ev.daemon_error,
         projects: ev.projects,

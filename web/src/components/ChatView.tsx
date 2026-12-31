@@ -155,7 +155,8 @@ export function ChatView({
   }, [chat?.entries.length]);
 
   const isSupportedAgent =
-    pane.running && (pane.agent === "claude" || pane.agent === "agy");
+    pane.running &&
+    (pane.agent === "claude" || pane.agent === "agy" || pane.agent === "opencode");
   const dialogBlocksComposer =
     pane.pending_approval !== null || pane.agent_status === "waiting-approval";
 
@@ -328,6 +329,8 @@ export function ChatView({
         <div class="notice-banner notice-warn">
           {pane.agent === "agy"
             ? "agy is waiting on the desktop terminal. Remote approvals are not supported for agy — respond from your PC."
+            : pane.agent === "opencode"
+              ? "OpenCode is waiting on the desktop terminal. Remote approvals are only supported for Claude — respond from your PC."
             : "This agent is waiting for an interactive answer on the desktop terminal — open trm on your PC to respond."}
         </div>
       ) : null}

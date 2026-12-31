@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { fetchAgentModels, launchAgent } from "../lib/api";
 import type {
+  AgentKind,
   AgentModelDto,
   LaunchAgentResponse,
   PermissionMode,
@@ -21,6 +22,11 @@ const PERMISSIONS: { value: PermissionMode; label: string }[] = [
   { value: "plan", label: "Plan" },
 ];
 
+const OPENCODE_PERMISSIONS: { value: PermissionMode; label: string }[] = [
+  { value: "standard", label: "Standard (ask)" },
+  { value: "auto", label: "Auto" },
+];
+
 const EFFORTS = ["", "low", "medium", "high", "max"];
 
 export function AgentLauncher({
@@ -29,7 +35,7 @@ export function AgentLauncher({
   onClose,
   onLaunched,
 }: Props) {
-  const [agent, setAgent] = useState<"claude" | "agy">("claude");
+  const [agent, setAgent] = useState<AgentKind>("claude");
   const [projectId, setProjectId] = useState<number>(
     initialProjectId ?? projects[0]?.id ?? 0
   );
@@ -57,6 +63,14 @@ export function AgentLauncher({
     setModels([]);
     setModel("");
     setModelsWarning(null);
+    if (agent === "opencode") {
+      if (permission !== "standard" && permission !== "auto") {
+        setPermission("standard");
+      }
+      return () => {
+        controller.abort();
+      };
+    }
     void fetchAgentModels(agent, controller.signal)
       .then((list) => {
         if (!controller.signal.aborted && mountedRef.current) {
@@ -91,13 +105,15 @@ export function AgentLauncher({
     setSubmitting(true);
     setError(null);
     try {
+      const effectivePermission: PermissionMode =
+        agent === "opencode" && permission !== "auto" ? "standard" : permission;
       const res = await launchAgent({
         project: projectId,
         agent,
         name: name.trim() || null,
-        model: model || null,
+        model: agent === "opencode" ? null : model || null,
         effort: agent === "claude" && effort ? effort : null,
-        permission,
+        permission: effectivePermission,
         prompt: prompt.trim() || null,
       });
       if (mountedRef.current) {
@@ -131,7 +147,7 @@ export function AgentLauncher({
       </header>
 
       <form class="launcher-form" onSubmit={(e) => void handleSubmit(e)}>
-        <div class="segmented" role="group" aria-label="Agent type">
+        <div class="segmented segmented-3" role="group" aria-label="Agent type">
           <button
             type="button"
             class={`seg-btn ${agent === "claude" ? "active" : ""}`}
@@ -145,6 +161,13 @@ export function AgentLauncher({
             onClick={() => setAgent("agy")}
           >
             agy
+          </button>
+          <button
+            type="button"
+            class={`seg-btn ${agent === "opencode" ? "active" : ""}`}
+            onClick={() => setAgent("opencode")}
+          >
+            OpenCode
           </button>
         </div>
 
@@ -180,7 +203,7 @@ export function AgentLauncher({
               value={permission}
               onChange={(e) => setPermission(e.currentTarget.value as PermissionMode)}
             >
-              {PERMISSIONS.map((p) => (
+              {(agent === "opencode" ? OPENCODE_PERMISSIONS : PERMISSIONS).map((p) => (
                 <option key={p.value} value={p.value}>
                   {p.label}
                 </option>
@@ -204,6 +227,10 @@ export function AgentLauncher({
             </label>
           )}
         </div>
+
+        {agent === "opencode" && (
+          <div class="pane-sub">OpenCode selects its model inside the TUI.</div>
+        )}
 
         {modelsWarning && <div class="pane-sub">{modelsWarning}</div>}
 

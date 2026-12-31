@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import type { AgentStatus, PaneDto, WorkspaceSnapshot } from "../types/generated";
+import { GitStatusCard } from "./GitStatusCard";
 
 interface Props {
   workspace: WorkspaceSnapshot;
@@ -41,6 +42,7 @@ export function WorkspaceList({
   onLaunchInProject,
 }: Props) {
   const [selectedProject, setSelectedProject] = useState<number | null>(null);
+  const [openGitProject, setOpenGitProject] = useState<number | null>(null);
 
   if (!workspace.daemon_connected && workspace.projects.length === 0) {
     return (
@@ -111,14 +113,32 @@ export function WorkspaceList({
                     : `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`}
                 </div>
               </div>
-              <button
-                type="button"
-                class="chip active"
-                onClick={() => onLaunchInProject(project.id)}
-              >
-                + New agent
-              </button>
+              <div class="tools-card-actions">
+                <button
+                  type="button"
+                  class={`chip ${openGitProject === project.id ? "active" : ""}`}
+                  onClick={() =>
+                    setOpenGitProject((cur) => (cur === project.id ? null : project.id))
+                  }
+                >
+                  Git
+                </button>
+                <button
+                  type="button"
+                  class="chip active"
+                  onClick={() => onLaunchInProject(project.id)}
+                >
+                  + New agent
+                </button>
+              </div>
             </header>
+
+            {openGitProject === project.id && (
+              <GitStatusCard
+                projectId={project.id}
+                daemonConnected={workspace.daemon_connected}
+              />
+            )}
 
             {tabs.length === 0 ? (
               <div class="tab-group">

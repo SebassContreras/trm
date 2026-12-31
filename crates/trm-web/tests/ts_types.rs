@@ -6,9 +6,12 @@ use std::{error::Error, fs, path::PathBuf};
 
 use trm_web::{
     api::{
-        AgentModelDto, ApiErrorBody, ApprovalOptionDto, ChatEntryDto, DoneAlertDto,
-        LaunchAgentResponse, PaneChatDto, PaneDto, PendingApprovalDto, ProjectDto, SseEvent,
-        StatusLineDto, TabDto, WorkspaceSnapshot,
+        AgentModelDto, AgentUsageDto, ApiErrorBody, ApprovalOptionDto, ChatEntryDto,
+        CommandRunDto, CommandRunStatusDto, CronCommandDto, CronJobDto, CronOverviewDto,
+        CronRunDto, DaemonListDto, DaemonNodeDto, DoneAlertDto, GitChangeDto, GitStatusDto,
+        GitSummaryDto, LaunchAgentResponse, PaneChatDto, PaneDto, PendingApprovalDto, ProcessDto,
+        ProjectDto, RunCronResponse, SnippetDto, SseEvent, StatusLineDto, TabDto, UsageGroupDto,
+        UsageWindowDto, WorkspaceSnapshot,
     },
     ts_gen::render_typescript,
 };
@@ -47,6 +50,7 @@ fn generated_typescript_types_match_trm_proto() -> Result<(), Box<dyn Error>> {
 fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Error>> {
     let ts = render_typescript();
     let sample = WorkspaceSnapshot {
+        daemon_id: "local".to_owned(),
         daemon_connected: true,
         daemon_error: None,
         projects: vec![ProjectDto {
@@ -126,12 +130,131 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
         code: Some("draft_detected".to_owned()),
         preview: Some("hi".to_owned()),
     };
+    let snippet = SnippetDto {
+        id: 1,
+        title: "t".to_owned(),
+        text: "body".to_owned(),
+    };
+    let cmd_run = CommandRunDto {
+        id: 1,
+        daemon_id: "local".to_owned(),
+        command_id: 1,
+        title: "test".to_owned(),
+        command: "cargo test".to_owned(),
+        project: 1,
+        project_name: "p".to_owned(),
+        status: CommandRunStatusDto::Running,
+        exit_code: None,
+        output: String::new(),
+        started_at: 0,
+        finished_at: None,
+    };
+    let proc_dto = ProcessDto {
+        session: 1,
+        pid: 123,
+        project: "p".to_owned(),
+        tab: "t".to_owned(),
+        pane_name: "pane".to_owned(),
+        started: 0,
+        agent: Some("claude".to_owned()),
+        agent_status: Some("idle".to_owned()),
+        foreground_cmd: Some("claude".to_owned()),
+        subscribers: 0,
+        state: "running".to_owned(),
+    };
+    let git_status = GitStatusDto {
+        project: 1,
+        session: None,
+        branch: Some("main".to_owned()),
+        summary: Some(GitSummaryDto {
+            worktree: None,
+            branch: Some("main".to_owned()),
+            detached_oid: None,
+            default_branch: Some("main".to_owned()),
+            dirty_count: 1,
+            stash: 0,
+            has_upstream: true,
+            ahead: 1,
+            behind: 0,
+            non_default_branch: false,
+        }),
+        changes: vec![GitChangeDto {
+            path: "a.rs".to_owned(),
+            old_path: None,
+            staged: Some("modified".to_owned()),
+            unstaged: None,
+        }],
+        truncated: false,
+    };
+    let cron_overview = CronOverviewDto {
+        timezone: "UTC".to_owned(),
+        jobs: vec![CronJobDto {
+            id: 1,
+            project: Some(1),
+            name: "j".to_owned(),
+            schedule: "every 30m".to_owned(),
+            command: CronCommandDto::Agent {
+                agent: "claude".to_owned(),
+                prompt: "hi".to_owned(),
+                model: None,
+                effort: None,
+                permission: Some("standard".to_owned()),
+            },
+            mode: "background".to_owned(),
+            enabled: true,
+            next_run: Some(100),
+        }],
+    };
+    let cron_run = CronRunDto {
+        id: 1,
+        job: 1,
+        started: 0,
+        finished: Some(1),
+        status: "succeeded".to_owned(),
+        exit_code: Some(0),
+        summary: "ok".to_owned(),
+        pane: None,
+        artifact_count: 0,
+    };
+    let run_cron_res = RunCronResponse { run: 1 };
+    let usage = AgentUsageDto {
+        agent: "claude".to_owned(),
+        groups: vec![UsageGroupDto {
+            name: "all".to_owned(),
+            windows: vec![UsageWindowDto {
+                kind: "session".to_owned(),
+                remaining_percent: 80,
+                resets_at: Some(100),
+            }],
+        }],
+        read_at: 0,
+    };
+    let daemons = DaemonListDto {
+        active_id: "local".to_owned(),
+        daemons: vec![DaemonNodeDto {
+            id: "local".to_owned(),
+            name: "Local".to_owned(),
+            kind: "local".to_owned(),
+            active: true,
+            connected: Some(true),
+            error: None,
+        }],
+    };
     let events = [
         serde_json::to_value(SseEvent::Snapshot(sample))?,
         serde_json::to_value(chat)?,
         serde_json::to_value(launched)?,
         serde_json::to_value(model)?,
         serde_json::to_value(err_body)?,
+        serde_json::to_value(snippet)?,
+        serde_json::to_value(cmd_run)?,
+        serde_json::to_value(proc_dto)?,
+        serde_json::to_value(git_status)?,
+        serde_json::to_value(cron_overview)?,
+        serde_json::to_value(cron_run)?,
+        serde_json::to_value(run_cron_res)?,
+        serde_json::to_value(usage)?,
+        serde_json::to_value(daemons)?,
         serde_json::to_value(SseEvent::AgentStatus {
             session: 1,
             agent: "claude".to_owned(),

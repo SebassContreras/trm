@@ -4,9 +4,10 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use trm_web::{
-    daemon::DaemonHub,
+    daemon::{DaemonHub, load_configured_targets},
     security::SecurityConfig,
-    server::{bind_private_unix_socket, build_router},
+    server::{bind_private_unix_socket, build_router_with_stores},
+    snippets::SnippetStores,
 };
 
 #[derive(Parser)]
@@ -109,8 +110,14 @@ async fn main() -> ExitCode {
         }
     };
 
-    let hub = DaemonHub::start(daemon_path.clone());
-    let app = build_router(hub.clone(), security);
+    let state_dir = listen_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let snippets = match state_dir {
+        Some(dir) => SnippetStores::load_dir(dir),
+        None => SnippetStores::in_memory(),
+    };
+    let targets = load_configured_targets(daemon_path.clone(), state_dir);
+    let hub = DaemonHub::start_with_targets(targets);
+    let app = build_router_with_stores(hub.clone(), security, snippets);
 
     eprintln!(
         "trm-web: listening on unix:{} (daemon: {})",

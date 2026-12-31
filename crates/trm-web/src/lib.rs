@@ -5,7 +5,10 @@
 
 pub mod api;
 pub mod assets;
+mod command_runs;
 pub mod daemon;
+mod routes_mob;
 pub mod security;
 pub mod server;
+pub mod snippets;
 pub mod ts_gen;

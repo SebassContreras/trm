@@ -5,8 +5,11 @@
 use std::fmt::Write as _;
 
 use crate::api::{
-    ALL_AGENT_KINDS, ALL_AGENT_STATUSES, ALL_APPROVAL_KINDS, ALL_CHAT_ROLES, ALL_PERMISSIONS,
-    agent_kind_str, agent_status_str, approval_kind_str, chat_role_str, permission_str,
+    ALL_AGENT_KINDS, ALL_AGENT_STATUSES, ALL_APPROVAL_KINDS, ALL_CHAT_ROLES, ALL_CRON_MODES,
+    ALL_CRON_RUN_STATUSES, ALL_GIT_CHANGE_KINDS, ALL_PERMISSIONS, ALL_PROCESS_STATES,
+    ALL_USAGE_WINDOW_KINDS, agent_kind_str, agent_status_str, approval_kind_str, chat_role_str,
+    cron_mode_str, cron_run_status_str, git_change_kind_str, permission_str, process_state_str,
+    usage_window_kind_str,
 };
 
 /// Renders the full TypeScript declaration file consumed by the Preact PWA.
@@ -55,6 +58,52 @@ pub fn render_typescript() -> String {
         out,
         "export type PermissionMode = {};",
         permissions.join(" | ")
+    );
+
+    let process_states: Vec<String> = ALL_PROCESS_STATES
+        .iter()
+        .map(|s| format!("{:?}", process_state_str(*s)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type ProcessState = {};",
+        process_states.join(" | ")
+    );
+
+    let git_kinds: Vec<String> = ALL_GIT_CHANGE_KINDS
+        .iter()
+        .map(|k| format!("{:?}", git_change_kind_str(*k)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type GitChangeKind = {};",
+        git_kinds.join(" | ")
+    );
+
+    let cron_modes: Vec<String> = ALL_CRON_MODES
+        .iter()
+        .map(|m| format!("{:?}", cron_mode_str(*m)))
+        .collect();
+    let _ = writeln!(out, "export type CronMode = {};", cron_modes.join(" | "));
+
+    let cron_run_statuses: Vec<String> = ALL_CRON_RUN_STATUSES
+        .iter()
+        .map(|s| format!("{:?}", cron_run_status_str(*s)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type CronRunStatus = {};",
+        cron_run_statuses.join(" | ")
+    );
+
+    let usage_windows: Vec<String> = ALL_USAGE_WINDOW_KINDS
+        .iter()
+        .map(|k| format!("{:?}", usage_window_kind_str(*k)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type UsageWindowKind = {};",
+        usage_windows.join(" | ")
     );
     let _ = writeln!(out);
 
@@ -124,6 +173,7 @@ export interface DoneAlertDto {
 }
 
 export interface WorkspaceSnapshot {
+  daemon_id: string;
   daemon_connected: boolean;
   daemon_error: string | null;
   projects: ProjectDto[];
@@ -172,7 +222,7 @@ export interface LaunchAgentRequest {
   project: number;
   tab?: number | null;
   name?: string | null;
-  agent: "claude" | "agy";
+  agent: AgentKind;
   prompt?: string | null;
   model?: string | null;
   effort?: string | null;
@@ -193,6 +243,173 @@ export interface AgentModelDto {
   label: string;
 }
 
+export interface SnippetDto {
+  id: number;
+  title: string;
+  text: string;
+}
+
+export interface UpsertSnippetRequest {
+  title: string;
+  text: string;
+}
+
+export type CommandRunStatus = "running" | "succeeded" | "failed";
+
+export interface CommandRunDto {
+  id: number;
+  daemon_id: string;
+  command_id: number;
+  title: string;
+  command: string;
+  project: number;
+  project_name: string;
+  status: CommandRunStatus;
+  exit_code: number | null;
+  output: string;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export interface ProcessDto {
+  session: number;
+  pid: number;
+  project: string;
+  tab: string;
+  pane_name: string;
+  started: number;
+  agent: AgentKind | null;
+  agent_status: AgentStatus | null;
+  foreground_cmd: string | null;
+  subscribers: number;
+  state: ProcessState;
+}
+
+export type ProcessKillTarget = "session" | "cron_run";
+
+export interface KillProcessRequest {
+  target: ProcessKillTarget;
+  id: number;
+}
+
+export interface GitSummaryDto {
+  worktree: string | null;
+  branch: string | null;
+  detached_oid: string | null;
+  default_branch: string | null;
+  dirty_count: number;
+  stash: number;
+  has_upstream: boolean;
+  ahead: number;
+  behind: number;
+  non_default_branch: boolean;
+}
+
+export interface GitChangeDto {
+  path: string;
+  old_path: string | null;
+  staged: GitChangeKind | null;
+  unstaged: GitChangeKind | null;
+}
+
+export interface GitStatusDto {
+  project: number;
+  session: number | null;
+  branch: string | null;
+  summary: GitSummaryDto | null;
+  changes: GitChangeDto[];
+  truncated: boolean;
+}
+
+export type CronCommandDto =
+  | { kind: "shell"; command: string; sudo?: boolean }
+  | {
+      kind: "agent";
+      agent: AgentKind;
+      prompt: string;
+      model?: string | null;
+      effort?: string | null;
+      permission?: PermissionMode | null;
+    };
+
+export interface CronJobDto {
+  id: number;
+  project: number | null;
+  name: string;
+  schedule: string;
+  command: CronCommandDto;
+  mode: CronMode;
+  enabled: boolean;
+  next_run: number | null;
+}
+
+export interface CronOverviewDto {
+  timezone: string;
+  jobs: CronJobDto[];
+}
+
+export interface CronRunDto {
+  id: number;
+  job: number;
+  started: number;
+  finished: number | null;
+  status: CronRunStatus;
+  exit_code: number | null;
+  summary: string;
+  pane: number | null;
+  artifact_count: number;
+}
+
+export interface CreateCronJobRequest {
+  project: number | null;
+  name: string;
+  schedule: string;
+  mode: CronMode;
+  command: CronCommandDto;
+}
+
+export interface UpdateCronJobRequest {
+  name: string;
+  schedule: string;
+  mode: CronMode;
+  command: CronCommandDto;
+}
+
+export interface RunCronResponse {
+  run: number;
+}
+
+export interface UsageWindowDto {
+  kind: UsageWindowKind;
+  remaining_percent: number;
+  resets_at: number | null;
+}
+
+export interface UsageGroupDto {
+  name: string;
+  windows: UsageWindowDto[];
+}
+
+export interface AgentUsageDto {
+  agent: AgentKind;
+  groups: UsageGroupDto[];
+  read_at: number;
+}
+
+export interface DaemonNodeDto {
+  id: string;
+  name: string;
+  kind: string;
+  active: boolean;
+  connected: boolean | null;
+  error: string | null;
+}
+
+export interface DaemonListDto {
+  active_id: string;
+  daemons: DaemonNodeDto[];
+}
+
 export interface ApiErrorBody {
   error: string;
   code?:
@@ -202,6 +419,7 @@ export interface ApiErrorBody {
     | "input_blocked"
     | "approval_stale"
     | "approval_unsupported"
+    | "not_a_git_repo"
     | string;
   preview?: string;
 }

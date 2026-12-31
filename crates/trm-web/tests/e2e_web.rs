@@ -20,15 +20,18 @@ use tempfile::TempDir;
 use tower::ServiceExt as _;
 use trm_proto::{
     AgentKind, ClientMessage, CronPermission, PROTOCOL_VERSION, Placement, ServerMessage,
-    SessionId, read_frame, write_frame,
+    SessionId, UsageGroup, UsageWindow, UsageWindowKind, read_frame, write_frame,
 };
 use trm_web::{
     api::{
-        AgentModelDto, ApiErrorBody, LaunchAgentResponse, PaneChatDto, SseEvent, WorkspaceSnapshot,
+        AgentModelDto, AgentUsageDto, ApiErrorBody, CommandRunDto, CommandRunStatusDto, CronJobDto,
+        CronOverviewDto, CronRunDto, DaemonListDto, GitStatusDto, LaunchAgentResponse, PaneChatDto,
+        ProcessDto, RunCronResponse, SnippetDto, SseEvent, WorkspaceSnapshot,
     },
-    daemon::DaemonHub,
+    daemon::{DaemonHub, DaemonTarget},
     security::{STRICT_CSP, SecurityConfig, TAILSCALE_FUNNEL_REQUEST, TAILSCALE_USER_LOGIN},
-    server::{bind_private_unix_socket, build_router},
+    server::{bind_private_unix_socket, build_router, build_router_with_stores},
+    snippets::SnippetStores,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -790,7 +793,7 @@ async fn launch_agent_and_models_endpoints_work_for_claude_and_agy() -> TestResu
     let hub = DaemonHub::start(daemon.socket.clone());
     let app = build_router(hub.clone(), security()?);
 
-    // Models endpoint: claude & agy succeed; opencode is rejected with 400.
+    // Models endpoint: claude & agy succeed; unknown agent is rejected with 400.
     let res = app
         .clone()
         .oneshot(get_authed("/api/agents/claude/models")?)
@@ -809,7 +812,7 @@ async fn launch_agent_and_models_endpoints_work_for_claude_and_agy() -> TestResu
 
     let res = app
         .clone()
-        .oneshot(get_authed("/api/agents/opencode/models")?)
+        .oneshot(get_authed("/api/agents/unknown-agent/models")?)
         .await?;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
@@ -831,12 +834,12 @@ async fn launch_agent_and_models_endpoints_work_for_claude_and_agy() -> TestResu
         .await?;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-    // Reject opencode launch (400) and unknown project (404).
+    // Reject unknown agent launch (400) and unknown project (404).
     let res = app
         .clone()
         .oneshot(post_json(
             "/api/agents/launch",
-            format!(r#"{{"project":{},"agent":"opencode"}}"#, project.0),
+            format!(r#"{{"project":{},"agent":"unknown-agent"}}"#, project.0),
         )?)
         .await?;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -1442,6 +1445,855 @@ async fn approval_sse_and_rest_endpoint_support_claude_reject_stale_and_block_ag
     assert_eq!(res.status(), StatusCode::CONFLICT);
     let err: ApiErrorBody = read_json(res).await?;
     assert_eq!(err.code.as_deref(), Some("approval_unsupported"));
+
+    hub.shutdown();
+    Ok(())
+}
+
+const DRAFT_CLAUDE_SCRIPT: &str = r#"#!/bin/sh
+stty -echo
+printf '\033[2J\033[H'
+printf '────────\n❯ half typed draft\n────────\n  ⏵⏵ auto mode on\n'
+IFS= read -r line
+printf '%s\n' "$line" > "${HOME}/saved-prompt.txt"
+sleep 5
+"#;
+
+#[tokio::test]
+async fn mob_s6_prompts_commands_and_processes() -> TestResult {
+    let daemon = DaemonGuard::start_with_scripts(DRAFT_CLAUDE_SCRIPT, FEED_AGENT_SCRIPT)?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let project = match daemon_rpc(
+        &daemon.socket,
+        &ClientMessage::CreateProject {
+            name: "tools-proj".to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected reply: {other:?}").into()),
+    };
+
+    let state_dir = daemon.dir.path().join("web-state");
+    fs::create_dir_all(&state_dir)?;
+    let stores = SnippetStores::load_dir(&state_dir);
+
+    let hub = DaemonHub::start(daemon.socket.clone());
+    let app = build_router_with_stores(hub.clone(), SecurityConfig::new(OWNER)?, stores);
+
+    // Launch a Claude pane whose screen displays a half-typed draft.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/agents/launch",
+            format!(r#"{{"project":{},"agent":"claude"}}"#, project.id.0),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let launched: LaunchAgentResponse = read_json(res).await?;
+
+    // Wait for daemon workspace snapshot to include the pane.
+    let sse_res = app.clone().oneshot(get_authed("/api/events")?).await?;
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let mut sse = SseReader::new(sse_res.into_body());
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::Snapshot(s)
+                if s.daemon_connected && s.panes.iter().any(|p| p.id == launched.pane.id)
+        )
+    })
+    .await?;
+    // Wait for draft line to render on the daemon's VT (no bare sleep race).
+    wait_for_chat(&app, launched.pane.id, |c| {
+        c.fallback_screen
+            .as_ref()
+            .is_some_and(|lines| lines.iter().any(|l| l.contains("half typed draft")))
+    })
+    .await?;
+
+    // Missing prompt/command/run return 404 cleanly.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/prompts/999/send",
+            format!(r#"{{"session":{},"force":false}}"#, launched.pane.id),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/commands/999/run",
+            format!(r#"{{"project":{}}}"#, project.id.0),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app
+        .clone()
+        .oneshot(post_json("/api/command-runs/999/kill", "{}")?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 1. Prompts CRUD + safe-send guard.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/prompts",
+            r#"{"title":"Ship it","text":"ship-saved-prompt"}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let prompt: SnippetDto = read_json(res).await?;
+
+    let res = app.clone().oneshot(get_authed("/api/prompts")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let prompts: Vec<SnippetDto> = read_json(res).await?;
+    assert_eq!(prompts.len(), 1);
+
+    // Update prompt via PUT.
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/prompts/{}", prompt.id))
+        .header(TAILSCALE_USER_LOGIN, OWNER)
+        .header(header::HOST, "trm.tail.ts.net")
+        .header(header::ORIGIN, "https://trm.tail.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"title":"Ship it v2","text":"ship-saved-prompt"}"#,
+        ))?;
+    let res = app.clone().oneshot(put_req).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated_prompt: SnippetDto = read_json(res).await?;
+    assert_eq!(updated_prompt.title, "Ship it v2");
+
+    // Safe send refuses while draft is detected.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/prompts/{}/send", prompt.id),
+            format!(r#"{{"session":{},"force":false}}"#, launched.pane.id),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let err: ApiErrorBody = read_json(res).await?;
+    assert_eq!(err.code.as_deref(), Some("draft_detected"));
+
+    // Forcing bypasses the draft check and delivers the prompt.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/prompts/{}/send", prompt.id),
+            format!(r#"{{"session":{},"force":true}}"#, launched.pane.id),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        wait_for_file(&daemon.dir.path().join("saved-prompt.txt"))
+            .await?
+            .trim(),
+        "ship-saved-prompt"
+    );
+
+    // Delete prompt.
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/prompts/{}", prompt.id))
+        .header(TAILSCALE_USER_LOGIN, OWNER)
+        .header(header::HOST, "trm.tail.ts.net")
+        .header(header::ORIGIN, "https://trm.tail.ts.net")
+        .body(Body::empty())?;
+    let res = app.clone().oneshot(del_req).await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // 2. Commands CRUD + RunCommand launch + status/output read + KillCommand.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/commands",
+            r#"{"title":"Echo","text":"echo hello-from-mob-s6"}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let echo_cmd: SnippetDto = read_json(res).await?;
+
+    // Update command via PUT.
+    let put_cmd = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/commands/{}", echo_cmd.id))
+        .header(TAILSCALE_USER_LOGIN, OWNER)
+        .header(header::HOST, "trm.tail.ts.net")
+        .header(header::ORIGIN, "https://trm.tail.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"title":"Echo v2","text":"echo hello-from-mob-s6"}"#,
+        ))?;
+    let res = app.clone().oneshot(put_cmd).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated_cmd: SnippetDto = read_json(res).await?;
+    assert_eq!(updated_cmd.title, "Echo v2");
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/commands/{}/run", echo_cmd.id),
+            format!(r#"{{"project":{}}}"#, project.id.0),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let echo_run: CommandRunDto = read_json(res).await?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let res = app.clone().oneshot(get_authed("/api/command-runs")?).await?;
+        let runs: Vec<CommandRunDto> = read_json(res).await?;
+        if let Some(found) = runs.iter().find(|r| r.id == echo_run.id)
+            && found.status != CommandRunStatusDto::Running
+        {
+            assert_eq!(found.status, CommandRunStatusDto::Succeeded);
+            assert_eq!(found.exit_code, Some(0));
+            assert!(found.output.contains("hello-from-mob-s6"));
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for echo command run".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Long-running command can be killed.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/commands",
+            r#"{"title":"Sleeper","text":"sleep 30"}"#,
+        )?)
+        .await?;
+    let sleep_cmd: SnippetDto = read_json(res).await?;
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/commands/{}/run", sleep_cmd.id),
+            format!(r#"{{"project":{}}}"#, project.id.0),
+        )?)
+        .await?;
+    let sleep_run: CommandRunDto = read_json(res).await?;
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/command-runs/{}/kill", sleep_run.id),
+            "{}",
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let res = app.clone().oneshot(get_authed("/api/command-runs")?).await?;
+        let runs: Vec<CommandRunDto> = read_json(res).await?;
+        if let Some(found) = runs.iter().find(|r| r.id == sleep_run.id)
+            && found.status != CommandRunStatusDto::Running
+        {
+            assert_eq!(found.status, CommandRunStatusDto::Failed);
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for killed command run".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Processes list + kill error handling + kill active session.
+    let res = app.clone().oneshot(get_authed("/api/processes")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let procs: Vec<ProcessDto> = read_json(res).await?;
+    assert!(procs.iter().any(|p| p.session == launched.pane.id));
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/processes/kill",
+            r#"{"target":"bogus","id":1}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Daemon treats killing an already-gone session or cron_run idempotently.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/processes/kill",
+            r#"{"target":"session","id":999999}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/processes/kill",
+            r#"{"target":"cron_run","id":999999}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/processes/kill",
+            format!(r#"{{"target":"session","id":{}}}"#, launched.pane.id),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    hub.shutdown();
+    Ok(())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "trm test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "trm test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("git {:?} failed", args).into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mob_s7_git_readonly_crons_usage_and_daemon_switcher() -> TestResult {
+    // 1. Spin up two real daemons (alpha & beta) + one offline target.
+    let daemon_a =
+        DaemonGuard::start_with_scripts(LAUNCH_AND_CHAT_SCRIPT, LAUNCH_AND_CHAT_SCRIPT)?;
+    let daemon_b = DaemonGuard::start()?;
+
+    let git_root = daemon_a.dir.path().join("git-proj");
+    fs::create_dir_all(&git_root)?;
+    run_git(&git_root, &["init", "-b", "main"])?;
+    fs::write(git_root.join("README.md"), "hello\n")?;
+    run_git(&git_root, &["add", "README.md"])?;
+    run_git(&git_root, &["commit", "-m", "initial"])?;
+    // Create one stash entry.
+    fs::write(git_root.join("README.md"), "stashed\n")?;
+    run_git(&git_root, &["stash", "push", "-m", "wip"])?;
+    // Create one staged change and one untracked file.
+    fs::write(git_root.join("README.md"), "staged\n")?;
+    run_git(&git_root, &["add", "README.md"])?;
+    fs::write(git_root.join("notes.txt"), "untracked\n")?;
+
+    let plain_root = daemon_a.dir.path().join("plain-proj");
+    fs::create_dir_all(&plain_root)?;
+
+    let git_project = match daemon_rpc(
+        &daemon_a.socket,
+        &ClientMessage::CreateProject {
+            name: "alpha-git".to_owned(),
+            root: git_root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+    let plain_project = match daemon_rpc(
+        &daemon_a.socket,
+        &ClientMessage::CreateProject {
+            name: "alpha-plain".to_owned(),
+            root: plain_root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    let beta_root = daemon_b.dir.path().join("beta-proj");
+    fs::create_dir_all(&beta_root)?;
+    let _beta_project = match daemon_rpc(
+        &daemon_b.socket,
+        &ClientMessage::CreateProject {
+            name: "beta-node".to_owned(),
+            root: beta_root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    let hub = DaemonHub::start_with_targets(vec![
+        DaemonTarget {
+            id: "alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            kind: "local".to_owned(),
+            socket: daemon_a.socket.clone(),
+        },
+        DaemonTarget {
+            id: "beta".to_owned(),
+            name: "Beta".to_owned(),
+            kind: "ssh".to_owned(),
+            socket: daemon_b.socket.clone(),
+        },
+        DaemonTarget {
+            id: "offline".to_owned(),
+            name: "Offline".to_owned(),
+            kind: "ssh".to_owned(),
+            socket: daemon_a.dir.path().join("missing.sock"),
+        },
+    ]);
+    let app = build_router(hub.clone(), SecurityConfig::new(OWNER)?);
+
+    let sse_res = app.clone().oneshot(get_authed("/api/events")?).await?;
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let mut sse = SseReader::new(sse_res.into_body());
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::Snapshot(s)
+                if s.daemon_connected && s.projects.iter().any(|p| p.name == "alpha-git")
+        )
+    })
+    .await?;
+
+    // 2. Git summary (strictly read-only).
+    let res = app
+        .clone()
+        .oneshot(get_authed(&format!("/api/projects/{}/git", git_project.id.0))?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let git: GitStatusDto = read_json(res).await?;
+    assert_eq!(git.branch.as_deref(), Some("main"));
+    let summary = git.summary.ok_or("expected git summary")?;
+    assert_eq!(summary.stash, 1);
+    assert_eq!(summary.dirty_count, 2);
+    assert!(git.changes.iter().any(|c| c.path == "README.md" && c.staged.as_deref() == Some("modified")));
+    assert!(git.changes.iter().any(|c| c.path == "notes.txt" && c.unstaged.as_deref() == Some("untracked")));
+
+    let res = app
+        .clone()
+        .oneshot(get_authed(&format!("/api/projects/{}/git", plain_project.id.0))?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let err: ApiErrorBody = read_json(res).await?;
+    assert_eq!(err.code.as_deref(), Some("not_a_git_repo"));
+
+    // Invalid numeric ?session= query returns 400.
+    let res = app
+        .clone()
+        .oneshot(get_authed(&format!(
+            "/api/projects/{}/git?session=notanumber",
+            git_project.id.0
+        ))?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // No mutating Git routes exist.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/projects/{}/git/commit", git_project.id.0),
+            r#"{"message":"nope"}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 3. Cron CRUD (project & global), pause/resume, run, runs, validation.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/crons",
+            r#"{"project":null,"name":"bad-global","schedule":"every 10m","mode":"persistent-pane","command":{"kind":"shell","command":"echo hi"}}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/crons",
+            r#"{"project":null,"name":"bad-sched","schedule":"not a schedule","mode":"background","command":{"kind":"shell","command":"echo hi"}}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/crons",
+            r#"{"project":null,"name":"global-echo","schedule":"every 30m","mode":"background","command":{"kind":"shell","command":"echo global-cron-ok"}}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let global_job: CronJobDto = read_json(res).await?;
+    assert!(global_job.project.is_none());
+    assert!(global_job.enabled);
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/crons",
+            format!(
+                r#"{{"project":{},"name":"proj-echo","schedule":"every 15m","mode":"background","command":{{"kind":"shell","command":"echo proj-cron-ok"}}}}"#,
+                git_project.id.0
+            ),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let proj_job: CronJobDto = read_json(res).await?;
+    assert_eq!(proj_job.project, Some(git_project.id.0));
+
+    let res = app.clone().oneshot(get_authed("/api/crons")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let overview: CronOverviewDto = read_json(res).await?;
+    assert!(!overview.timezone.is_empty());
+    assert_eq!(overview.jobs.len(), 2);
+
+    // Edit job.
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/crons/{}", proj_job.id))
+        .header(TAILSCALE_USER_LOGIN, OWNER)
+        .header(header::HOST, "trm.tail.ts.net")
+        .header(header::ORIGIN, "https://trm.tail.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"name":"proj-echo-v2","schedule":"every 20m","mode":"background","command":{"kind":"shell","command":"echo proj-cron-v2"}}"#,
+        ))?;
+    let res = app.clone().oneshot(put_req).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated: CronJobDto = read_json(res).await?;
+    assert_eq!(updated.name, "proj-echo-v2");
+
+    // Pause then resume.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/crons/{}/toggle", proj_job.id),
+            r#"{"enabled":false}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let paused: CronJobDto = read_json(res).await?;
+    assert!(!paused.enabled);
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/crons/{}/toggle", proj_job.id),
+            r#"{"enabled":true}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let resumed: CronJobDto = read_json(res).await?;
+    assert!(resumed.enabled);
+
+    // Trigger manual run and verify completion.
+    let res = app
+        .clone()
+        .oneshot(post_json(&format!("/api/crons/{}/run", proj_job.id), "{}")?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let triggered: RunCronResponse = read_json(res).await?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let res = app
+            .clone()
+            .oneshot(get_authed(&format!(
+                "/api/crons/runs?job={}&limit=5",
+                proj_job.id
+            ))?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        let runs: Vec<CronRunDto> = read_json(res).await?;
+        if let Some(found) = runs.iter().find(|r| r.id == triggered.run)
+            && found.status != "running"
+        {
+            assert_eq!(found.status, "succeeded");
+            assert_eq!(found.exit_code, Some(0));
+            assert!(found.summary.contains("proj-cron-v2"));
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for cron run".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Delete global job.
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/crons/{}", global_job.id))
+        .header(TAILSCALE_USER_LOGIN, OWNER)
+        .header(header::HOST, "trm.tail.ts.net")
+        .header(header::ORIGIN, "https://trm.tail.ts.net")
+        .body(Body::empty())?;
+    let res = app.clone().oneshot(del_req).await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // 4. Usage read endpoint returns populated plan limits reported to the daemon.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/agents/launch",
+            format!(r#"{{"project":{},"agent":"agy"}}"#, git_project.id.0),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let usage_pane: LaunchAgentResponse = read_json(res).await?;
+    let agy_tok = wait_for_file(&daemon_a.dir.path().join("token-agy")).await?;
+    daemon_send_and_sync(
+        &daemon_a.socket,
+        &ClientMessage::AgentStatusLine {
+            session: SessionId(usage_pane.pane.id),
+            token: agy_tok,
+            agent: Some(AgentKind::Agy),
+            status_line: None,
+            usage: vec![UsageGroup {
+                name: "Gemini".to_owned(),
+                windows: vec![UsageWindow {
+                    kind: UsageWindowKind::Session,
+                    remaining_percent: 72,
+                    resets_at: Some(1_800_000_000),
+                }],
+            }],
+        },
+    )?;
+    let res = app.clone().oneshot(get_authed("/api/usage")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let usage: Vec<AgentUsageDto> = read_json(res).await?;
+    assert!(usage.iter().any(|u| {
+        u.agent == "agy"
+            && u.groups.iter().any(|g| {
+                g.name == "Gemini"
+                    && g.windows
+                        .iter()
+                        .any(|w| w.kind == "session" && w.remaining_percent == 72)
+            })
+    }));
+
+    // 5. Daemons switcher + error handling.
+    let res = app.clone().oneshot(get_authed("/api/daemons")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let list: DaemonListDto = read_json(res).await?;
+    assert_eq!(list.active_id, "alpha");
+    assert_eq!(list.daemons.len(), 3);
+
+    let res = app
+        .clone()
+        .oneshot(post_json("/api/daemons/select", r#"{"id":"does-not-exist"}"#)?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = app
+        .clone()
+        .oneshot(post_json("/api/daemons/select", r#"{"id":"   "}"#)?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Switch to beta node and observe live workspace switch over SSE.
+    let res = app
+        .clone()
+        .oneshot(post_json("/api/daemons/select", r#"{"id":"beta"}"#)?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let switched: DaemonListDto = read_json(res).await?;
+    assert_eq!(switched.active_id, "beta");
+
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::Snapshot(s)
+                if s.daemon_id == "beta"
+                    && s.daemon_connected
+                    && s.projects.iter().any(|p| p.name == "beta-node")
+        )
+    })
+    .await?;
+
+    // RPCs now target beta (which has zero cron jobs, unlike alpha).
+    let res = app.clone().oneshot(get_authed("/api/crons")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let beta_crons: CronOverviewDto = read_json(res).await?;
+    assert!(beta_crons.jobs.is_empty());
+
+    // Switch to offline node and observe graceful disconnected status.
+    let res = app
+        .clone()
+        .oneshot(post_json("/api/daemons/select", r#"{"id":"offline"}"#)?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    sse.wait_for(|ev| matches!(ev, SseEvent::DaemonStatus { connected: false, .. }))
+        .await?;
+
+    hub.shutdown();
+    Ok(())
+}
+
+const OPENCODE_TEST_SCRIPT: &str = r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf 'Loading models...\nopencode/big-pickle\nopenrouter/test-model\n'
+  exit 0
+fi
+printf '%s' "$TRM_SESSION_TOKEN" > "${HOME}/oc-token.txt"
+printf '%s' "$OPENCODE_CLI_CONFIG_CONTENT" > "${HOME}/oc-config.json"
+stty -echo
+printf '\033[2J\033[HOpenCode TUI ready\n┃  Build · Big Pickle OpenCode\n╹▀▀▀▀▀▀▀\n  tab agents  ctrl+p commands\n'
+sleep 30
+"#;
+
+#[tokio::test]
+async fn mob_s8_opencode_launch_models_and_structured_chat() -> TestResult {
+    let mut daemon = DaemonGuard::start()?;
+    let oc_bin = daemon.dir.path().join("bin/opencode");
+    fs::write(&oc_bin, OPENCODE_TEST_SCRIPT)?;
+    fs::set_permissions(&oc_bin, fs::Permissions::from_mode(0o755))?;
+
+    let root = daemon.dir.path().join("oc-proj");
+    fs::create_dir_all(&root)?;
+    let project = match daemon_rpc(
+        &daemon.socket,
+        &ClientMessage::CreateProject {
+            name: "oc-project".to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    let hub = DaemonHub::start(daemon.socket.clone());
+    let app = build_router(hub.clone(), SecurityConfig::new(OWNER)?);
+
+    // 1. Models endpoint lists OpenCode models.
+    let res = app
+        .clone()
+        .oneshot(get_authed("/api/agents/opencode/models")?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let models: Vec<AgentModelDto> = read_json(res).await?;
+    assert!(models.iter().any(|m| m.id == "opencode/big-pickle"));
+
+    // 2. Unsupported OpenCode TUI options (plan mode, model, effort) return 400.
+    for body in [
+        format!(
+            r#"{{"project":{},"agent":"opencode","permission":"plan"}}"#,
+            project.id.0
+        ),
+        format!(
+            r#"{{"project":{},"agent":"opencode","model":"opencode/big-pickle"}}"#,
+            project.id.0
+        ),
+        format!(
+            r#"{{"project":{},"agent":"opencode","effort":"high"}}"#,
+            project.id.0
+        ),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(post_json("/api/agents/launch", body)?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Valid OpenCode launch succeeds and injects plugin config with `transcriptDir`.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/agents/launch",
+            format!(
+                r#"{{"project":{},"agent":"opencode","name":"oc-chat","permission":"auto"}}"#,
+                project.id.0
+            ),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let launched: LaunchAgentResponse = read_json(res).await?;
+
+    let oc_token = wait_for_file(&daemon.dir.path().join("oc-token.txt")).await?;
+    let oc_cfg = wait_for_file(&daemon.dir.path().join("oc-config.json")).await?;
+    assert!(
+        oc_cfg.contains("transcriptDir"),
+        "expected transcriptDir in OPENCODE_CLI_CONFIG_CONTENT, got: {oc_cfg}"
+    );
+
+    let sse_res = app.clone().oneshot(get_authed("/api/events")?).await?;
+    let mut sse = SseReader::new(sse_res.into_body());
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::Snapshot(s)
+                if s.daemon_connected && s.panes.iter().any(|p| p.id == launched.pane.id)
+        )
+    })
+    .await?;
+
+    // Before a transcript exists, chat degrades cleanly to fallback_screen.
+    let res = app
+        .clone()
+        .oneshot(get_authed(&format!("/api/panes/{}/chat", launched.pane.id))?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let fallback: PaneChatDto = read_json(res).await?;
+    assert!(fallback.entries.is_empty());
+    assert!(fallback.fallback_screen.is_some());
+
+    // 4. Write an OpenCode plugin transcript (with malformed line + multipart tools) and
+    //    register its session_id via AgentSession.
+    let oc_dir = daemon.dir.path().join("state/opencode-transcripts");
+    fs::create_dir_all(&oc_dir)?;
+    fs::write(
+        oc_dir.join("oc-sess-42.jsonl"),
+        concat!(
+            "{corrupt json line\n",
+            r#"{"role":"user","parts":[{"type":"text","text":"Audit routes"}]}"#, "\n",
+            r#"{"info":{"role":"assistant"},"parts":[{"type":"tool","tool":"grep","state":{"status":"completed","input":{"pattern":"api"}}},{"type":"text","text":"All routes look clean."}]}"#, "\n",
+        ),
+    )?;
+    daemon_send_and_sync(
+        &daemon.socket,
+        &ClientMessage::AgentSession {
+            session: SessionId(launched.pane.id),
+            token: oc_token,
+            session_id: "oc-sess-42".to_owned(),
+        },
+    )?;
+
+    let res = app
+        .clone()
+        .oneshot(get_authed(&format!("/api/panes/{}/chat", launched.pane.id))?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let chat: PaneChatDto = read_json(res).await?;
+    assert_eq!(chat.agent.as_deref(), Some("opencode"));
+    assert!(chat.fallback_screen.is_none());
+    assert_eq!(chat.entries.len(), 3);
+    assert_eq!(chat.entries[0].role, "user");
+    assert_eq!(chat.entries[0].text, "Audit routes");
+    assert_eq!(chat.entries[1].role, "tool");
+    assert_eq!(chat.entries[1].tool_name.as_deref(), Some("grep"));
+    assert_eq!(chat.entries[2].role, "assistant");
+    assert_eq!(chat.entries[2].text, "All routes look clean.");
+
+    // 5. Restart daemon so the OpenCode pane is stopped; reading chat must still return its
+    //    persisted transcript without restarting the pane.
+    daemon.restart()?;
+    let stopped_chat = wait_for_chat(&app, launched.pane.id, |c| c.entries.len() == 3).await?;
+    assert_eq!(stopped_chat.agent.as_deref(), Some("opencode"));
+    let panes = match daemon_rpc(&daemon.socket, &ClientMessage::ListPanes)? {
+        ServerMessage::Panes { panes } => panes,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+    let oc_pane = panes
+        .iter()
+        .find(|p| p.id.0 == launched.pane.id)
+        .ok_or("opencode pane missing after restart")?;
+    assert!(!oc_pane.running, "reading stopped OpenCode chat must not restart pane");
 
     hub.shutdown();
     Ok(())

@@ -18,6 +18,7 @@ const SAMPLE_APPROVAL: PendingApprovalDto = {
 
 function baseSnapshot(): WorkspaceSnapshot {
   return {
+    daemon_id: "local",
     daemon_connected: true,
     daemon_error: null,
     projects: [{ id: 1, name: "trm", root: "/repo" }],
