@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trm-proto", "crates/trm-daemon", "crates/trm-ui", "crates/trm-ctl"]
+members = ["crates/trm-proto", "crates/trm-daemon", "crates/trm-ui", "crates/trm-ctl", "crates/trm-web"]
 
 [workspace.package]
 version = "0.0.0"
@@ -23,6 +23,11 @@ notify = "8"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 serde_json = "1"
 trm-proto = { path = "crates/trm-proto" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
 # gpui is pre-1.0: keep the pin exact and upgrade gpui-kit (which pins gpui + gpui-component) as one unit.
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component"] }
 

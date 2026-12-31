@@ -1,5 +1,7 @@
 /target/
 /target-win/
+/web/node_modules/
+/web/dist/
 **/*.rs.bk
 *.db
 *.db-shm

@@ -1,0 +1,146 @@
+import { useState } from "preact/hooks";
+import type { AgentStatus, PaneDto, WorkspaceSnapshot } from "../types/generated";
+
+interface Props {
+  workspace: WorkspaceSnapshot;
+}
+
+function statusBadge(pane: PaneDto): { label: string; cls: string } {
+  if (!pane.running) {
+    return { label: "stopped", cls: "badge badge-stopped" };
+  }
+  const status: AgentStatus | null = pane.agent_status;
+  if (!status) {
+    return { label: "shell", cls: "badge badge-stopped" };
+  }
+  return { label: status, cls: `badge badge-${status}` };
+}
+
+function formatTelemetry(pane: PaneDto): string {
+  const parts: string[] = [];
+  if (pane.status_line?.model) {
+    parts.push(pane.status_line.model);
+  }
+  if (pane.status_line?.effort) {
+    parts.push(pane.status_line.effort);
+  }
+  if (pane.status_line?.cycle_mode) {
+    parts.push(pane.status_line.cycle_mode);
+  }
+  if (parts.length > 0) {
+    return parts.join(" · ");
+  }
+  return pane.foreground_cmd || (pane.running ? "running" : "stopped");
+}
+
+export function WorkspaceList({ workspace }: Props) {
+  const [selectedProject, setSelectedProject] = useState<number | null>(null);
+
+  if (!workspace.daemon_connected && workspace.projects.length === 0) {
+    return (
+      <div class="empty-card">
+        <h2>Connecting to trm-daemon…</h2>
+        <p>{workspace.daemon_error || "Waiting for the local daemon socket."}</p>
+      </div>
+    );
+  }
+
+  if (workspace.projects.length === 0) {
+    return (
+      <div class="empty-card">
+        <h2>No open projects</h2>
+        <p>Open a project in trm on your computer to see its tabs and agents here.</p>
+      </div>
+    );
+  }
+
+  const activeSelection =
+    selectedProject !== null && workspace.projects.some((p) => p.id === selectedProject)
+      ? selectedProject
+      : null;
+
+  const visibleProjects =
+    activeSelection === null
+      ? workspace.projects
+      : workspace.projects.filter((p) => p.id === activeSelection);
+
+  return (
+    <>
+      {workspace.projects.length > 1 && (
+        <div class="filter-row" role="tablist" aria-label="Filter by project">
+          <button
+            type="button"
+            class={`chip ${activeSelection === null ? "active" : ""}`}
+            onClick={() => setSelectedProject(null)}
+          >
+            All ({workspace.projects.length})
+          </button>
+          {workspace.projects.map((project) => (
+            <button
+              key={project.id}
+              type="button"
+              class={`chip ${activeSelection === project.id ? "active" : ""}`}
+              onClick={() => setSelectedProject(project.id)}
+            >
+              {project.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {visibleProjects.map((project) => {
+        const tabs = workspace.tabs.filter((t) => t.project === project.id);
+        const tabIds = new Set(tabs.map((t) => t.id));
+        const projectPanes = workspace.panes.filter((p) => tabIds.has(p.tab));
+        const activeAgents = projectPanes.filter((p) => p.agent !== null).length;
+
+        return (
+          <article key={project.id} class="project-card">
+            <header class="project-head">
+              <span class="project-name">{project.name}</span>
+              <span class="project-count">
+                {activeAgents > 0 ? `${activeAgents} agent${activeAgents === 1 ? "" : "s"}` : `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`}
+              </span>
+            </header>
+
+            {tabs.length === 0 ? (
+              <div class="tab-group">
+                <div class="pane-sub">No open tabs</div>
+              </div>
+            ) : (
+              tabs.map((tab) => {
+                const panes = workspace.panes.filter((p) => p.tab === tab.id);
+                return (
+                  <div key={tab.id} class="tab-group">
+                    <div class="tab-title">{tab.title}</div>
+                    <div class="pane-list">
+                      {panes.map((pane) => {
+                        const badge = statusBadge(pane);
+                        return (
+                          <div key={pane.id} class="pane-row">
+                            <div class="pane-main">
+                              <div class="pane-title">
+                                <span>{pane.name}</span>
+                                {pane.agent && (
+                                  <span class={`agent-tag ${pane.agent}`}>
+                                    {pane.agent}
+                                  </span>
+                                )}
+                              </div>
+                              <div class="pane-sub">{formatTelemetry(pane)}</div>
+                            </div>
+                            <span class={badge.cls}>{badge.label}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </article>
+        );
+      })}
+    </>
+  );
+}

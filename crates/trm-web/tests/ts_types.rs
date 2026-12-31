@@ -1,0 +1,129 @@
+//! Keeps `web/src/types/generated.ts` in lockstep with `trm-proto` and `trm-web/src/api.rs`.
+//!
+//! Regenerate with: `TRM_UPDATE_WEB_TYPES=1 cargo test -p trm-web --test ts_types`.
+
+use std::{error::Error, fs, path::PathBuf};
+
+use trm_web::{
+    api::{
+        DoneAlertDto, PaneDto, ProjectDto, SseEvent, StatusLineDto, TabDto, WorkspaceSnapshot,
+    },
+    ts_gen::render_typescript,
+};
+
+#[test]
+fn generated_typescript_types_match_trm_proto() -> Result<(), Box<dyn Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/types/generated.ts");
+    let expected = render_typescript();
+
+    if std::env::var_os("TRM_UPDATE_WEB_TYPES").is_some() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, &expected)?;
+        return Ok(());
+    }
+
+    let actual = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "cannot read {}: {e}\nGenerate it with: TRM_UPDATE_WEB_TYPES=1 cargo test -p trm-web --test ts_types",
+            path.display()
+        )
+    })?;
+    if actual != expected {
+        return Err(
+            "web/src/types/generated.ts is out of date.\nUpdate it with: TRM_UPDATE_WEB_TYPES=1 cargo test -p trm-web --test ts_types"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Verifies every serialized field name in `api.rs` DTOs appears in `generated.ts`,
+/// catching struct field renames or additions even when enums did not change.
+#[test]
+fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Error>> {
+    let ts = render_typescript();
+    let sample = WorkspaceSnapshot {
+        daemon_connected: true,
+        daemon_error: None,
+        projects: vec![ProjectDto {
+            id: 1,
+            name: "p".to_owned(),
+            root: "/p".to_owned(),
+        }],
+        tabs: vec![TabDto {
+            id: 1,
+            project: 1,
+            title: "t".to_owned(),
+        }],
+        panes: vec![PaneDto {
+            id: 1,
+            tab: 1,
+            name: "pane".to_owned(),
+            running: true,
+            agent: Some("claude".to_owned()),
+            agent_status: Some("working".to_owned()),
+            status_line: Some(StatusLineDto {
+                model: Some("Opus".to_owned()),
+                effort: Some("high".to_owned()),
+                cycle_mode: Some("auto".to_owned()),
+            }),
+            foreground_cmd: Some("claude".to_owned()),
+        }],
+        alerts: vec![DoneAlertDto {
+            id: 1,
+            session: 1,
+            project: "p".to_owned(),
+            tab: "t".to_owned(),
+            pane: "pane".to_owned(),
+            agent: "claude".to_owned(),
+            status: "idle".to_owned(),
+            at: 0,
+        }],
+    };
+    let events = [
+        serde_json::to_value(SseEvent::Snapshot(sample))?,
+        serde_json::to_value(SseEvent::AgentStatus {
+            session: 1,
+            agent: "claude".to_owned(),
+            status: "working".to_owned(),
+        })?,
+        serde_json::to_value(SseEvent::StatusLine {
+            session: 1,
+            status_line: StatusLineDto {
+                model: None,
+                effort: None,
+                cycle_mode: None,
+            },
+        })?,
+        serde_json::to_value(SseEvent::AlertAcked { id: None })?,
+        serde_json::to_value(SseEvent::DaemonStatus {
+            connected: false,
+            error: None,
+        })?,
+    ];
+    fn check_keys(val: &serde_json::Value, ts: &str) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(
+                        ts.contains(&format!("{k}:")),
+                        "serialized field {k:?} missing from generated.ts"
+                    );
+                    check_keys(v, ts);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    check_keys(item, ts);
+                }
+            }
+            _ => {}
+        }
+    }
+    for ev in &events {
+        check_keys(ev, &ts);
+    }
+    Ok(())
+}
