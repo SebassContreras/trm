@@ -42,6 +42,7 @@ use crate::{
     assets,
     command_runs::{CommandRunManager, KillOutcome, StartCommandRun, StartRunError},
     daemon::{BridgeError, DaemonHub},
+    push::PushService,
     routes_mob,
     security::{SecurityConfig, auth_and_origin_guard, security_headers},
     snippets::{Snippet, SnippetError, SnippetStores},
@@ -54,6 +55,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) hub: DaemonHub,
+    pub(crate) push: PushService,
     snippets: SnippetStores,
     runs: CommandRunManager,
 }
@@ -65,20 +67,32 @@ pub struct PrivateUnixListener {
     _lock: File,
 }
 
-/// Builds the full `axum::Router` using in-memory snippet stores.
+/// Builds the full `axum::Router` using in-memory snippet and push stores.
 pub fn build_router(hub: DaemonHub, security: SecurityConfig) -> Router {
     build_router_with_stores(hub, security, SnippetStores::in_memory())
 }
 
-/// Builds the full `axum::Router` protected by Tailscale identity, Funnel rejection, `Origin`
-/// validation on mutating routes, and strict CSP/security headers on every response.
+/// Builds the full `axum::Router` with explicit snippet stores and Web Push disabled.
 pub fn build_router_with_stores(
     hub: DaemonHub,
     security: SecurityConfig,
     snippets: SnippetStores,
 ) -> Router {
+    build_router_with_services(hub, security, snippets, PushService::disabled())
+}
+
+/// Builds the full `axum::Router` protected by Tailscale identity, Funnel rejection, `Origin`
+/// validation on mutating routes, and strict CSP/security headers on every response.
+pub fn build_router_with_services(
+    hub: DaemonHub,
+    security: SecurityConfig,
+    snippets: SnippetStores,
+    push: PushService,
+) -> Router {
+    push.spawn_dispatcher(&hub);
     let app_state = AppState {
         hub,
+        push,
         snippets,
         runs: CommandRunManager::new(),
     };
@@ -126,6 +140,9 @@ pub fn build_router_with_stores(
         .route("/api/usage", get(routes_mob::get_usage))
         .route("/api/daemons", get(routes_mob::list_daemons))
         .route("/api/daemons/select", post(routes_mob::select_daemon))
+        .route("/api/push/config", get(routes_mob::get_push_config))
+        .route("/api/push/subscribe", post(routes_mob::subscribe_push))
+        .route("/api/push/unsubscribe", post(routes_mob::unsubscribe_push))
         .route("/api", axum::routing::any(api_not_found))
         .route("/api/{*rest}", axum::routing::any(api_not_found))
         .fallback(assets::serve_asset)

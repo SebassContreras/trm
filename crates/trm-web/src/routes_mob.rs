@@ -14,9 +14,11 @@ use trm_proto::{
 use crate::{
     api::{
         AgentUsageDto, ApiErrorBody, CreateCronJobRequest, CronJobDto, CronOverviewDto,
-        CronRunDto, GitChangeDto, GitStatusDto, GitSummaryDto, RunCronResponse,
-        SelectDaemonRequest, ToggleCronRequest, UpdateCronJobRequest, parse_cron_mode,
+        CronRunDto, GitChangeDto, GitStatusDto, GitSummaryDto, PushSubscribeRequest,
+        PushUnsubscribeRequest, RunCronResponse, SelectDaemonRequest, ToggleCronRequest,
+        UpdateCronJobRequest, parse_cron_mode,
     },
+    push::PushError,
     server::{AppState, map_bridge_error, unexpected_reply},
 };
 
@@ -283,5 +285,57 @@ pub(crate) async fn select_daemon(
             Json(ApiErrorBody::simple("unknown daemon node")),
         )
             .into_response(),
+    }
+}
+
+pub(crate) async fn get_push_config(State(state): State<AppState>) -> Response {
+    Json(state.push.config()).into_response()
+}
+
+pub(crate) async fn subscribe_push(
+    State(state): State<AppState>,
+    Json(body): Json<PushSubscribeRequest>,
+) -> Response {
+    match state.push.subscribe(body.endpoint, body.p256dh, body.auth) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_push_error(err),
+    }
+}
+
+pub(crate) async fn unsubscribe_push(
+    State(state): State<AppState>,
+    Json(body): Json<PushUnsubscribeRequest>,
+) -> Response {
+    match state.push.unsubscribe(&body.endpoint) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_push_error(err),
+    }
+}
+
+fn map_push_error(err: PushError) -> Response {
+    match err {
+        PushError::Disabled => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorBody::simple("Web Push is unavailable on this server")),
+        )
+            .into_response(),
+        PushError::InvalidEndpoint(_) | PushError::InvalidKey(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple(err.to_string())),
+        )
+            .into_response(),
+        PushError::TooManySubscriptions => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody::simple(err.to_string())),
+        )
+            .into_response(),
+        PushError::HttpClient(_) | PushError::Io(_) | PushError::Json(_) => {
+            eprintln!("trm-web: push state persistence failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiErrorBody::simple("could not save push subscription")),
+            )
+                .into_response()
+        }
     }
 }

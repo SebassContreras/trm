@@ -10,8 +10,8 @@ use trm_web::{
         CommandRunDto, CommandRunStatusDto, CronCommandDto, CronJobDto, CronOverviewDto,
         CronRunDto, DaemonListDto, DaemonNodeDto, DoneAlertDto, GitChangeDto, GitStatusDto,
         GitSummaryDto, LaunchAgentResponse, PaneChatDto, PaneDto, PendingApprovalDto, ProcessDto,
-        ProjectDto, RunCronResponse, SnippetDto, SseEvent, StatusLineDto, TabDto, UsageGroupDto,
-        UsageWindowDto, WorkspaceSnapshot,
+        ProjectDto, PushConfigDto, RunCronResponse, SnippetDto, SseEvent, StatusLineDto, TabDto,
+        UsageGroupDto, UsageWindowDto, WorkspaceSnapshot,
     },
     ts_gen::render_typescript,
 };
@@ -240,6 +240,11 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
             error: None,
         }],
     };
+    let push_cfg = PushConfigDto {
+        enabled: true,
+        vapid_public_key: "BEl92...".to_owned(),
+        subscription_count: 1,
+    };
     let events = [
         serde_json::to_value(SseEvent::Snapshot(sample))?,
         serde_json::to_value(chat)?,
@@ -255,6 +260,7 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
         serde_json::to_value(run_cron_res)?,
         serde_json::to_value(usage)?,
         serde_json::to_value(daemons)?,
+        serde_json::to_value(push_cfg)?,
         serde_json::to_value(SseEvent::AgentStatus {
             session: 1,
             agent: "claude".to_owned(),

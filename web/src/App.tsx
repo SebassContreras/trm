@@ -28,18 +28,77 @@ function loadAlertsPref(): boolean {
   }
 }
 
+function readInitialPaneParam(): number | null {
+  try {
+    const raw = new URLSearchParams(window.location.search).get("pane");
+    if (!raw) return null;
+    const id = Number(raw);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const { workspace, streamConnected, ackAlert } = useLiveWorkspace();
-  const [tab, setTab] = useState<NavTab>("agents");
+  const [initialPane] = useState<number | null>(readInitialPaneParam);
+  const [tab, setTab] = useState<NavTab>(initialPane !== null ? "chat" : "agents");
   const [theme, setTheme] = useState<ThemePreference>(loadThemePref);
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(loadAlertsPref);
-  const [activePaneId, setActivePaneId] = useState<number | null>(null);
+  const [activePaneId, setActivePaneId] = useState<number | null>(initialPane);
   const [pendingLaunched, setPendingLaunched] = useState<{
     pane: PaneDto;
     tab: TabDto;
   } | null>(null);
   const [launcherProjectId, setLauncherProjectId] = useState<number | null>(null);
   const prevDaemonIdRef = useRef<string>(workspace.daemon_id);
+
+  // Clean `?pane=` from the URL bar once consumed, and open the target pane when a push
+  // notification click wakes an existing PWA window (matching daemonId when present).
+  const currentDaemonIdRef = useRef<string>(workspace.daemon_id);
+  currentDaemonIdRef.current = workspace.daemon_id;
+
+  useEffect(() => {
+    if (initialPane !== null) {
+      try {
+        window.history.replaceState({}, "", "/");
+      } catch {
+        // Ignore history restrictions.
+      }
+    }
+    const sw = navigator.serviceWorker;
+    if (!sw) return;
+    const onMessage = (event: MessageEvent) => {
+      const msg = event.data as {
+        type?: unknown;
+        session?: unknown;
+        daemonId?: unknown;
+      } | null;
+      if (
+        msg &&
+        msg.type === "trm_open_pane" &&
+        typeof msg.session === "number" &&
+        Number.isSafeInteger(msg.session) &&
+        msg.session > 0
+      ) {
+        const targetDaemon = typeof msg.daemonId === "string" ? msg.daemonId : "";
+        if (
+          targetDaemon &&
+          currentDaemonIdRef.current &&
+          targetDaemon !== currentDaemonIdRef.current
+        ) {
+          setTab("settings");
+          return;
+        }
+        setActivePaneId(msg.session);
+        setPendingLaunched(null);
+        setLauncherProjectId(null);
+        setTab("chat");
+      }
+    };
+    sw.addEventListener("message", onMessage);
+    return () => sw.removeEventListener("message", onMessage);
+  }, [initialPane]);
 
   // Clear daemon-scoped selections whenever the active daemon node changes so numeric SQLite
   // IDs from one daemon never silently target a different daemon's pane or project.

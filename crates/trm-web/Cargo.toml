@@ -5,11 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Enables local http://127.0.0.1 push endpoints exclusively for integration tests.
+test-support = []
+
 [dependencies]
 axum.workspace = true
+base64ct.workspace = true
 clap.workspace = true
 jiff.workspace = true
 postcard.workspace = true
+reqwest.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,11 +24,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 trm-proto.workspace = true
+web-push-native.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+trm-web = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

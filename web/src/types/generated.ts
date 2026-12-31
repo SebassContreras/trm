@@ -314,6 +314,18 @@ export interface DaemonListDto {
   daemons: DaemonNodeDto[];
 }
 
+export interface PushConfigDto {
+  enabled: boolean;
+  vapid_public_key: string;
+  subscription_count: number;
+}
+
+export interface PushSubscribeRequest {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}
+
 export interface ApiErrorBody {
   error: string;
   code?:

@@ -26,11 +26,15 @@ use trm_web::{
     api::{
         AgentModelDto, AgentUsageDto, ApiErrorBody, CommandRunDto, CommandRunStatusDto, CronJobDto,
         CronOverviewDto, CronRunDto, DaemonListDto, GitStatusDto, LaunchAgentResponse, PaneChatDto,
-        ProcessDto, RunCronResponse, SnippetDto, SseEvent, WorkspaceSnapshot,
+        ProcessDto, PushConfigDto, RunCronResponse, SnippetDto, SseEvent, WorkspaceSnapshot,
     },
     daemon::{DaemonHub, DaemonTarget},
+    push::{PushEventKind, PushPayload, PushService},
     security::{STRICT_CSP, SecurityConfig, TAILSCALE_FUNNEL_REQUEST, TAILSCALE_USER_LOGIN},
-    server::{bind_private_unix_socket, build_router, build_router_with_stores},
+    server::{
+        bind_private_unix_socket, build_router, build_router_with_services,
+        build_router_with_stores,
+    },
     snippets::SnippetStores,
 };
 
@@ -2295,6 +2299,293 @@ async fn mob_s8_opencode_launch_models_and_structured_chat() -> TestResult {
         .ok_or("opencode pane missing after restart")?;
     assert!(!oc_pane.running, "reading stopped OpenCode chat must not restart pane");
 
+    hub.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mob_s5_web_push_subscription_lifecycle_minimal_payload_dedup_and_410_cleanup() -> TestResult
+{
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use base64ct::{Base64UrlUnpadded, Encoding as _};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use web_push_native::p256::SecretKey;
+
+    // 1. Start a local mock Web Push server with `/ok` (201) and `/gone` (410).
+    let client_secret = SecretKey::from_slice(&[42u8; 32])?;
+    let client_auth = [11u8; 16];
+    let p256dh = Base64UrlUnpadded::encode_string(&client_secret.public_key().to_sec1_bytes());
+    let auth_b64 = Base64UrlUnpadded::encode_string(&client_auth);
+
+    let received: Arc<Mutex<Vec<(String, PushPayload, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let received_ok = received.clone();
+    let secret_for_handler = client_secret.clone();
+
+    let mock_push = Router::new()
+        .route(
+            "/ok",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let received = received_ok.clone();
+                let sk = secret_for_handler.clone();
+                async move {
+                    let auth_hdr = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let enc_hdr = headers
+                        .get(header::CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if enc_hdr != "aes128gcm" || !auth_hdr.starts_with("vapid t=") {
+                        return StatusCode::BAD_REQUEST;
+                    }
+                    let Ok(plain) = web_push_native::decrypt(body.to_vec(), &sk, &client_auth)
+                    else {
+                        return StatusCode::BAD_REQUEST;
+                    };
+                    let Ok(raw_json) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+                        return StatusCode::BAD_REQUEST;
+                    };
+                    let Ok(payload) = serde_json::from_value::<PushPayload>(raw_json.clone())
+                    else {
+                        return StatusCode::BAD_REQUEST;
+                    };
+                    received
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((auth_hdr, payload, raw_json));
+                    StatusCode::CREATED
+                }
+            }),
+        )
+        .route("/gone", post(|| async { StatusCode::GONE }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_push).await;
+    });
+
+    // 2. Start daemon with FEED_AGENT_SCRIPT (claude) and WEB_APPROVAL_CLAUDE_SCRIPT (agy slot used
+    //    only to test waiting-approval transition cleanly via claude-like screen).
+    let daemon = DaemonGuard::start_with_scripts(FEED_AGENT_SCRIPT, WEB_APPROVAL_CLAUDE_SCRIPT)?;
+    let root = daemon.dir.path().join("push-proj");
+    fs::create_dir_all(&root)?;
+    let project = match daemon_rpc(
+        &daemon.socket,
+        &ClientMessage::CreateProject {
+            name: "push-project".to_owned(),
+            root: root.to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    let state_dir = daemon.dir.path().join("web-push-state");
+    fs::create_dir_all(&state_dir)?;
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+    let push_svc = PushService::load_dir_allow_local_http(&state_dir, OWNER)?;
+
+    let hub = DaemonHub::start(daemon.socket.clone());
+    let app = build_router_with_services(
+        hub.clone(),
+        SecurityConfig::new(OWNER)?,
+        SnippetStores::in_memory(),
+        push_svc.clone(),
+    );
+
+    // 3. Check config & subscription validation.
+    let res = app.clone().oneshot(get_authed("/api/push/config")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cfg: PushConfigDto = read_json(res).await?;
+    assert!(cfg.enabled);
+    assert!(!cfg.vapid_public_key.is_empty());
+    assert_eq!(cfg.subscription_count, 0);
+
+    // Bad key -> 400.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/push/subscribe",
+            format!(r#"{{"endpoint":"http://{addr}/ok","p256dh":"bad","auth":"bad"}}"#),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Subscribe both `/ok` and `/gone`.
+    let ok_ep = format!("http://{addr}/ok");
+    let gone_ep = format!("http://{addr}/gone");
+    for ep in [&ok_ep, &gone_ep] {
+        let res = app
+            .clone()
+            .oneshot(post_json(
+                "/api/push/subscribe",
+                format!(r#"{{"endpoint":"{ep}","p256dh":"{p256dh}","auth":"{auth_b64}"}}"#),
+            )?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(push_svc.subscription_count(), 2);
+
+    // Wait for daemon connection before launching agent.
+    let sse_res = app.clone().oneshot(get_authed("/api/events")?).await?;
+    let mut sse = SseReader::new(sse_res.into_body());
+    sse.wait_for(|ev| matches!(ev, SseEvent::Snapshot(s) if s.daemon_connected))
+        .await?;
+
+    // 4. Launch FEED_AGENT_SCRIPT: Working -> WaitingShells (must NOT emit done push!) -> Idle (emits done push!).
+    let launched: LaunchAgentResponse = read_json(
+        app.clone()
+            .oneshot(post_json(
+                "/api/agents/launch",
+                format!(r#"{{"project":{},"agent":"claude","name":"feed-push"}}"#, project.id.0),
+            )?)
+            .await?,
+    )
+    .await?;
+
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::AgentStatus { session, status, .. }
+                if *session == launched.pane.id && status == "working"
+        )
+    })
+    .await?;
+
+    // Advance from Working -> WaitingShells.
+    daemon_send_and_sync(
+        &daemon.socket,
+        &ClientMessage::PtyInput {
+            session: SessionId(launched.pane.id),
+            data: b"\n".to_vec(),
+        },
+    )?;
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::AgentStatus { session, status, .. }
+                if *session == launched.pane.id && status == "waiting-shells"
+        )
+    })
+    .await?;
+    // Advance from WaitingShells -> Idle (DoneAlert -> Web Push!).
+    // Because the dispatcher processes events in order, receiving exactly 1 Done push proves
+    // WaitingShells emitted zero notifications (no bare sleep race needed).
+    daemon_send_and_sync(
+        &daemon.socket,
+        &ClientMessage::PtyInput {
+            session: SessionId(launched.pane.id),
+            data: b"\n".to_vec(),
+        },
+    )?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let count = received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        if count >= 1 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for done Web Push delivery".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    {
+        let items = received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(items.len(), 1, "WaitingShells must never emit a push");
+        let (auth_hdr, payload, raw_json) = &items[0];
+        assert!(auth_hdr.contains(&cfg.vapid_public_key));
+        assert_eq!(payload.kind, PushEventKind::Done);
+        assert_eq!(payload.daemon_id, "local");
+        assert_eq!(payload.session, launched.pane.id);
+        assert_eq!(payload.project, "push-project");
+        assert_eq!(payload.agent, "claude");
+        // Verify minimal payload keys ONLY (no prompt/transcript/body/secret fields).
+        let obj = raw_json.as_object().ok_or("payload must be JSON object")?;
+        assert_eq!(obj.len(), 7);
+        for key in ["kind", "daemon_id", "session", "project", "tab", "pane", "agent"] {
+            assert!(obj.contains_key(key), "missing key {key}");
+        }
+    }
+
+    // 5. Verify the 410 Gone subscription was automatically cleaned up!
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if push_svc.subscription_count() == 1 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for 410 Gone subscription cleanup".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 6. Launch an agent entering WaitingApproval and verify push arrives with minimal metadata.
+    let appr: LaunchAgentResponse = read_json(
+        app.clone()
+            .oneshot(post_json(
+                "/api/agents/launch",
+                format!(r#"{{"project":{},"agent":"agy","name":"appr-push"}}"#, project.id.0),
+            )?)
+            .await?,
+    )
+    .await?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let has_appr = received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(_, p, _)| {
+                p.kind == PushEventKind::WaitingApproval && p.session == appr.pane.id
+            });
+        if has_appr {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for WaitingApproval Web Push delivery".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify no approval body/command ("git status") leaked into push payload.
+    {
+        let items = received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, _, raw) = items
+            .iter()
+            .find(|(_, p, _)| p.kind == PushEventKind::WaitingApproval)
+            .ok_or("missing WaitingApproval push")?;
+        let text = raw.to_string();
+        assert!(!text.contains("git status"));
+        assert!(!text.contains("Bash command"));
+    }
+
+    // 7. Unsubscribe removes the remaining endpoint cleanly.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            "/api/push/unsubscribe",
+            format!(r#"{{"endpoint":"{ok_ep}"}}"#),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(push_svc.subscription_count(), 0);
+
+    mock_handle.abort();
     hub.shutdown();
     Ok(())
 }

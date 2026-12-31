@@ -15,6 +15,8 @@ import type {
   PaneChatDto,
   ProcessDto,
   ProcessKillTarget,
+  PushConfigDto,
+  PushSubscribeRequest,
   RunCronResponse,
   SnippetDto,
   UpdateCronJobRequest,
@@ -365,4 +367,34 @@ export async function selectDaemon(id: string): Promise<DaemonListDto> {
     throw await parseError(res);
   }
   return (await res.json()) as DaemonListDto;
+}
+
+export async function fetchPushConfig(signal?: AbortSignal): Promise<PushConfigDto> {
+  const res = await fetch("/api/push/config", { signal });
+  if (!res.ok) {
+    throw await parseError(res);
+  }
+  return (await res.json()) as PushConfigDto;
+}
+
+export async function subscribePush(req: PushSubscribeRequest): Promise<void> {
+  const res = await fetch("/api/push/subscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw await parseError(res);
+  }
+}
+
+export async function unsubscribePush(endpoint: string): Promise<void> {
+  const res = await fetch("/api/push/unsubscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint }),
+  });
+  if (!res.ok) {
+    throw await parseError(res);
+  }
 }

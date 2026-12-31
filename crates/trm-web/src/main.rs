@@ -5,8 +5,9 @@ use std::{env, path::PathBuf, process::ExitCode};
 use clap::Parser;
 use trm_web::{
     daemon::{DaemonHub, load_configured_targets},
+    push::PushService,
     security::SecurityConfig,
-    server::{bind_private_unix_socket, build_router_with_stores},
+    server::{bind_private_unix_socket, build_router_with_services},
     snippets::SnippetStores,
 };
 
@@ -66,7 +67,7 @@ async fn main() -> ExitCode {
         .owner
         .or_else(|| env::var("TRM_WEB_OWNER").ok())
         .unwrap_or_default();
-    let security = match SecurityConfig::new(owner) {
+    let security = match SecurityConfig::new(owner.clone()) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("trm-web: {e} (pass --owner or set TRM_WEB_OWNER)");
@@ -115,9 +116,19 @@ async fn main() -> ExitCode {
         Some(dir) => SnippetStores::load_dir(dir),
         None => SnippetStores::in_memory(),
     };
+    let push = match state_dir {
+        Some(dir) => match PushService::load_dir(dir, &owner) {
+            Ok(svc) => svc,
+            Err(e) => {
+                eprintln!("trm-web: Web Push disabled because push state failed to load: {e}");
+                PushService::disabled()
+            }
+        },
+        None => PushService::disabled(),
+    };
     let targets = load_configured_targets(daemon_path.clone(), state_dir);
     let hub = DaemonHub::start_with_targets(targets);
-    let app = build_router_with_stores(hub.clone(), security, snippets);
+    let app = build_router_with_services(hub.clone(), security, snippets, push);
 
     eprintln!(
         "trm-web: listening on unix:{} (daemon: {})",

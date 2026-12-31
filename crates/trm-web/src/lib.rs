@@ -7,6 +7,7 @@ pub mod api;
 pub mod assets;
 mod command_runs;
 pub mod daemon;
+pub mod push;
 mod routes_mob;
 pub mod security;
 pub mod server;

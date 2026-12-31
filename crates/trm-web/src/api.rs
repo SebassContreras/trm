@@ -910,6 +910,25 @@ pub struct SelectDaemonRequest {
     pub id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushConfigDto {
+    pub enabled: bool,
+    pub vapid_public_key: String,
+    pub subscription_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PushSubscribeRequest {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PushUnsubscribeRequest {
+    pub endpoint: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,49 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { fetchDaemons, fetchUsage, selectDaemon } from "../lib/api";
+import {
+  fetchDaemons,
+  fetchPushConfig,
+  fetchUsage,
+  selectDaemon,
+  subscribePush,
+  unsubscribePush,
+} from "../lib/api";
 import type { AgentUsageDto, DaemonListDto } from "../types/generated";
+
+function base64UrlToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const std = padded.replace(/-/g, "+").replace(/_/g, "/");
+  const raw = window.atob(std);
+  const buf = new ArrayBuffer(raw.length);
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < raw.length; i++) {
+    bytes[i] = raw.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function bytesToBase64Url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function detectIosNeedsHomeScreen(): boolean {
+  try {
+    const ua = navigator.userAgent || "";
+    const isIos =
+      /iPhone|iPad|iPod/i.test(ua) ||
+      (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      (navigator as unknown as { standalone?: boolean }).standalone === true;
+    return isIos && !standalone;
+  } catch {
+    return false;
+  }
+}
 
 export type ThemePreference = "system" | "dark" | "light";
 
@@ -47,6 +90,126 @@ export function SettingsView({
   const [usage, setUsage] = useState<AgentUsageDto[]>([]);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageErr, setUsageErr] = useState<string | null>(null);
+
+  const pushSupported =
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window;
+  const iosNeedsHomeScreen = detectIosNeedsHomeScreen();
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushServerEnabled, setPushServerEnabled] = useState(true);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const [pushErr, setPushErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pushSupported) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const [cfg, reg] = await Promise.all([
+          fetchPushConfig(controller.signal),
+          navigator.serviceWorker.getRegistration(),
+        ]);
+        if (controller.signal.aborted) return;
+        setPushServerEnabled(cfg.enabled);
+        if (!cfg.enabled || !reg) {
+          setPushSubscribed(false);
+          return;
+        }
+        const sub = await reg.pushManager.getSubscription();
+        if (controller.signal.aborted) return;
+        if (!sub) {
+          setPushSubscribed(false);
+          return;
+        }
+        // If server cleared subscriptions (e.g. 410 Gone) or rotated VAPID keys, reconcile cleanly.
+        const appKeyBuf = sub.options?.applicationServerKey;
+        const keyMatches =
+          !appKeyBuf || bytesToBase64Url(appKeyBuf) === cfg.vapid_public_key;
+        setPushSubscribed(cfg.subscription_count > 0 && keyMatches);
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setPushErr(err instanceof Error ? err.message : "Could not check push status");
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [pushSupported]);
+
+  const handleTogglePush = async () => {
+    if (!pushSupported || pushBusy) return;
+    setPushBusy(true);
+    setPushErr(null);
+    setPushStatus(null);
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (!reg) {
+        throw new Error("Service worker is not active. Reload the PWA and try again.");
+      }
+      const existing = await reg.pushManager.getSubscription();
+      if (existing && pushSubscribed) {
+        // Remove on server first so failures never leave an orphaned server entry.
+        await unsubscribePush(existing.endpoint);
+        const unsubscribed = await existing.unsubscribe();
+        if (!unsubscribed) {
+          setPushSubscribed(false);
+          throw new Error(
+            "Removed from server, but the browser kept its local subscription; reload to retry."
+          );
+        }
+        setPushSubscribed(false);
+        setPushStatus("Lock-screen notifications disabled on this device.");
+        return;
+      }
+      if (existing) {
+        // Stale local subscription (e.g. after 410 Gone or VAPID rotation); replace cleanly.
+        await existing.unsubscribe().catch(() => {});
+      }
+      const cfg = await fetchPushConfig();
+      setPushServerEnabled(cfg.enabled);
+      if (!cfg.enabled || !cfg.vapid_public_key) {
+        throw new Error("Web Push is currently disabled on trm-web.");
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        setPushErr("Notification permission was not granted.");
+        return;
+      }
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: base64UrlToBytes(cfg.vapid_public_key),
+      });
+      try {
+        const p256dhBuf = sub.getKey("p256dh");
+        const authBuf = sub.getKey("auth");
+        if (!p256dhBuf || !authBuf) {
+          throw new Error("Browser did not provide push encryption keys.");
+        }
+        await subscribePush({
+          endpoint: sub.endpoint,
+          p256dh: bytesToBase64Url(p256dhBuf),
+          auth: bytesToBase64Url(authBuf),
+        });
+      } catch (innerErr) {
+        await sub.unsubscribe().catch(() => {});
+        throw innerErr;
+      }
+      setPushSubscribed(true);
+      setPushStatus("Lock-screen push notifications enabled.");
+    } catch (err) {
+      setPushErr(err instanceof Error ? err.message : "Could not update push subscription");
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const daemonsAbortRef = useRef<AbortController | null>(null);
   const daemonsSeqRef = useRef(0);
@@ -302,10 +465,51 @@ export function SettingsView({
       <article class="tools-card">
         <div class="tools-card-head">
           <div class="tools-run-meta">
-            <strong>In-app done alerts</strong>
+            <strong>Lock-screen Web Push</strong>
             <span class="tools-sub">
-              Show banner when an agent finishes a turn. Lock-screen Web Push arrives in MOB-S5.
+              Minimal metadata alerts (project, agent, state only — no chat text) on done and
+              approval requests.
             </span>
+          </div>
+          {pushSupported && !iosNeedsHomeScreen && pushServerEnabled && (
+            <button
+              type="button"
+              class={pushSubscribed ? "btn-primary" : "btn-secondary"}
+              disabled={pushBusy}
+              aria-pressed={pushSubscribed}
+              onClick={() => void handleTogglePush()}
+            >
+              {pushBusy ? "..." : pushSubscribed ? "On" : "Off"}
+            </button>
+          )}
+        </div>
+        {iosNeedsHomeScreen ? (
+          <div class="tools-sub">
+            On iPhone/iPad, tap <strong>Share → Add to Home Screen</strong> and open trm from the
+            Home Screen to enable lock-screen push notifications.
+          </div>
+        ) : !pushServerEnabled ? (
+          <div class="tools-sub">Web Push is disabled on this trm-web server.</div>
+        ) : !pushSupported ? (
+          <div class="tools-sub">Web Push is not available in this browser context.</div>
+        ) : null}
+        {pushErr && (
+          <div class="tools-banner tools-error" role="alert">
+            {pushErr}
+          </div>
+        )}
+        {pushStatus && (
+          <div class="tools-banner tools-ok" role="status">
+            {pushStatus}
+          </div>
+        )}
+      </article>
+
+      <article class="tools-card">
+        <div class="tools-card-head">
+          <div class="tools-run-meta">
+            <strong>In-app done alerts</strong>
+            <span class="tools-sub">Show banner when an agent finishes a turn while open.</span>
           </div>
           <button
             type="button"
