@@ -63,10 +63,16 @@ pub fn classify(screen: &[String]) -> AgentStatus {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("\n");
-    if working_text.contains("esc to interrupt")
-        || working_text.contains("esc to cancel")
-        || spinner_active
-    {
+    if working_text.contains("esc to interrupt") || spinner_active {
+        return AgentStatus::Working;
+    }
+    // Claude Code's quota-exhausted footer shows `⚠ Usage limit reached` alongside
+    // `Continuing automatically at ... · esc to cancel`; check it before `esc to cancel` so the
+    // retry countdown does not read as active work.
+    if has_rate_limit_footer(screen) {
+        return AgentStatus::RateLimited;
+    }
+    if working_text.contains("esc to cancel") {
         return AgentStatus::Working;
     }
     if waits_for_subagents(screen)
@@ -78,7 +84,7 @@ pub fn classify(screen: &[String]) -> AgentStatus {
     if is_rate_limited_screen(&raw_bottom) {
         return AgentStatus::RateLimited;
     }
-    if has_active_agy_tasks_footer(&bottom) || background_shells(screen) > 0 {
+    if agy_background_tasks(screen) > 0 || background_shells(screen) > 0 {
         return AgentStatus::WaitingShells;
     }
     AgentStatus::Idle
@@ -87,7 +93,7 @@ pub fn classify(screen: &[String]) -> AgentStatus {
 /// Returns whether a machine error code/message or CLI banner indicates a quota or rate limit.
 pub fn is_rate_limit_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("hit your limit")
+    mentions_hit_limit(&lower)
         || lower.contains("usage limit reached")
         || lower.contains("daily limit reached")
         || lower.contains("session limit reached")
@@ -104,8 +110,39 @@ pub fn is_rate_limit_error(text: &str) -> bool {
         || lower.contains("resource exhausted")
         || lower.contains("too many requests")
         || lower.contains("out of credits")
+        || lower.contains("out of extra usage")
         || lower.contains("credit balance is too low")
         || lower.contains("billing_error")
+}
+
+/// Matches `"hit your limit"` and qualified variants such as `"hit your 5-hour limit"` or
+/// `"hit your weekly limit"`.
+fn mentions_hit_limit(lower: &str) -> bool {
+    lower.match_indices("hit your ").any(|(idx, pat)| {
+        lower[idx + pat.len()..]
+            .split_whitespace()
+            .take(3)
+            .any(|word| word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()) == "limit")
+    })
+}
+
+/// Lines drawn below the input box's bottom horizontal rule (native footer chrome only, never
+/// transcript prose or draft input).
+fn footer_lines(screen: &[String]) -> &[String] {
+    match screen.iter().rposition(|line| line.starts_with('─')) {
+        Some(input_end) => &screen[input_end + 1..],
+        None => &[],
+    }
+}
+
+/// Whether the native footer below the input box displays a warning banner for a rate or quota
+/// limit (e.g. Claude Code's `⚠ Usage limit reached · limit resets 1:30pm`).
+fn has_rate_limit_footer(screen: &[String]) -> bool {
+    footer_lines(screen).iter().any(|line| {
+        line.trim()
+            .strip_prefix('⚠')
+            .is_some_and(is_rate_limit_error)
+    })
 }
 
 /// Strict screen-banner check used only when an agent is idle (no spinner / `esc to interrupt`).
@@ -124,8 +161,9 @@ pub(crate) fn is_rate_limited_screen(raw_bottom_rev: &[&String]) -> bool {
             return false;
         }
         // Ignore prompts, quotes, bullets, box-drawing, and inline markdown quotes.
-        if trimmed.starts_with(['>', '❯', '"', '\'', '`', '-', '*', '•', '●', '⏺', '│', '┃', '─'])
-        {
+        if trimmed.starts_with([
+            '>', '❯', '"', '\'', '`', '-', '*', '•', '●', '◯', '⏺', '│', '┃', '─',
+        ]) {
             return false;
         }
         is_rate_limit_error(trimmed)
@@ -166,7 +204,7 @@ fn has_interactive_choice_prompt(bottom: &[String], spinner_active: bool) -> boo
     let has_nav_or_cancel = bottom.iter().any(|l| {
         l.contains("to navigate")
             || l.contains("↑/↓ navigate")
-            || l.contains("esc to cancel")
+            || (l.contains("esc to cancel") && !l.contains("continuing automatically"))
             || l.contains("esc skip")
             || l.contains("select an option")
             || l.contains("choose an option")
@@ -205,10 +243,7 @@ fn waits_for_subagents(screen: &[String]) -> bool {
 /// A finished subagent stays in the list while it is open (`●`) and looks like a running one, so
 /// for that row only the keys that stop it count.
 fn lists_running_subagents(screen: &[String]) -> bool {
-    let Some(input_end) = screen.iter().rposition(|line| line.starts_with('─')) else {
-        return false;
-    };
-    screen.iter().skip(input_end + 1).any(|line| {
+    footer_lines(screen).iter().any(|line| {
         line.contains("esc to stop")
             || line.contains("to stop all agents")
             || line
@@ -254,12 +289,8 @@ fn has_subagents_footer(bottom: &[String]) -> bool {
 /// `⏵⏵ auto mode on · 2 shells · ↓ to manage`. It calls them `background tasks` when they are of
 /// several kinds.
 pub(super) fn background_shells(screen: &[String]) -> usize {
-    let Some(input_end) = screen.iter().rposition(|line| line.starts_with('─')) else {
-        return 0;
-    };
-    screen
+    footer_lines(screen)
         .iter()
-        .skip(input_end + 1)
         .flat_map(|line| line.split(['·', ',']))
         .filter_map(|part| part.trim().split_once(' '))
         .filter(|(_, what)| {
@@ -272,19 +303,29 @@ pub(super) fn background_shells(screen: &[String]) -> usize {
         .sum()
 }
 
-/// Detects `agy`'s built-in footer indicator for running background tasks
+/// How many background tasks `agy`'s built-in footer reports
 /// (e.g. `accept-edits · Gemini Neon · high · 1 task(s) · /tasks`).
-fn has_active_agy_tasks_footer(bottom: &[String]) -> bool {
-    bottom.iter().take(3).any(|line| {
-        line.contains("task(s)")
-            && line.contains("/tasks")
-            && line
+pub(super) fn agy_background_tasks(screen: &[String]) -> usize {
+    screen
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if !lower.contains("task(s)") || !lower.contains("/tasks") {
+                return None;
+            }
+            lower
                 .split_whitespace()
-                .zip(line.split_whitespace().skip(1))
-                .any(|(count, word)| {
-                    word.starts_with("task(s)") && count.parse::<u32>().is_ok_and(|n| n > 0)
+                .zip(lower.split_whitespace().skip(1))
+                .find_map(|(count, word)| {
+                    word.starts_with("task(s)")
+                        .then(|| count.parse::<usize>().ok())
+                        .flatten()
                 })
-    })
+        })
+        .unwrap_or(0)
 }
 
 fn has_active_spinner(screen: &[String]) -> bool {
@@ -622,5 +663,90 @@ mod tests {
         // Active work mentioning rate limits must stay Working.
         let working = screen("Fixing rate limit exceeded handling\nesc to interrupt");
         assert_eq!(classify(&working), AgentStatus::Working);
+
+        // Claude Code 2.1.x quota limit with auto-continue footer (`esc to cancel` cancels the
+        // retry timer, not active work) must classify as RateLimited, not Working.
+        let claude_auto_continue = screen(
+            "  Ran 1 shell command\n\
+             \x20 ⎿  You've hit your 5-hour limit · resets 1:30pm (Europe/Madrid)\n\
+             \n\
+             ∷ Usage limit reached · set to continue automatically at\n\
+             \x20 1:30pm\n\
+             ──────────────────────────────────── session-name ─\n\
+             ❯\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⚠ Usage limit reached · limit resets 1:30pm\n\
+             \x20   Continuing automatically at 1:30pm · esc to cancel\n\
+             \x20 ⏵⏵ auto mode on (shift+tab to cycle)",
+        );
+        assert_eq!(classify(&claude_auto_continue), AgentStatus::RateLimited);
+
+        // Same footer even with failed subagents above and a drafted prompt (including a
+        // numbered draft, which must not look like a choice prompt because of `esc to cancel`).
+        let claude_with_draft = screen(
+            "● Agent \"task\" failed: Agent terminated early due to an API error: You've hit your 5-hour limit\n\
+             ───────────────────────────────────────────────────\n\
+             ❯ 1. continue with the task\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⚠ Usage limit reached · limit resets 1:30pm\n\
+             \x20   Continuing automatically at 1:30pm · esc to cancel\n\
+             \x20 ⏵⏵ auto mode on (shift+tab to cycle)",
+        );
+        assert_eq!(classify(&claude_with_draft), AgentStatus::RateLimited);
+
+        // Footer warning after user cancelled auto-continue (no `esc to cancel` line).
+        let claude_footer_only = screen(
+            "● Done.\n\
+             ───────────────────────────────────────────────────\n\
+             ❯\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⚠ Usage limit reached · limit resets 1:30pm\n\
+             \x20 ⏵⏵ auto mode on (shift+tab to cycle)",
+        );
+        assert_eq!(classify(&claude_footer_only), AgentStatus::RateLimited);
+
+        // Qualified limit phrasing such as "5-hour limit" or "weekly limit" is recognized.
+        assert!(is_rate_limit_error(
+            "You've hit your 5-hour limit · resets 1:30pm (Europe/Madrid)"
+        ));
+        assert!(is_rate_limit_error("You've hit your weekly limit"));
+        assert!(is_rate_limit_error("You're out of extra usage"));
+        assert!(!is_rate_limit_error(
+            "You've hit your head on the wall and reached the speed limit"
+        ));
+
+        // A running subagent or statusline in the footer mentioning rate limits must not false-positive.
+        let subagent_mentioning_limit = screen(
+            "● Working on it.\n\
+             ───────────────────────────────────────────────────\n\
+             ❯\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⏵⏵ auto mode on · ↓ to manage\n\
+             \x20 ● main\n\
+             \x20 ◯ Explore  Fix rate limit exceeded bug   12s · ↓ 10.0k tokens",
+        );
+        assert_eq!(
+            classify(&subagent_mentioning_limit),
+            AgentStatus::WaitingSubagents
+        );
+
+        let branch_mentioning_limit = screen(
+            "● Done.\n\
+             ───────────────────────────────────────────────────\n\
+             ❯\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⏵⏵ auto mode on · branch fix/rate_limit_handling",
+        );
+        assert_eq!(classify(&branch_mentioning_limit), AgentStatus::Idle);
+
+        // Active turn (spinner or `esc to interrupt`) wins even if a warning was still drawn.
+        let resumed = screen(
+            "✻ Thinking… (2s · esc to interrupt)\n\
+             ───────────────────────────────────────────────────\n\
+             ❯\n\
+             ───────────────────────────────────────────────────\n\
+             \x20 ⚠ Usage limit reached · limit resets 1:30pm",
+        );
+        assert_eq!(classify(&resumed), AgentStatus::Working);
     }
 }

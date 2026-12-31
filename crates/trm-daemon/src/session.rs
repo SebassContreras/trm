@@ -549,7 +549,17 @@ impl Session {
         let seen = fg
             .as_ref()
             .map(|(kind, pid, _)| (*kind, agents::observed_status(*kind, *pid, &screen)));
-        let event = lock(&self.agent).observe(seen);
+        let event = {
+            let mut tracker = lock(&self.agent);
+            if let Some((AgentKind::Agy, pid, _)) = fg.as_ref()
+                && tracker
+                    .agy_waiting_shells()
+                    .is_some_and(|running| !agents::has_finite_shells(*pid, running))
+            {
+                tracker.clear_agy_waiting_shells();
+            }
+            tracker.observe(seen)
+        };
         if let Some((agent, status)) = event {
             let message = ServerMessage::AgentStatus {
                 session: self.id,
@@ -667,14 +677,19 @@ impl Session {
                 reason: "invalid session token".to_owned(),
             });
         }
+        let fg_pid = self.foreground_agent().map(|(_, pid, _)| pid);
         let waits_for_shells = event == "Stop"
-            && self.foreground_agent().is_some_and(|(_, pid, _)| {
-                agents::claude_waits_for_shells(pid, &self.screen_lines())
+            && fg_pid.is_some_and(|pid| {
+                agents::waits_for_shells(AgentKind::Claude, pid, &self.screen_lines())
             });
+        let agy_servers_only = agents::agy_waiting_shells_count(event)
+            .is_some_and(|running| fg_pid.is_some_and(|pid| !agents::has_finite_shells(pid, running)));
         let changed = {
             let mut tracker = lock(&self.agent);
             if waits_for_shells {
                 tracker.apply_stop_with_shells()
+            } else if agy_servers_only {
+                tracker.apply_hook("agy:idle", error)
             } else {
                 tracker.apply_hook(event, error)
             }

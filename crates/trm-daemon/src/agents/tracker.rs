@@ -9,9 +9,25 @@ use super::screen::is_rate_limit_error;
 /// How long the screen heuristic must contradict a hook state before correcting it.
 const HOOK_STALE_CORRECTION: Duration = Duration::from_secs(5);
 
+/// Parses the number of background tasks reported by an `agy:waiting_shells[:N]` hook event.
+pub fn agy_waiting_shells_count(event: &str) -> Option<usize> {
+    if event == "agy:waiting_shells" {
+        Some(1)
+    } else {
+        event
+            .strip_prefix("agy:waiting_shells:")?
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+    }
+}
+
 /// Maps an agent lifecycle hook event name (and optional error payload) to its agent kind and
 /// status.
 pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, AgentStatus)> {
+    if agy_waiting_shells_count(event).is_some() {
+        return Some((AgentKind::Agy, AgentStatus::WaitingShells));
+    }
     match event {
         "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
             Some((AgentKind::Claude, AgentStatus::Working))
@@ -30,7 +46,6 @@ pub fn hook_status(event: &str, error: Option<&str>) -> Option<(AgentKind, Agent
         }
         "agy:working" | "agy:tool_use" => Some((AgentKind::Agy, AgentStatus::Working)),
         "agy:waiting_subagents" => Some((AgentKind::Agy, AgentStatus::WaitingSubagents)),
-        "agy:waiting_shells" => Some((AgentKind::Agy, AgentStatus::WaitingShells)),
         "agy:waiting_approval" => Some((AgentKind::Agy, AgentStatus::WaitingApproval)),
         "agy:rate_limited" => Some((AgentKind::Agy, AgentStatus::RateLimited)),
         "agy:error" => {
@@ -60,6 +75,9 @@ struct HookState {
     /// allowing a strict CLI error banner on screen to promote to `RateLimited` without risking
     /// false positives on normal `Stop` turns.
     after_stop_failure: bool,
+    /// Background task count reported by `agy:waiting_shells[:N]` so subsequent polls can clear
+    /// `WaitingShells` if those tasks turn out to be servers after binding their ports.
+    waiting_shells: usize,
 }
 
 /// Turns what is observed on each poll or hook event into the state transitions to announce.
@@ -97,6 +115,7 @@ impl Tracker {
             kind,
             status,
             after_stop_failure: event == "StopFailure" && status == AgentStatus::Idle,
+            waiting_shells: agy_waiting_shells_count(event).unwrap_or(0),
         };
         self.hook = Some(next_hook);
         self.contradicted_since = None;
@@ -122,9 +141,31 @@ impl Tracker {
             kind: AgentKind::Claude,
             status: AgentStatus::Idle,
             after_stop_failure: false,
+            waiting_shells: 0,
         });
         self.contradicted_since = None;
         self.transition((AgentKind::Claude, AgentStatus::WaitingShells))
+    }
+
+    /// Background task count currently held by an authoritative `agy:waiting_shells` hook.
+    pub fn agy_waiting_shells(&self) -> Option<usize> {
+        let hook = self.hook?;
+        (hook.kind == AgentKind::Agy
+            && hook.status == AgentStatus::WaitingShells
+            && hook.waiting_shells > 0)
+            .then_some(hook.waiting_shells)
+    }
+
+    /// Downgrades an `agy:waiting_shells` hook to `Idle` once every reported task is a server.
+    pub fn clear_agy_waiting_shells(&mut self) {
+        if let Some(hook) = self.hook.as_mut()
+            && hook.kind == AgentKind::Agy
+            && hook.status == AgentStatus::WaitingShells
+        {
+            hook.status = AgentStatus::Idle;
+            hook.waiting_shells = 0;
+            self.contradicted_since = None;
+        }
     }
 
     /// `None` means no agent is running in the pane. Returns the event to announce, if the
@@ -196,12 +237,15 @@ impl Tracker {
             return self.transition((AgentKind::Claude, AgentStatus::RateLimited));
         }
 
-        // Ignore screen-guessed `RateLimited` while structured hooks say Idle/Working.
-        let effective_screen = if screen_status == AgentStatus::RateLimited {
-            AgentStatus::Idle
-        } else {
-            screen_status
-        };
+        // Ignore screen-guessed `RateLimited` while a normal `Stop` hook says `Idle`, so chat
+        // prose discussing limits never overrides a finished turn. A stale `Working` hook that
+        // missed `StopFailure` still transitions straight to `RateLimited` after the grace window.
+        let effective_screen =
+            if screen_status == AgentStatus::RateLimited && hook.status == AgentStatus::Idle {
+                AgentStatus::Idle
+            } else {
+                screen_status
+            };
 
         // If the screen had promoted to `WaitingApproval` and the prompt just closed while
         // the hook state is still `Working`/`Idle`, reconcile back immediately.
@@ -411,6 +455,7 @@ mod tests {
             (AgentKind::Agy, "agy:waiting_subagents"),
             (AgentKind::Opencode, "opencode:waiting_subagents"),
             (AgentKind::Agy, "agy:waiting_shells"),
+            (AgentKind::Agy, "agy:waiting_shells:2"),
         ] {
             let mut tracker = Tracker::default();
             let waiting = hook_status(event, None);
@@ -419,6 +464,20 @@ mod tests {
             assert_eq!(tracker.observe(Some((kind, AgentStatus::Idle))), None);
             assert_eq!(tracker.current(), waiting);
         }
+
+        // Clearing agy:waiting_shells once all tasks are servers lets observe() emit Idle.
+        let mut agy = Tracker::default();
+        assert_eq!(
+            agy.apply_hook("agy:waiting_shells:2", None),
+            Some((AgentKind::Agy, AgentStatus::WaitingShells))
+        );
+        assert_eq!(agy.agy_waiting_shells(), Some(2));
+        agy.clear_agy_waiting_shells();
+        assert_eq!(agy.agy_waiting_shells(), None);
+        assert_eq!(
+            agy.observe(Some((AgentKind::Agy, AgentStatus::Idle))),
+            Some((AgentKind::Agy, AgentStatus::Idle))
+        );
     }
 
     #[test]
@@ -498,6 +557,22 @@ mod tests {
         );
         // StopFailure without error detail still allows a strict screen banner to promote.
         assert_eq!(claude.apply_hook("StopFailure", None), None);
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
+            Some((AgentKind::Claude, AgentStatus::RateLimited))
+        );
+
+        // A stale Working hook whose StopFailure never arrived corrects straight to RateLimited
+        // after HOOK_STALE_CORRECTION instead of flashing Idle.
+        assert_eq!(
+            claude.apply_hook("UserPromptSubmit", None),
+            Some((AgentKind::Claude, AgentStatus::Working))
+        );
+        assert_eq!(
+            claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
+            None
+        );
+        claude.contradicted_since = Some(Instant::now() - HOOK_STALE_CORRECTION);
         assert_eq!(
             claude.observe(Some((AgentKind::Claude, AgentStatus::RateLimited))),
             Some((AgentKind::Claude, AgentStatus::RateLimited))

@@ -3,23 +3,20 @@
 
 use std::{collections::HashSet, fs, path::Path};
 
-/// Shells that Claude Code runs its commands with.
-const SHELLS: &[&str] = &["bash", "zsh", "sh", "dash"];
-
 /// `TCP_LISTEN` as `/proc/net/tcp` spells it.
 const LISTEN: &str = "0A";
 
-/// How many of the shells that the process `agent` started run a server: something in them listens
-/// on a TCP port chosen on purpose, not on one the kernel gave out, as tests tend to do.
+/// How many of the direct children that the process `agent` started run a server: something in
+/// their process tree listens on a TCP port chosen on purpose, not on one the kernel gave out, as
+/// tests tend to do.
+///
+/// Inspecting every direct child (not only `bash`/`sh`) also catches commands whose shell `exec`d
+/// the server directly (for example `bash -c "... && python3 server.py"`).
 pub(super) fn serving(agent: i32) -> usize {
-    let shells: Vec<i32> = children(agent)
-        .into_iter()
-        .filter(|pid| {
-            fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|name| SHELLS.contains(&name.trim()))
-        })
-        .collect();
-    if shells.is_empty() {
+    let mut direct = children(agent);
+    direct.sort_unstable();
+    direct.dedup();
+    if direct.is_empty() {
         return 0;
     }
     let ephemeral = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
@@ -31,9 +28,12 @@ pub(super) fn serving(agent: i32) -> usize {
         .filter_map(|table| fs::read_to_string(table).ok())
         .flat_map(|table| server_sockets(&table, ephemeral))
         .collect();
-    shells
+    if listening.is_empty() {
+        return 0;
+    }
+    direct
         .into_iter()
-        .filter(|&shell| any_in_tree(shell, |pid| holds_socket(pid, &listening)))
+        .filter(|&child| any_in_tree(child, |pid| holds_socket(pid, &listening)))
         .count()
 }
 

@@ -33,7 +33,7 @@ pub use claude::{
     read_settings_effort as read_claude_settings_effort,
 };
 pub use screen::{classify, is_rate_limit_error, screen_status};
-pub use tracker::{Tracker, hook_status};
+pub use tracker::{Tracker, agy_waiting_shells_count, hook_status};
 
 /// Minimum interval between read-only disk metadata polls for the same foreground agent PID.
 const NATIVE_META_POLL: Duration = Duration::from_secs(2);
@@ -71,7 +71,8 @@ pub(crate) fn basename(path: &str) -> &str {
 pub fn observed_status(kind: AgentKind, pid: i32, screen: &[String]) -> AgentStatus {
     match screen::screen_status(kind, screen) {
         AgentStatus::WaitingShells
-            if kind == AgentKind::Claude && !claude_waits_for_shells(pid, screen) =>
+            if matches!(kind, AgentKind::Claude | AgentKind::Agy)
+                && !waits_for_shells(kind, pid, screen) =>
         {
             AgentStatus::Idle
         }
@@ -79,10 +80,18 @@ pub fn observed_status(kind: AgentKind, pid: i32, screen: &[String]) -> AgentSta
     }
 }
 
-/// Whether Claude has commands in the background that will end, and not just servers. Its footer
-/// counts them also while it works.
-pub fn claude_waits_for_shells(pid: i32, screen: &[String]) -> bool {
-    let running = screen::background_shells(screen);
+/// Whether `kind` has commands in the background that will end, and not just servers.
+pub fn waits_for_shells(kind: AgentKind, pid: i32, screen: &[String]) -> bool {
+    let running = match kind {
+        AgentKind::Claude => screen::background_shells(screen),
+        AgentKind::Agy => screen::agy_background_tasks(screen),
+        AgentKind::Opencode => return false,
+    };
+    has_finite_shells(pid, running)
+}
+
+/// Whether at least one of the `running` background tasks under `pid` is not a listening server.
+pub fn has_finite_shells(pid: i32, running: usize) -> bool {
     running > 0 && running > shells::serving(pid)
 }
 

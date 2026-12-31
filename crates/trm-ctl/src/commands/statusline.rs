@@ -59,7 +59,7 @@ fn messages(
         messages.push(ClientMessage::AgentHook {
             session,
             token: token.to_owned(),
-            event: event.to_owned(),
+            event,
             permission_mode: None,
             error,
         });
@@ -96,13 +96,13 @@ fn messages(
 
 /// Derives a lifecycle hook event (and optional error detail) for `agy` from the JSON state
 /// payload piped to `statusLine`.
-fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<String>)> {
+fn parse_agy_hook_event_value(value: &Value) -> Option<(String, Option<String>)> {
     if value
         .get("tool_confirmation_pending")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return Some(("agy:waiting_approval", None));
+        return Some(("agy:waiting_approval".to_owned(), None));
     }
 
     let state = value
@@ -110,10 +110,12 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<Str
         .and_then(Value::as_str)
         .map(str::trim);
     match state {
-        Some("reviewing") => return Some(("agy:waiting_approval", None)),
-        Some("tool_use") => return Some(("agy:tool_use", None)),
-        Some("working" | "thinking") => return Some(("agy:working", None)),
-        Some("rate_limited" | "quota_exceeded") => return Some(("agy:rate_limited", None)),
+        Some("reviewing") => return Some(("agy:waiting_approval".to_owned(), None)),
+        Some("tool_use") => return Some(("agy:tool_use".to_owned(), None)),
+        Some("working" | "thinking") => return Some(("agy:working".to_owned(), None)),
+        Some("rate_limited" | "quota_exceeded") => {
+            return Some(("agy:rate_limited".to_owned(), None));
+        }
         _ => {}
     }
 
@@ -128,30 +130,33 @@ fn parse_agy_hook_event_value(value: &Value) -> Option<(&'static str, Option<Str
             })
         });
     if has_running_subagents {
-        return Some(("agy:waiting_subagents", None));
+        return Some(("agy:waiting_subagents".to_owned(), None));
     }
-    let has_running_tasks = value
+    let running_tasks = value
         .get("task_count")
         .and_then(Value::as_u64)
-        .is_some_and(|n| n > 0);
+        .unwrap_or(0);
     let has_pending_input = value
         .get("pending_input_count")
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0);
     if has_pending_input {
-        return Some(("agy:working", None));
+        return Some(("agy:working".to_owned(), None));
     }
-    if has_running_tasks {
-        return Some(("agy:waiting_shells", None));
+    if running_tasks == 1 {
+        return Some(("agy:waiting_shells".to_owned(), None));
+    }
+    if running_tasks > 1 {
+        return Some((format!("agy:waiting_shells:{running_tasks}"), None));
     }
 
     if agy_active_quota_exhausted(value) {
-        return Some(("agy:rate_limited", None));
+        return Some(("agy:rate_limited".to_owned(), None));
     }
 
     match state {
-        Some("error") => Some(("agy:error", agy_error_detail(value))),
-        Some("idle" | "authenticating" | "initializing") => Some(("agy:idle", None)),
+        Some("error") => Some(("agy:error".to_owned(), agy_error_detail(value))),
+        Some("idle" | "authenticating" | "initializing") => Some(("agy:idle".to_owned(), None)),
         _ => None,
     }
 }
@@ -322,7 +327,7 @@ mod tests {
         parse_status_line_value(&value)
     }
 
-    fn parse_agy_hook_event(input: &str) -> Option<(&'static str, Option<String>)> {
+    fn parse_agy_hook_event(input: &str) -> Option<(String, Option<String>)> {
         let value: Value = serde_json::from_str(input).ok()?;
         parse_agy_hook_event_value(&value)
     }
@@ -432,68 +437,70 @@ mod tests {
 
     #[test]
     fn parses_agy_hook_events_across_states_quota_and_background_tasks() {
-        assert_eq!(
-            parse_agy_hook_event(r#"{"agent_state":"idle"}"#),
-            Some(("agy:idle", None))
-        );
+        let ev = |s: &str| Some((s.to_owned(), None));
+        assert_eq!(parse_agy_hook_event(r#"{"agent_state":"idle"}"#), ev("agy:idle"));
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"working"}"#),
-            Some(("agy:working", None))
+            ev("agy:working")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"thinking"}"#),
-            Some(("agy:working", None))
+            ev("agy:working")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"tool_use"}"#),
-            Some(("agy:tool_use", None))
+            ev("agy:tool_use")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"reviewing"}"#),
-            Some(("agy:waiting_approval", None))
+            ev("agy:waiting_approval")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"tool_use","tool_confirmation_pending":true}"#),
-            Some(("agy:waiting_approval", None))
+            ev("agy:waiting_approval")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"idle","task_count":1}"#),
-            Some(("agy:waiting_shells", None))
+            ev("agy:waiting_shells")
+        );
+        assert_eq!(
+            parse_agy_hook_event(r#"{"agent_state":"idle","task_count":2}"#),
+            ev("agy:waiting_shells:2")
         );
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"running"}]}"#
             ),
-            Some(("agy:waiting_subagents", None))
+            ev("agy:waiting_subagents")
         );
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","subagents":[{"name":"r","role":"r","status":"completed"}]}"#
             ),
-            Some(("agy:idle", None))
+            ev("agy:idle")
         );
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"authenticating"}"#),
-            Some(("agy:idle", None))
+            ev("agy:idle")
         );
         // Active model's exhausted quota bucket reports agy:rate_limited.
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","model":{"display_name":"Gemini Neon (High)"},"quota":{"gemini-5h":{"remaining_fraction":0},"3p-5h":{"remaining_fraction":1}}}"#
             ),
-            Some(("agy:rate_limited", None))
+            ev("agy:rate_limited")
         );
         // Exhausting another model family's bucket does NOT mark Gemini rate-limited.
         assert_eq!(
             parse_agy_hook_event(
                 r#"{"agent_state":"idle","model":{"display_name":"Gemini Neon (High)"},"quota":{"gemini-5h":{"remaining_fraction":0.8},"3p-5h":{"remaining_fraction":0}}}"#
             ),
-            Some(("agy:idle", None))
+            ev("agy:idle")
         );
         // Error state forwards its error detail to the daemon.
         assert_eq!(
             parse_agy_hook_event(r#"{"agent_state":"error","error":"RESOURCE_EXHAUSTED"}"#),
-            Some(("agy:error", Some("RESOURCE_EXHAUSTED".to_owned())))
+            Some(("agy:error".to_owned(), Some("RESOURCE_EXHAUSTED".to_owned())))
         );
         assert_eq!(parse_agy_hook_event(r#"{}"#), None);
     }

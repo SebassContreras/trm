@@ -404,6 +404,140 @@ end(server)
     Ok(())
 }
 
+/// `agy` reports every background task (including dev servers) in `task_count`, and its commands
+/// often `exec` directly into the server binary without keeping a `bash` wrapper alive. Servers
+/// listening on a chosen TCP port must settle to `Idle` both when already bound and when they bind
+/// after the turn ends.
+#[test]
+fn agy_waits_for_its_tasks_but_not_for_servers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    write_executable(
+        &bin_dir.join("agy"),
+        r#"#!/usr/bin/env python3
+import json, os, signal, socket, subprocess, sys, time
+
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+sl_cmd = settings["statusLine"]["command"]
+
+def emit(payload):
+    subprocess.run(sl_cmd, shell=True, input=json.dumps(payload).encode(), check=True)
+
+def pick_port():
+    low = int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0])
+    for port in range(low - 201, low - 400, -1):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError("no free non-ephemeral port")
+
+def wait_listening(port):
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+
+def end(process):
+    os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+# 1. Finite background task -> WaitingShells.
+emit({"agent_state": "working"})
+tests = subprocess.Popen(["sleep", "60"], start_new_session=True)
+time.sleep(0.2)
+emit({"agent_state": "idle", "task_count": 1})
+time.sleep(0.4)
+end(tests)
+
+# 2. Direct child server (no bash wrapper) already listening -> Idle.
+emit({"agent_state": "working"})
+port = pick_port()
+server = subprocess.Popen(
+    [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+wait_listening(port)
+emit({"agent_state": "idle", "task_count": 1})
+time.sleep(0.4)
+
+# 3. Finite task alongside the server (`task_count: 2`) -> WaitingShells.
+emit({"agent_state": "working"})
+tests = subprocess.Popen(["sleep", "60"], start_new_session=True)
+time.sleep(0.2)
+emit({"agent_state": "idle", "task_count": 2})
+time.sleep(0.4)
+end(tests)
+end(server)
+
+# 4. Server binds its port AFTER agy goes idle -> WaitingShells, then Idle once bound.
+emit({"agent_state": "working"})
+port2 = pick_port()
+delayed = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        f"import socket, time; time.sleep(0.6); s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', {port2})); s.listen(1); time.sleep(60)",
+    ],
+    start_new_session=True,
+)
+time.sleep(0.1)
+emit({"agent_state": "idle", "task_count": 1})
+wait_listening(port2)
+time.sleep(0.8)
+end(delayed)
+"#,
+    )?;
+
+    let daemon = Daemon::start(&bin_dir, dir)?;
+    let mut client = daemon.client()?;
+    let root = daemon.dir.path().join("proj");
+    fs::create_dir_all(&root)?;
+    let proj = client.create_project("proj", &root)?;
+    let tab = client.create_tab(proj, "main")?;
+    let pane = match client.call(&ClientMessage::CreatePane {
+        tab,
+        name: None,
+        cols: 100,
+        rows: 30,
+        placement: Placement::ColumnsEqual,
+        command: Some(vec!["agy".to_owned()]),
+        cwd: None,
+    })? {
+        ServerMessage::PaneCreated { pane, .. } => pane,
+        other => return Err(format!("expected PaneCreated, got {other:?}").into()),
+    };
+
+    let mut seen = vec![client.next_agent_status(pane.id)?.1];
+    seen.retain(|status| *status != AgentStatus::Idle);
+    while seen.len() < 9 {
+        seen.push(client.next_agent_status(pane.id)?.1);
+    }
+    client.call(&ClientMessage::KillSession { session: pane.id })?;
+    assert_eq!(
+        seen,
+        [
+            AgentStatus::Working,
+            AgentStatus::WaitingShells,
+            AgentStatus::Working,
+            AgentStatus::Idle,
+            AgentStatus::Working,
+            AgentStatus::WaitingShells,
+            AgentStatus::Working,
+            AgentStatus::WaitingShells,
+            AgentStatus::Idle,
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn trm_hook_exits_zero_silently_when_daemon_is_gone() -> TestResult {
     let dir = tempfile::tempdir()?;
