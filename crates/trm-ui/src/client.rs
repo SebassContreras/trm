@@ -2739,7 +2739,9 @@ impl Shared {
             | ServerMessage::PromptSent { .. }
             | ServerMessage::AgentLaunched { .. }
             | ServerMessage::AgentStopped { .. }
-            | ServerMessage::AgentTranscript { .. } => DirtyFlags::NONE,
+            | ServerMessage::AgentTranscript { .. }
+            | ServerMessage::ApprovalChanged { .. }
+            | ServerMessage::ApprovalResponded { .. } => DirtyFlags::NONE,
         }
     }
 

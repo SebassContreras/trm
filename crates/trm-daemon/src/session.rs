@@ -44,8 +44,8 @@ use rustix::{
 use trm_proto::{
     AgentCronCommand, AgentFeedItem, AgentKind, AgentStatus, CronCommand, CronMode,
     CronPermission, MAX_CRON_COMMAND_LEN, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN,
-    MAX_TERMINAL_DIMENSION, PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId,
-    ProtocolError, ServerMessage, SessionId, TabId, TabInfo, UsageGroup,
+    MAX_TERMINAL_DIMENSION, PaneGitInfo, PaneInfo, PendingApproval, Placement, ProcessInfo,
+    ProcessState, ProjectId, ProtocolError, ServerMessage, SessionId, TabId, TabInfo, UsageGroup,
     agent::normalize_effort,
 };
 
@@ -232,6 +232,18 @@ impl EventListener for PtyReplies {
     }
 }
 
+/// Maximum grace period to suppress an identical fingerprint while Claude redraws after remote
+/// approval, so an identical re-prompt shortly afterward is never permanently hidden.
+const APPROVAL_REDRAW_GRACE: Duration = Duration::from_secs(3);
+
+/// Tracked live approval dialog state for one running session.
+#[derive(Default)]
+struct ApprovalState {
+    active: Option<PendingApproval>,
+    /// Fingerprint + timestamp already answered remotely while the TUI redraws to clear the dialog.
+    answered: Option<(String, Instant)>,
+}
+
 pub struct Session {
     id: SessionId,
     /// Initial working directory used when this pane's shell was spawned.
@@ -254,6 +266,11 @@ pub struct Session {
     agent_feed: Arc<AgentFeedHub>,
     /// The agent (`claude`, `agy`, `opencode`) running in the foreground of this pane, if any.
     agent: Mutex<Tracker>,
+    /// Structured pending Claude permission/question dialog parsed from the live VT screen.
+    pending_approval: Mutex<ApprovalState>,
+    /// Serializes approval state transitions with their `ApprovalChanged` broadcasts so an older
+    /// clear event can never overtake a newer pending dialog broadcast.
+    approval_tx_lock: Mutex<()>,
     /// Latest status-line telemetry reported by `trm statusline` or parsed passively from screen.
     status_line: Mutex<Option<trm_proto::AgentStatusLine>>,
     /// True once `trm statusline` has pushed structured JSON for this session.
@@ -364,6 +381,119 @@ impl Session {
 
         let payload = agents::prompt::format_prompt(text, bracketed_paste)?;
         self.write_input(&payload)
+    }
+
+    /// Answers an active Claude permission or `AskUserQuestion` dialog after atomically verifying
+    /// that Claude is still the live foreground process and the VT screen still matches
+    /// `fingerprint` (first-responder-wins).
+    pub fn respond_approval(
+        &self,
+        fingerprint: &str,
+        option_index: u8,
+        text: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        match self.foreground_agent().map(|(k, _, _)| k) {
+            Some(AgentKind::Claude) => {}
+            Some(_) => return Err(ProtocolError::ApprovalUnsupported { session: self.id }),
+            None => {
+                // If Claude just exited or yielded the foreground pgrp before the next poll,
+                // never inject keystrokes into a shell or child process.
+                let was_claude = lock(&self.agent)
+                    .current()
+                    .is_some_and(|(k, _)| k == AgentKind::Claude);
+                return Err(if was_claude {
+                    ProtocolError::ApprovalStale { session: self.id }
+                } else {
+                    ProtocolError::ApprovalUnsupported { session: self.id }
+                });
+            }
+        }
+
+        // Lock order: `approval_tx_lock` -> `pending_approval` -> `emulator` (briefly) / broadcast.
+        let _tx_guard = lock(&self.approval_tx_lock);
+        let mut state = lock(&self.pending_approval);
+        let (lines, bracketed_paste) = {
+            let emulator = lock(&self.emulator);
+            (
+                Self::screen_lines_from_term(&emulator.term),
+                emulator.term.mode().contains(TermMode::BRACKETED_PASTE),
+            )
+        };
+        let Some(live) = agents::approval::parse_claude_approval(self.id, &lines) else {
+            state.answered = None;
+            let cleared = state.active.take().is_some();
+            drop(state);
+            if cleared {
+                self.broadcast_agent_event(&ServerMessage::ApprovalChanged {
+                    session: self.id,
+                    approval: None,
+                });
+            }
+            return Err(ProtocolError::ApprovalStale { session: self.id });
+        };
+        let already_answered = state
+            .answered
+            .as_ref()
+            .is_some_and(|(fp, at)| fp == fingerprint && at.elapsed() < APPROVAL_REDRAW_GRACE);
+        if live.approval.fingerprint != fingerprint || already_answered {
+            return Err(ProtocolError::ApprovalStale { session: self.id });
+        }
+
+        let payload =
+            agents::approval::build_response_bytes(&live, option_index, text, bracketed_paste)?;
+        let prev_active = state.active.take();
+        let prev_answered = state.answered.replace((fingerprint.to_owned(), Instant::now()));
+        drop(state);
+
+        if let Err(err) = self.write_input(&payload) {
+            let mut rollback = lock(&self.pending_approval);
+            rollback.answered = prev_answered;
+            rollback.active = prev_active;
+            return Err(err);
+        }
+
+        if prev_active.is_some() {
+            self.broadcast_agent_event(&ServerMessage::ApprovalChanged {
+                session: self.id,
+                approval: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates cached pending approval state from the live screen (Claude only) and broadcasts
+    /// `ApprovalChanged` whenever it appears, changes, or clears.
+    fn sync_pending_approval(&self, kind: Option<AgentKind>, screen: &[String]) {
+        let parsed = match kind {
+            Some(AgentKind::Claude) => {
+                agents::approval::parse_claude_approval(self.id, screen).map(|p| p.approval)
+            }
+            _ => None,
+        };
+        let _tx_guard = lock(&self.approval_tx_lock);
+        let update = {
+            let mut state = lock(&self.pending_approval);
+            let still_suppressed = state.answered.as_ref().is_some_and(|(fp, at)| {
+                parsed.as_ref().map(|a| a.fingerprint.as_str()) == Some(fp.as_str())
+                    && at.elapsed() < APPROVAL_REDRAW_GRACE
+            });
+            if !still_suppressed {
+                state.answered = None;
+            }
+            let visible = if still_suppressed { None } else { parsed };
+            if state.active != visible {
+                state.active = visible.clone();
+                Some(visible)
+            } else {
+                None
+            }
+        };
+        if let Some(approval) = update {
+            self.broadcast_agent_event(&ServerMessage::ApprovalChanged {
+                session: self.id,
+                approval,
+            });
+        }
     }
 
     /// Sends `SIGINT` to the pane's foreground process group (falling back to Ctrl+C on the PTY).
@@ -588,11 +718,13 @@ impl Session {
             self.broadcast_agent_event(&message);
         }
         let Some((kind, pid, cmdline)) = fg else {
+            self.sync_pending_approval(None, &screen);
             *lock(&self.status_line) = None;
             *lock(&self.status_line_from_hook) = false;
             lock(&self.status_line_cache).reset();
             return;
         };
+        self.sync_pending_approval(Some(kind), &screen);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if *lock(&self.status_line_from_hook) {
             // Claude's status line has no mode; its footer shows each change at once.
@@ -996,11 +1128,13 @@ impl Sessions {
             .filter_map(|session| {
                 let (agent, status) = lock(&session.agent).current()?;
                 let status_line = lock(&session.status_line).clone();
+                let pending_approval = lock(&session.pending_approval).active.clone();
                 Some(AgentFeedItem {
                     session: session.id(),
                     agent,
                     status,
                     status_line,
+                    pending_approval,
                 })
             })
             .collect();
@@ -1941,6 +2075,8 @@ impl Sessions {
                 seq: 0,
             }),
             agent: Mutex::new(Tracker::default()),
+            pending_approval: Mutex::new(ApprovalState::default()),
+            approval_tx_lock: Mutex::new(()),
             status_line: Mutex::new(None),
             status_line_from_hook: Mutex::new(false),
             status_line_cache: Mutex::new(agents::NativeMetaCache::default()),

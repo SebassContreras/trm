@@ -64,6 +64,15 @@ export function App() {
     ? workspace.projects.find((p) => p.id === activeTabInfo.project)
     : undefined;
 
+  const waitingPanes = workspace.daemon_connected
+    ? workspace.panes.filter(
+        (p) =>
+          p.running &&
+          (p.pending_approval !== null || p.agent_status === "waiting-approval")
+      )
+    : [];
+  const badgeCount = workspace.alerts.length + waitingPanes.length;
+
   const healthy = streamConnected && workspace.daemon_connected;
   const statusLabel = !streamConnected
     ? "Reconnecting"
@@ -102,6 +111,36 @@ export function App() {
           }}
         />
 
+        {waitingPanes.length > 0 && (
+          <section class="waiting-strip" aria-label="Agents waiting for input">
+            {waitingPanes.map((wp) => {
+              const actionable = wp.pending_approval !== null;
+              return (
+                <button
+                  key={wp.id}
+                  type="button"
+                  class={`waiting-item ${actionable ? "waiting-actionable" : ""}`}
+                  onClick={() => openPane(wp.id)}
+                >
+                  <div class="waiting-item-main">
+                    <span class="waiting-item-title">
+                      {actionable
+                        ? `${wp.name}: ${wp.pending_approval?.title}`
+                        : `${wp.name} (${wp.agent || "agent"}) waiting on PC`}
+                    </span>
+                    <span class="waiting-item-sub">
+                      {actionable ? "Tap to respond" : "Respond from desktop terminal"}
+                    </span>
+                  </div>
+                  <span class="badge badge-waiting-approval">
+                    {actionable ? "Approve" : "PC only"}
+                  </span>
+                </button>
+              );
+            })}
+          </section>
+        )}
+
         {launcherProjectId !== null ? (
           <AgentLauncher
             projects={workspace.projects}
@@ -125,6 +164,7 @@ export function App() {
             <ChatView
               key={activePane.id}
               pane={activePane}
+              daemonConnected={workspace.daemon_connected}
               projectName={activeProjectInfo?.name || "workspace"}
               tabTitle={activeTabInfo?.title || "tab"}
               onBack={() => setTab("agents")}
@@ -162,9 +202,7 @@ export function App() {
             }}
           >
             <span>Agents</span>
-            {workspace.alerts.length > 0 && (
-              <span class="nav-badge">{workspace.alerts.length}</span>
-            )}
+            {badgeCount > 0 && <span class="nav-badge">{badgeCount}</span>}
           </button>
           <button
             type="button"

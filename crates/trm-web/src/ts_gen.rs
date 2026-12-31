@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 
 use crate::api::{
-    ALL_AGENT_KINDS, ALL_AGENT_STATUSES, ALL_CHAT_ROLES, ALL_PERMISSIONS, agent_kind_str,
-    agent_status_str, chat_role_str, permission_str,
+    ALL_AGENT_KINDS, ALL_AGENT_STATUSES, ALL_APPROVAL_KINDS, ALL_CHAT_ROLES, ALL_PERMISSIONS,
+    agent_kind_str, agent_status_str, approval_kind_str, chat_role_str, permission_str,
 };
 
 /// Renders the full TypeScript declaration file consumed by the Preact PWA.
@@ -36,6 +36,16 @@ pub fn render_typescript() -> String {
         .map(|r| format!("{:?}", chat_role_str(*r)))
         .collect();
     let _ = writeln!(out, "export type ChatRole = {};", roles.join(" | "));
+
+    let approval_kinds: Vec<String> = ALL_APPROVAL_KINDS
+        .iter()
+        .map(|k| format!("{:?}", approval_kind_str(*k)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type ApprovalKind = {};",
+        approval_kinds.join(" | ")
+    );
 
     let permissions: Vec<String> = ALL_PERMISSIONS
         .iter()
@@ -67,6 +77,29 @@ export interface StatusLineDto {
   cycle_mode: string | null;
 }
 
+export interface ApprovalOptionDto {
+  index: number;
+  label: string;
+  description: string | null;
+  accepts_text: boolean;
+}
+
+export interface PendingApprovalDto {
+  session: number;
+  agent: AgentKind;
+  kind: ApprovalKind;
+  fingerprint: string;
+  title: string;
+  body: string | null;
+  options: ApprovalOptionDto[];
+}
+
+export interface RespondApprovalRequest {
+  fingerprint: string;
+  option_index: number;
+  text?: string | null;
+}
+
 export interface PaneDto {
   id: number;
   tab: number;
@@ -76,6 +109,7 @@ export interface PaneDto {
   agent_status: AgentStatus | null;
   status_line: StatusLineDto | null;
   foreground_cmd: string | null;
+  pending_approval: PendingApprovalDto | null;
 }
 
 export interface DoneAlertDto {
@@ -102,6 +136,7 @@ export type SseEvent =
   | ({ type: "snapshot" } & WorkspaceSnapshot)
   | { type: "agent_status"; session: number; agent: AgentKind; status: AgentStatus }
   | { type: "status_line"; session: number; status_line: StatusLineDto }
+  | { type: "approval_changed"; session: number; approval: PendingApprovalDto | null }
   | ({ type: "done_alert" } & DoneAlertDto)
   | { type: "alert_acked"; id: number | null }
   | { type: "daemon_status"; connected: boolean; error: string | null };
@@ -160,7 +195,14 @@ export interface AgentModelDto {
 
 export interface ApiErrorBody {
   error: string;
-  code?: "draft_detected" | "prompt_dialog_open" | "session_closed" | "input_blocked" | string;
+  code?:
+    | "draft_detected"
+    | "prompt_dialog_open"
+    | "session_closed"
+    | "input_blocked"
+    | "approval_stale"
+    | "approval_unsupported"
+    | string;
   preview?: string;
 }
 "#,

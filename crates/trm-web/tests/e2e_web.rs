@@ -1250,3 +1250,199 @@ async fn prompt_send_guards_draft_and_dialog_and_stop_interrupts_or_kills() -> T
     hub.shutdown();
     Ok(())
 }
+
+/// Renders one Claude permission dialog, records the byte received, and clears to idle.
+const WEB_APPROVAL_CLAUDE_SCRIPT: &str = r#"#!/bin/sh
+stty -echo -icanon -icrnl
+rule='────────────────────────────────────────'
+printf '\033[2J\033[H%s\r\n Bash command\r\n   git status\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n' "$rule"
+python3 -c '
+import os
+open(os.environ["HOME"] + "/web-approval.txt", "wb").write(os.read(0, 1))
+'
+printf '\033[2J\033[H● Done.\r\n%s\r\n❯\r\n%s\r\n' "$rule" "$rule"
+sleep 30
+"#;
+
+/// Renders a permission-like dialog under `agy`; must never expose `pending_approval`.
+const WEB_APPROVAL_AGY_SCRIPT: &str = r#"#!/bin/sh
+stty -echo -icanon -icrnl
+printf '\033[2J\033[HDo you want to proceed?\r\n> 1. Yes\r\n  2. No\r\n'
+sleep 30
+"#;
+
+#[tokio::test]
+async fn approval_sse_and_rest_endpoint_support_claude_reject_stale_and_block_agy() -> TestResult {
+    let daemon = DaemonGuard::start_with_scripts(
+        WEB_APPROVAL_CLAUDE_SCRIPT,
+        WEB_APPROVAL_AGY_SCRIPT,
+    )?;
+    let project = match daemon_rpc(
+        &daemon.socket,
+        &ClientMessage::CreateProject {
+            name: "approvals".to_owned(),
+            root: daemon.dir.path().to_string_lossy().into_owned(),
+        },
+    )? {
+        ServerMessage::ProjectCreated { project } => project.id,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    let hub = DaemonHub::start(daemon.socket.clone());
+    let app = build_router(hub.clone(), security()?);
+
+    // Open SSE stream before launching agents.
+    let sse_res = app.clone().oneshot(get_authed("/api/events")?).await?;
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let mut sse = SseReader::new(sse_res.into_body());
+    sse.wait_for(|ev| matches!(ev, SseEvent::Snapshot(s) if s.daemon_connected))
+        .await?;
+
+    // Launch both Claude and agy in the project.
+    let claude_pane: LaunchAgentResponse = read_json(
+        app.clone()
+            .oneshot(post_json(
+                "/api/agents/launch",
+                format!(
+                    r#"{{"project":{},"agent":"claude","name":"c-appr"}}"#,
+                    project.0
+                ),
+            )?)
+            .await?,
+    )
+    .await?;
+    let agy_pane: LaunchAgentResponse = read_json(
+        app.clone()
+            .oneshot(post_json(
+                "/api/agents/launch",
+                format!(r#"{{"project":{},"agent":"agy","name":"a-wait"}}"#, project.0),
+            )?)
+            .await?,
+    )
+    .await?;
+
+    // 1. SSE delivers structured `approval_changed` for Claude.
+    let approval = match sse
+        .wait_for(|ev| {
+            matches!(
+                ev,
+                SseEvent::ApprovalChanged { session, approval: Some(_) }
+                    if *session == claude_pane.pane.id
+            )
+        })
+        .await?
+    {
+        SseEvent::ApprovalChanged {
+            approval: Some(a), ..
+        } => a,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+    assert_eq!(approval.kind, "permission");
+    assert_eq!(approval.options.len(), 2);
+
+    // Missing Origin is rejected with 403.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/panes/{}/approval", claude_pane.pane.id))
+                .header(header::HOST, "trm.ts.net")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(TAILSCALE_USER_LOGIN, OWNER)
+                .body(Body::from(format!(
+                    r#"{{"fingerprint":"{}","option_index":0}}"#,
+                    approval.fingerprint
+                )))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Empty fingerprint and oversized answer text fail cleanly with 400 before RPC.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/panes/{}/approval", claude_pane.pane.id),
+            r#"{"fingerprint":"","option_index":0}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let big_answer = "x".repeat(5000);
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/panes/{}/approval", claude_pane.pane.id),
+            format!(
+                r#"{{"fingerprint":"{}","option_index":0,"text":"{big_answer}"}}"#,
+                approval.fingerprint
+            ),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Valid Origin approves Claude -> 204 No Content and delivers "1" to PTY.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/panes/{}/approval", claude_pane.pane.id),
+            format!(
+                r#"{{"fingerprint":"{}","option_index":0}}"#,
+                approval.fingerprint
+            ),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        wait_for_file(&daemon.dir.path().join("web-approval.txt")).await?,
+        "1"
+    );
+
+    // Duplicate/stale request returns 409 with code `approval_stale`.
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/panes/{}/approval", claude_pane.pane.id),
+            format!(
+                r#"{{"fingerprint":"{}","option_index":0}}"#,
+                approval.fingerprint
+            ),
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let err: ApiErrorBody = read_json(res).await?;
+    assert_eq!(err.code.as_deref(), Some("approval_stale"));
+
+    // 2. Wait for agy to reach `waiting-approval`: workspace MUST have `pending_approval: None`
+    //    and POST /approval MUST fail with 409 `approval_unsupported`.
+    sse.wait_for(|ev| {
+        matches!(
+            ev,
+            SseEvent::AgentStatus { session, agent, status }
+                if *session == agy_pane.pane.id && agent == "agy" && status == "waiting-approval"
+        )
+    })
+    .await?;
+    let ws_res = app.clone().oneshot(get_authed("/api/workspace")?).await?;
+    let ws: WorkspaceSnapshot = read_json(ws_res).await?;
+    let agy_dto = ws
+        .panes
+        .iter()
+        .find(|p| p.id == agy_pane.pane.id)
+        .ok_or("agy pane missing from workspace")?;
+    assert!(agy_dto.pending_approval.is_none());
+
+    let res = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/panes/{}/approval", agy_pane.pane.id),
+            r#"{"fingerprint":"0000000000000000","option_index":0}"#,
+        )?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let err: ApiErrorBody = read_json(res).await?;
+    assert_eq!(err.code.as_deref(), Some("approval_unsupported"));
+
+    hub.shutdown();
+    Ok(())
+}

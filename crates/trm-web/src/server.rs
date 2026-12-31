@@ -33,8 +33,9 @@ use trm_proto::{
 use crate::{
     api::{
         AckAlertRequest, AgentModelDto, ApiErrorBody, ChatEntryDto, LaunchAgentRequest,
-        LaunchAgentResponse, PaneChatDto, PaneDto, SendPromptRequest, SseEvent, StopAgentRequest,
-        TabDto, WorkspaceSnapshot, agent_kind_str, parse_launch_agent, parse_permission,
+        LaunchAgentResponse, PaneChatDto, PaneDto, RespondApprovalRequest, SendPromptRequest,
+        SseEvent, StopAgentRequest, TabDto, WorkspaceSnapshot, agent_kind_str, parse_launch_agent,
+        parse_permission,
     },
     assets,
     daemon::{BridgeError, DaemonHub},
@@ -67,6 +68,7 @@ pub fn build_router(hub: DaemonHub, security: SecurityConfig) -> Router {
         .route("/api/alerts/ack", post(ack_alert))
         .route("/api/panes/{id}/chat", get(get_pane_chat))
         .route("/api/panes/{id}/prompt", post(send_pane_prompt))
+        .route("/api/panes/{id}/approval", post(respond_pane_approval))
         .route("/api/panes/{id}/stop", post(stop_pane_agent))
         .route("/api/agents/launch", post(launch_agent))
         .route("/api/agents/{kind}/models", get(list_agent_models))
@@ -167,6 +169,45 @@ async fn send_pane_prompt(
     }
 }
 
+async fn respond_pane_approval(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<u64>,
+    Json(body): Json<RespondApprovalRequest>,
+) -> Response {
+    if body.fingerprint.trim().is_empty() || body.fingerprint.len() > 64 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple("invalid approval fingerprint")),
+        )
+            .into_response();
+    }
+    if body.text.as_deref().is_some_and(|t| t.len() > 4096) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::simple("answer text exceeds maximum allowed size")),
+        )
+            .into_response();
+    }
+    match state
+        .hub
+        .rpc(&ClientMessage::RespondApproval {
+            session: SessionId(id),
+            fingerprint: body.fingerprint,
+            option_index: body.option_index,
+            text: body.text,
+        })
+        .await
+    {
+        Ok(ServerMessage::ApprovalResponded { .. }) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiErrorBody::simple("unexpected reply from daemon")),
+        )
+            .into_response(),
+        Err(err) => map_bridge_error(err),
+    }
+}
+
 async fn stop_pane_agent(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<u64>,
@@ -232,7 +273,7 @@ async fn launch_agent(
             (
                 StatusCode::CREATED,
                 Json(LaunchAgentResponse {
-                    pane: PaneDto::from_info(&pane, None, None, None),
+                    pane: PaneDto::from_info(&pane, None, None, None, None),
                     tab: TabDto::from(&tab),
                 }),
             )
@@ -314,6 +355,24 @@ fn map_bridge_error(err: BridgeError) -> Response {
             Json(ApiErrorBody {
                 error: "the pane is currently not reading input; retry shortly".to_owned(),
                 code: Some("input_blocked".to_owned()),
+                preview: None,
+            }),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::ApprovalStale { .. }) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody {
+                error: "this request was already answered or changed on the terminal".to_owned(),
+                code: Some("approval_stale".to_owned()),
+                preview: None,
+            }),
+        )
+            .into_response(),
+        BridgeError::Protocol(ProtocolError::ApprovalUnsupported { .. }) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody {
+                error: "remote approvals are only supported for Claude dialogs".to_owned(),
+                code: Some("approval_unsupported".to_owned()),
                 preview: None,
             }),
         )

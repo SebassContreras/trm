@@ -6,8 +6,9 @@ use std::{error::Error, fs, path::PathBuf};
 
 use trm_web::{
     api::{
-        AgentModelDto, ApiErrorBody, ChatEntryDto, DoneAlertDto, LaunchAgentResponse, PaneChatDto,
-        PaneDto, ProjectDto, SseEvent, StatusLineDto, TabDto, WorkspaceSnapshot,
+        AgentModelDto, ApiErrorBody, ApprovalOptionDto, ChatEntryDto, DoneAlertDto,
+        LaunchAgentResponse, PaneChatDto, PaneDto, PendingApprovalDto, ProjectDto, SseEvent,
+        StatusLineDto, TabDto, WorkspaceSnapshot,
     },
     ts_gen::render_typescript,
 };
@@ -71,6 +72,20 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
                 cycle_mode: Some("auto".to_owned()),
             }),
             foreground_cmd: Some("claude".to_owned()),
+            pending_approval: Some(PendingApprovalDto {
+                session: 1,
+                agent: "claude".to_owned(),
+                kind: "permission".to_owned(),
+                fingerprint: "0123456789abcdef".to_owned(),
+                title: "Do you want to proceed?".to_owned(),
+                body: Some("cargo test".to_owned()),
+                options: vec![ApprovalOptionDto {
+                    index: 0,
+                    label: "Yes".to_owned(),
+                    description: None,
+                    accepts_text: false,
+                }],
+            }),
         }],
         alerts: vec![DoneAlertDto {
             id: 1,
@@ -129,6 +144,10 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
                 effort: None,
                 cycle_mode: None,
             },
+        })?,
+        serde_json::to_value(SseEvent::ApprovalChanged {
+            session: 1,
+            approval: None,
         })?,
         serde_json::to_value(SseEvent::AlertAcked { id: None })?,
         serde_json::to_value(SseEvent::DaemonStatus {

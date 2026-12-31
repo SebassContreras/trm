@@ -926,3 +926,176 @@ body {
   display: flex;
   gap: 10px;
 }
+
+/* MOB-S4: Claude approval card & top-level waiting strip */
+.waiting-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.waiting-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--approval);
+  background: var(--approval-bg);
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.waiting-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.waiting-item-title {
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-item-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 2px solid var(--approval);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.approval-kicker {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--approval);
+}
+
+.approval-hint {
+  color: var(--text-muted);
+}
+
+.approval-title {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.approval-body {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+
+.approval-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.approval-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.approval-opt:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.approval-opt:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.approval-opt-allow {
+  border-color: var(--success);
+  background: var(--success-bg);
+}
+
+.approval-opt-deny {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.approval-opt-label {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.approval-opt-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.approval-writein {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.approval-writein-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.approval-writein-label input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}

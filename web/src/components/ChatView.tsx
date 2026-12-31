@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { ApiError, fetchPaneChat, sendPanePrompt, stopPaneAgent } from "../lib/api";
 import { renderSafeMarkdown } from "../lib/markdown";
 import type { ChatEntryDto, PaneChatDto, PaneDto } from "../types/generated";
+import { ApprovalCard } from "./ApprovalCard";
 
 interface Props {
   pane: PaneDto;
+  daemonConnected: boolean;
   projectName: string;
   tabTitle: string;
   onBack: () => void;
@@ -39,7 +41,13 @@ function ChatBubble({ entry }: { entry: ChatEntryDto }) {
   );
 }
 
-export function ChatView({ pane, projectName, tabTitle, onBack }: Props) {
+export function ChatView({
+  pane,
+  daemonConnected,
+  projectName,
+  tabTitle,
+  onBack,
+}: Props) {
   const [chat, setChat] = useState<PaneChatDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -148,6 +156,8 @@ export function ChatView({ pane, projectName, tabTitle, onBack }: Props) {
 
   const isSupportedAgent =
     pane.running && (pane.agent === "claude" || pane.agent === "agy");
+  const dialogBlocksComposer =
+    pane.pending_approval !== null || pane.agent_status === "waiting-approval";
 
   const submitPrompt = async (textToSend: string, force: boolean) => {
     if (sendingRef.current) {
@@ -306,11 +316,21 @@ export function ChatView({ pane, projectName, tabTitle, onBack }: Props) {
         </div>
       )}
 
-      {pane.agent_status === "waiting-approval" && (
+      {pane.running && daemonConnected && pane.pending_approval ? (
+        <ApprovalCard
+          key={pane.pending_approval.fingerprint}
+          approval={pane.pending_approval}
+          onResponded={() => {
+            void load();
+          }}
+        />
+      ) : pane.running && pane.agent_status === "waiting-approval" ? (
         <div class="notice-banner notice-warn">
-          This agent is waiting for an approval or interactive answer on the terminal.
+          {pane.agent === "agy"
+            ? "agy is waiting on the desktop terminal. Remote approvals are not supported for agy — respond from your PC."
+            : "This agent is waiting for an interactive answer on the desktop terminal — open trm on your PC to respond."}
         </div>
-      )}
+      ) : null}
 
       {pane.agent_status === "rate-limited" && (
         <div class="notice-banner notice-danger">
@@ -380,7 +400,7 @@ export function ChatView({ pane, projectName, tabTitle, onBack }: Props) {
         <div ref={bottomRef} />
       </div>
 
-      {isSupportedAgent && (
+      {isSupportedAgent && !dialogBlocksComposer && (
         <div class="composer-wrap">
           {draftWarning && (
             <div class="confirm-card" role="alert">

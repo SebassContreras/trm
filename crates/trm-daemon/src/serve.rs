@@ -904,6 +904,20 @@ fn serve_requests(
                     },
                 )?;
             }
+            ClientMessage::RespondApproval {
+                session,
+                fingerprint,
+                option_index,
+                text,
+            } => {
+                let res = sessions
+                    .get_running_or_closed(session)
+                    .and_then(|found| {
+                        found.respond_approval(&fingerprint, option_index, text.as_deref())
+                    })
+                    .map(|()| ServerMessage::ApprovalResponded { session });
+                reply(queue, res)?;
+            }
             ClientMessage::BrowseDirs { path } => {
                 let answer = files::browse_dirs(path.as_deref()).map(|(path, parent, entries)| {
                     ServerMessage::DirsListed {

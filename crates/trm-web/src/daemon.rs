@@ -25,12 +25,12 @@ use tokio::{
 };
 use trm_proto::{
     AgentKind, AgentStatus, AgentStatusLine, ClientMessage, MAX_FRAME_LEN, PROTOCOL_VERSION,
-    PaneInfo, ProjectInfo, ProtocolError, ServerMessage, SessionId, TabInfo,
+    PaneInfo, PendingApproval, ProjectInfo, ProtocolError, ServerMessage, SessionId, TabInfo,
 };
 
 use crate::api::{
-    DoneAlertDto, PaneDto, ProjectDto, SseEvent, StatusLineDto, TabDto, WorkspaceSnapshot,
-    agent_kind_str, agent_status_str, is_done_transition,
+    DoneAlertDto, PaneDto, PendingApprovalDto, ProjectDto, SseEvent, StatusLineDto, TabDto,
+    WorkspaceSnapshot, agent_kind_str, agent_status_str, is_done_transition,
 };
 
 const BROADCAST_CAPACITY: usize = 256;
@@ -68,6 +68,7 @@ struct HubState {
     agents: HashMap<SessionId, (AgentKind, AgentStatus)>,
     status_lines: HashMap<SessionId, AgentStatusLine>,
     foreground_cmds: HashMap<SessionId, String>,
+    approvals: HashMap<SessionId, PendingApproval>,
     alerts: Vec<DoneAlertDto>,
 }
 
@@ -82,7 +83,8 @@ impl HubState {
                 let agent = self.agents.get(&p.id).copied();
                 let sl = self.status_lines.get(&p.id);
                 let cmd = self.foreground_cmds.get(&p.id).cloned();
-                PaneDto::from_info(p, agent, sl, cmd)
+                let approval = self.approvals.get(&p.id);
+                PaneDto::from_info(p, agent, sl, cmd, approval)
             })
             .collect();
         WorkspaceSnapshot {
@@ -278,6 +280,7 @@ impl DaemonHub {
         state.agents.clear();
         state.status_lines.clear();
         state.foreground_cmds.clear();
+        state.approvals.clear();
         if was_connected || !same_err {
             let _ = self.tx.send(SseEvent::DaemonStatus {
                 connected: false,
@@ -431,10 +434,14 @@ impl DaemonHub {
                 state.daemon_error = None;
                 state.agents.clear();
                 state.status_lines.clear();
+                state.approvals.clear();
                 for item in states {
                     state.agents.insert(item.session, (item.agent, item.status));
                     if let Some(sl) = item.status_line {
                         state.status_lines.insert(item.session, sl);
+                    }
+                    if let Some(approval) = item.pending_approval {
+                        state.approvals.insert(item.session, approval);
                     }
                 }
                 *initial_synced = true;
@@ -457,8 +464,12 @@ impl DaemonHub {
                 if status == AgentStatus::Done {
                     state.agents.remove(&session);
                     state.status_lines.remove(&session);
+                    state.approvals.remove(&session);
                 } else {
                     state.agents.insert(session, (agent, status));
+                    if agent != AgentKind::Claude {
+                        state.approvals.remove(&session);
+                    }
                 }
                 let alert = if is_done_transition(prev, status) {
                     let (project, tab, pane) = state.locate_names(session);
@@ -502,11 +513,29 @@ impl DaemonHub {
                 });
                 false
             }
+            ServerMessage::ApprovalChanged { session, approval } => {
+                let dto = approval.as_ref().map(PendingApprovalDto::from);
+                let mut state = self.write_state();
+                match approval {
+                    Some(pending) => {
+                        state.approvals.insert(session, pending);
+                    }
+                    None => {
+                        state.approvals.remove(&session);
+                    }
+                }
+                let _ = self.tx.send(SseEvent::ApprovalChanged {
+                    session: session.0,
+                    approval: dto,
+                });
+                false
+            }
             ServerMessage::SessionExited { session, .. } => {
                 let mut state = self.write_state();
                 state.agents.remove(&session);
                 state.status_lines.remove(&session);
                 state.foreground_cmds.remove(&session);
+                state.approvals.remove(&session);
                 true
             }
             ServerMessage::Error(err) => {

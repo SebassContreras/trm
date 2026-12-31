@@ -8,6 +8,7 @@
 //!   (`launch`), shared by `trm open`, persistent-pane crons, and session restarts.
 
 pub mod agy;
+pub mod approval;
 pub mod claude;
 pub mod launch;
 pub mod opencode;
@@ -82,6 +83,13 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+pub(super) fn is_horizontal_rule(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("────────")
+        || trimmed.starts_with("━━━━━━━━")
+        || (trimmed.chars().count() >= 8 && trimmed.chars().all(|c| matches!(c, '─' | '━')))
 }
 
 /// The state of the agent `kind` with process `pid` from its screen and the shells it runs.

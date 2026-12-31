@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 31;
+pub const PROTOCOL_VERSION: u16 = 32;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1366,6 +1366,15 @@ pub enum ClientMessage {
         session: SessionId,
         max_items: u32,
     },
+    /// Answers an active Claude permission or `AskUserQuestion` dialog after verifying the
+    /// live screen still matches `fingerprint` (first-responder-wins; stale/duplicate taps fail
+    /// with `ProtocolError::ApprovalStale`).
+    RespondApproval {
+        session: SessionId,
+        fingerprint: String,
+        option_index: u8,
+        text: Option<String>,
+    },
 }
 
 /// Live git and worktree state of a pane's working directory, computed directly by `trm-daemon`
@@ -1432,6 +1441,37 @@ pub struct AgentStatusLine {
     pub cycle_mode: Option<String>,
 }
 
+/// Kind of interactive dialog currently awaiting the owner's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalKind {
+    Permission,
+    Question,
+}
+
+/// One selectable option rendered inside a Claude permission or `AskUserQuestion` dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOption {
+    /// Zero-based option index passed back in `ClientMessage::RespondApproval`.
+    pub index: u8,
+    pub label: String,
+    pub description: Option<String>,
+    /// True when selecting this option accepts a custom free-text response (e.g. "Type something.").
+    pub accepts_text: bool,
+}
+
+/// Structured pending permission or question dialog parsed from a live Claude VT screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    pub kind: ApprovalKind,
+    /// Deterministic hash of the active dialog text and options used to reject stale answers.
+    pub fingerprint: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub options: Vec<ApprovalOption>,
+}
+
 /// Snapshot entry of one currently running agent in `ServerMessage::AgentFeedSubscribed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFeedItem {
@@ -1439,6 +1479,7 @@ pub struct AgentFeedItem {
     pub agent: AgentKind,
     pub status: AgentStatus,
     pub status_line: Option<AgentStatusLine>,
+    pub pending_approval: Option<PendingApproval>,
 }
 
 /// Speaker / entry kind in a parsed agent conversation transcript.
@@ -1892,6 +1933,16 @@ pub enum ServerMessage {
         truncated: bool,
         fallback_screen: Option<Vec<String>>,
     },
+    /// Broadcast to agent-feed subscribers whenever a pane's structured pending approval dialog
+    /// appears, changes, or clears.
+    ApprovalChanged {
+        session: SessionId,
+        approval: Option<PendingApproval>,
+    },
+    /// Answer to `RespondApproval`.
+    ApprovalResponded {
+        session: SessionId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1974,6 +2025,10 @@ pub enum ProtocolError {
     PromptDialogOpen { session: SessionId },
     #[error("session {session:?} has an unsent draft in its input box: {preview:?}")]
     DraftDetected { session: SessionId, preview: String },
+    #[error("the pending approval in session {session:?} has already been answered or changed")]
+    ApprovalStale { session: SessionId },
+    #[error("remote approvals are not supported for the agent running in session {session:?}")]
+    ApprovalUnsupported { session: SessionId },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2677,6 +2732,12 @@ mod tests {
                 session,
                 max_items: 100,
             },
+            ClientMessage::RespondApproval {
+                session,
+                fingerprint: "0123456789abcdef".to_owned(),
+                option_index: 0,
+                text: Some("use cookies".to_owned()),
+            },
         ];
         for msg in client_msgs {
             let mut wire = Vec::new();
@@ -2698,6 +2759,7 @@ mod tests {
                         effort: Some("high".to_owned()),
                         cycle_mode: Some("accept-edits".to_owned()),
                     }),
+                    pending_approval: None,
                 }],
             },
             ServerMessage::AgentFeedUnsubscribed,
@@ -2737,6 +2799,34 @@ mod tests {
                 truncated: true,
                 fallback_screen: None,
             },
+            ServerMessage::ApprovalChanged {
+                session,
+                approval: Some(PendingApproval {
+                    session,
+                    agent: AgentKind::Claude,
+                    kind: ApprovalKind::Permission,
+                    fingerprint: "0123456789abcdef".to_owned(),
+                    title: "Do you want to proceed?".to_owned(),
+                    body: Some("Bash command\ncargo test".to_owned()),
+                    options: vec![
+                        ApprovalOption {
+                            index: 0,
+                            label: "Yes".to_owned(),
+                            description: None,
+                            accepts_text: false,
+                        },
+                        ApprovalOption {
+                            index: 1,
+                            label: "No".to_owned(),
+                            description: None,
+                            accepts_text: false,
+                        },
+                    ],
+                }),
+            },
+            ServerMessage::ApprovalResponded { session },
+            ServerMessage::Error(ProtocolError::ApprovalStale { session }),
+            ServerMessage::Error(ProtocolError::ApprovalUnsupported { session }),
         ];
         for msg in server_msgs {
             let mut wire = Vec::new();

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test src/lib/markdown.test.ts",
+    "test": "node --test src/lib/markdown.test.ts src/lib/sse.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

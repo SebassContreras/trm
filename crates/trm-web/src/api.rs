@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use trm_proto::{
-    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, ChatEntry, ChatRole, CronPermission,
-    PaneInfo, ProjectInfo, TabInfo,
+    AgentKind, AgentModelInfo, AgentStatus, AgentStatusLine, ApprovalKind, ApprovalOption,
+    ChatEntry, ChatRole, CronPermission, PaneInfo, PendingApproval, ProjectInfo, TabInfo,
 };
 
 /// Canonical string identifier for a `trm_proto::AgentKind`, delegating to `AgentKind::name`.
@@ -109,6 +109,69 @@ impl From<&AgentStatusLine> for StatusLineDto {
     }
 }
 
+/// Canonical string identifier for a `trm_proto::ApprovalKind`.
+pub fn approval_kind_str(kind: ApprovalKind) -> &'static str {
+    match kind {
+        ApprovalKind::Permission => "permission",
+        ApprovalKind::Question => "question",
+    }
+}
+
+/// All `ApprovalKind` values for TypeScript union generation.
+pub const ALL_APPROVAL_KINDS: &[ApprovalKind] =
+    &[ApprovalKind::Permission, ApprovalKind::Question];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOptionDto {
+    pub index: u8,
+    pub label: String,
+    pub description: Option<String>,
+    pub accepts_text: bool,
+}
+
+impl From<&ApprovalOption> for ApprovalOptionDto {
+    fn from(o: &ApprovalOption) -> Self {
+        Self {
+            index: o.index,
+            label: o.label.clone(),
+            description: o.description.clone(),
+            accepts_text: o.accepts_text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalDto {
+    pub session: u64,
+    pub agent: String,
+    pub kind: String,
+    pub fingerprint: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub options: Vec<ApprovalOptionDto>,
+}
+
+impl From<&PendingApproval> for PendingApprovalDto {
+    fn from(a: &PendingApproval) -> Self {
+        Self {
+            session: a.session.0,
+            agent: agent_kind_str(a.agent).to_owned(),
+            kind: approval_kind_str(a.kind).to_owned(),
+            fingerprint: a.fingerprint.clone(),
+            title: a.title.clone(),
+            body: a.body.clone(),
+            options: a.options.iter().map(ApprovalOptionDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RespondApprovalRequest {
+    pub fingerprint: String,
+    pub option_index: u8,
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneDto {
     pub id: u64,
@@ -119,6 +182,7 @@ pub struct PaneDto {
     pub agent_status: Option<String>,
     pub status_line: Option<StatusLineDto>,
     pub foreground_cmd: Option<String>,
+    pub pending_approval: Option<PendingApprovalDto>,
 }
 
 impl PaneDto {
@@ -127,6 +191,7 @@ impl PaneDto {
         agent: Option<(AgentKind, AgentStatus)>,
         status_line: Option<&AgentStatusLine>,
         foreground_cmd: Option<String>,
+        pending_approval: Option<&PendingApproval>,
     ) -> Self {
         Self {
             id: pane.id.0,
@@ -137,6 +202,7 @@ impl PaneDto {
             agent_status: agent.map(|(_, s)| agent_status_str(s).to_owned()),
             status_line: status_line.map(StatusLineDto::from),
             foreground_cmd,
+            pending_approval: pending_approval.map(PendingApprovalDto::from),
         }
     }
 }
@@ -175,6 +241,10 @@ pub enum SseEvent {
     StatusLine {
         session: u64,
         status_line: StatusLineDto,
+    },
+    ApprovalChanged {
+        session: u64,
+        approval: Option<PendingApprovalDto>,
     },
     DoneAlert(DoneAlertDto),
     AlertAcked {

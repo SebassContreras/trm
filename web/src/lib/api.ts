@@ -57,6 +57,26 @@ export async function sendPanePrompt(
   }
 }
 
+export async function respondApproval(
+  session: number,
+  fingerprint: string,
+  optionIndex: number,
+  text?: string
+): Promise<void> {
+  const res = await fetch(`/api/panes/${session}/approval`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      fingerprint,
+      option_index: optionIndex,
+      text: text ?? null,
+    }),
+  });
+  if (!res.ok) {
+    throw await parseError(res);
+  }
+}
+
 export async function stopPaneAgent(session: number, force: boolean): Promise<void> {
   const res = await fetch(`/api/panes/${session}/stop`, {
     method: "POST",

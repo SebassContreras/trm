@@ -4,6 +4,7 @@
 export type AgentKind = "claude" | "agy" | "opencode";
 export type AgentStatus = "idle" | "waiting-subagents" | "waiting-shells" | "working" | "waiting-approval" | "rate-limited" | "done";
 export type ChatRole = "user" | "assistant" | "tool" | "system";
+export type ApprovalKind = "permission" | "question";
 export type PermissionMode = "standard" | "auto" | "accept-edits" | "plan" | "dont-ask";
 
 export interface ProjectDto {
@@ -24,6 +25,29 @@ export interface StatusLineDto {
   cycle_mode: string | null;
 }
 
+export interface ApprovalOptionDto {
+  index: number;
+  label: string;
+  description: string | null;
+  accepts_text: boolean;
+}
+
+export interface PendingApprovalDto {
+  session: number;
+  agent: AgentKind;
+  kind: ApprovalKind;
+  fingerprint: string;
+  title: string;
+  body: string | null;
+  options: ApprovalOptionDto[];
+}
+
+export interface RespondApprovalRequest {
+  fingerprint: string;
+  option_index: number;
+  text?: string | null;
+}
+
 export interface PaneDto {
   id: number;
   tab: number;
@@ -33,6 +57,7 @@ export interface PaneDto {
   agent_status: AgentStatus | null;
   status_line: StatusLineDto | null;
   foreground_cmd: string | null;
+  pending_approval: PendingApprovalDto | null;
 }
 
 export interface DoneAlertDto {
@@ -59,6 +84,7 @@ export type SseEvent =
   | ({ type: "snapshot" } & WorkspaceSnapshot)
   | { type: "agent_status"; session: number; agent: AgentKind; status: AgentStatus }
   | { type: "status_line"; session: number; status_line: StatusLineDto }
+  | { type: "approval_changed"; session: number; approval: PendingApprovalDto | null }
   | ({ type: "done_alert" } & DoneAlertDto)
   | { type: "alert_acked"; id: number | null }
   | { type: "daemon_status"; connected: boolean; error: string | null };
@@ -117,6 +143,13 @@ export interface AgentModelDto {
 
 export interface ApiErrorBody {
   error: string;
-  code?: "draft_detected" | "prompt_dialog_open" | "session_closed" | "input_blocked" | string;
+  code?:
+    | "draft_detected"
+    | "prompt_dialog_open"
+    | "session_closed"
+    | "input_blocked"
+    | "approval_stale"
+    | "approval_unsupported"
+    | string;
   preview?: string;
 }

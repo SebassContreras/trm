@@ -16,7 +16,7 @@ export interface LiveWorkspaceState {
   ackAlert: (id: number | null) => Promise<void>;
 }
 
-function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnapshot {
+export function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnapshot {
   switch (ev.type) {
     case "snapshot":
       return {
@@ -37,6 +37,10 @@ function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnapshot {
                 agent: ev.status === "done" ? null : ev.agent,
                 agent_status: ev.status === "done" ? null : ev.status,
                 status_line: ev.status === "done" ? null : pane.status_line,
+                pending_approval:
+                  ev.status === "done" || ev.agent !== "claude"
+                    ? null
+                    : pane.pending_approval,
               }
             : pane
         ),
@@ -46,6 +50,15 @@ function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnapshot {
         ...prev,
         panes: prev.panes.map((pane) =>
           pane.id === ev.session ? { ...pane, status_line: ev.status_line } : pane
+        ),
+      };
+    case "approval_changed":
+      return {
+        ...prev,
+        panes: prev.panes.map((pane) =>
+          pane.id === ev.session
+            ? { ...pane, pending_approval: ev.approval }
+            : pane
         ),
       };
     case "done_alert": {
@@ -66,6 +79,16 @@ function applyEvent(prev: WorkspaceSnapshot, ev: SseEvent): WorkspaceSnapshot {
         ...prev,
         daemon_connected: ev.connected,
         daemon_error: ev.error,
+        panes: ev.connected
+          ? prev.panes
+          : prev.panes.map((pane) => ({
+              ...pane,
+              agent: null,
+              agent_status: null,
+              status_line: null,
+              foreground_cmd: null,
+              pending_approval: null,
+            })),
       };
     default:
       return prev;

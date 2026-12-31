@@ -328,7 +328,7 @@ pub(super) fn agy_background_tasks(screen: &[String]) -> usize {
         .unwrap_or(0)
 }
 
-fn has_active_spinner(screen: &[String]) -> bool {
+pub(super) fn has_active_spinner(screen: &[String]) -> bool {
     screen
         .iter()
         .rev()

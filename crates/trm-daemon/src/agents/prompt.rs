@@ -213,8 +213,7 @@ fn is_blank_cell(c: char) -> bool {
 }
 
 fn is_horizontal_rule(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.chars().count() >= 8 && trimmed.chars().all(|c| matches!(c, '─' | '━'))
+    super::is_horizontal_rule(text)
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
