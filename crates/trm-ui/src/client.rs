@@ -2738,7 +2738,8 @@ impl Shared {
             | ServerMessage::AgentFeedUnsubscribed
             | ServerMessage::PromptSent { .. }
             | ServerMessage::AgentLaunched { .. }
-            | ServerMessage::AgentStopped { .. } => DirtyFlags::NONE,
+            | ServerMessage::AgentStopped { .. }
+            | ServerMessage::AgentTranscript { .. } => DirtyFlags::NONE,
         }
     }
 

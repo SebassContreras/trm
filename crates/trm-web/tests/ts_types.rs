@@ -6,7 +6,8 @@ use std::{error::Error, fs, path::PathBuf};
 
 use trm_web::{
     api::{
-        DoneAlertDto, PaneDto, ProjectDto, SseEvent, StatusLineDto, TabDto, WorkspaceSnapshot,
+        AgentModelDto, ApiErrorBody, ChatEntryDto, DoneAlertDto, LaunchAgentResponse, PaneChatDto,
+        PaneDto, ProjectDto, SseEvent, StatusLineDto, TabDto, WorkspaceSnapshot,
     },
     ts_gen::render_typescript,
 };
@@ -82,8 +83,40 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
             at: 0,
         }],
     };
+    let chat = PaneChatDto {
+        session: 1,
+        agent: Some("claude".to_owned()),
+        entries: vec![ChatEntryDto {
+            index: 0,
+            role: "tool".to_owned(),
+            text: "Bash: cargo test".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            tool_detail: Some("{}".to_owned()),
+            is_error: false,
+            timestamp: Some("2026-12-31T10:00:00Z".to_owned()),
+        }],
+        truncated: false,
+        fallback_screen: Some(vec!["$".to_owned()]),
+    };
+    let launched = LaunchAgentResponse {
+        pane: sample.panes[0].clone(),
+        tab: sample.tabs[0].clone(),
+    };
+    let model = AgentModelDto {
+        id: "sonnet".to_owned(),
+        label: "Sonnet".to_owned(),
+    };
+    let err_body = ApiErrorBody {
+        error: "draft".to_owned(),
+        code: Some("draft_detected".to_owned()),
+        preview: Some("hi".to_owned()),
+    };
     let events = [
         serde_json::to_value(SseEvent::Snapshot(sample))?,
+        serde_json::to_value(chat)?,
+        serde_json::to_value(launched)?,
+        serde_json::to_value(model)?,
+        serde_json::to_value(err_body)?,
         serde_json::to_value(SseEvent::AgentStatus {
             session: 1,
             agent: "claude".to_owned(),
@@ -108,7 +141,7 @@ fn serialized_dto_keys_exist_in_generated_typescript() -> Result<(), Box<dyn Err
             serde_json::Value::Object(map) => {
                 for (k, v) in map {
                     assert!(
-                        ts.contains(&format!("{k}:")),
+                        ts.contains(&format!("{k}:")) || ts.contains(&format!("{k}?:")),
                         "serialized field {k:?} missing from generated.ts"
                     );
                     check_keys(v, ts);

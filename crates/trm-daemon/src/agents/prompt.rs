@@ -218,13 +218,7 @@ fn is_horizontal_rule(text: &str) -> bool {
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
+    super::truncate_chars(text, max_chars)
 }
 
 #[cfg(test)]

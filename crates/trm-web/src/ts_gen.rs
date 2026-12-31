@@ -4,7 +4,10 @@
 
 use std::fmt::Write as _;
 
-use crate::api::{ALL_AGENT_KINDS, ALL_AGENT_STATUSES, agent_kind_str, agent_status_str};
+use crate::api::{
+    ALL_AGENT_KINDS, ALL_AGENT_STATUSES, ALL_CHAT_ROLES, ALL_PERMISSIONS, agent_kind_str,
+    agent_status_str, chat_role_str, permission_str,
+};
 
 /// Renders the full TypeScript declaration file consumed by the Preact PWA.
 pub fn render_typescript() -> String {
@@ -27,6 +30,22 @@ pub fn render_typescript() -> String {
         .map(|s| format!("{:?}", agent_status_str(*s)))
         .collect();
     let _ = writeln!(out, "export type AgentStatus = {};", statuses.join(" | "));
+
+    let roles: Vec<String> = ALL_CHAT_ROLES
+        .iter()
+        .map(|r| format!("{:?}", chat_role_str(*r)))
+        .collect();
+    let _ = writeln!(out, "export type ChatRole = {};", roles.join(" | "));
+
+    let permissions: Vec<String> = ALL_PERMISSIONS
+        .iter()
+        .map(|p| format!("{:?}", permission_str(*p)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "export type PermissionMode = {};",
+        permissions.join(" | ")
+    );
     let _ = writeln!(out);
 
     out.push_str(
@@ -89,6 +108,60 @@ export type SseEvent =
 
 export interface AckAlertRequest {
   id: number | null;
+}
+
+export interface ChatEntryDto {
+  index: number;
+  role: ChatRole;
+  text: string;
+  tool_name: string | null;
+  tool_detail: string | null;
+  is_error: boolean;
+  timestamp: string | null;
+}
+
+export interface PaneChatDto {
+  session: number;
+  agent: AgentKind | null;
+  entries: ChatEntryDto[];
+  truncated: boolean;
+  fallback_screen: string[] | null;
+}
+
+export interface SendPromptRequest {
+  text: string;
+  force: boolean;
+}
+
+export interface LaunchAgentRequest {
+  project: number;
+  tab?: number | null;
+  name?: string | null;
+  agent: "claude" | "agy";
+  prompt?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  permission?: PermissionMode | null;
+}
+
+export interface LaunchAgentResponse {
+  pane: PaneDto;
+  tab: TabDto;
+}
+
+export interface StopAgentRequest {
+  force: boolean;
+}
+
+export interface AgentModelDto {
+  id: string;
+  label: string;
+}
+
+export interface ApiErrorBody {
+  error: string;
+  code?: "draft_detected" | "prompt_dialog_open" | "session_closed" | "input_blocked" | string;
+  preview?: string;
 }
 "#,
     );

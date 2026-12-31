@@ -104,6 +104,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Keeps the newest screen lines whose total UTF-8 byte length fits within `max_bytes`.
+fn cap_screen_tail_bytes(lines: Vec<String>, max_bytes: usize) -> Vec<String> {
+    let mut kept_bytes = 0usize;
+    let mut keep_from = lines.len();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let cost = line.len().saturating_add(8);
+        if kept_bytes.saturating_add(cost) > max_bytes && keep_from < lines.len() {
+            break;
+        }
+        kept_bytes = kept_bytes.saturating_add(cost);
+        keep_from = idx;
+    }
+    if keep_from == 0 {
+        lines
+    } else {
+        lines.into_iter().skip(keep_from).collect()
+    }
+}
+
 struct Subscriber {
     connection: u64,
     queue: SyncSender<ServerMessage>,
@@ -1176,6 +1195,99 @@ impl Sessions {
         } else {
             session.interrupt_foreground()
         }
+    }
+
+    /// Reads the structured conversation transcript of a Claude/`agy` pane (or read-only screen
+    /// lines for a running plain shell) without ever attaching, resizing, or starting a stopped pane.
+    pub fn read_agent_transcript(
+        &self,
+        id: SessionId,
+        max_items: u32,
+    ) -> Result<ServerMessage, ProtocolError> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(session) = lock(&self.map).get(&id).cloned() {
+            let fg = session.foreground_agent();
+            let tracked = lock(&session.agent).current().map(|(k, _)| k);
+            let agent = fg.as_ref().map(|(k, _, _)| *k).or(tracked);
+            let pid = fg.as_ref().map(|(_, pid, _)| *pid);
+            let session_id = lock(&session.agent_session_id).clone();
+            let cwd = session.live_cwd();
+
+            if let (Some(home), Some(kind @ (AgentKind::Claude | AgentKind::Agy))) =
+                (home.as_deref(), agent)
+                && let Some(parsed) = agents::transcript::read_agent_transcript(
+                    home,
+                    kind,
+                    session_id.as_deref(),
+                    pid,
+                    &cwd,
+                    max_items,
+                )
+            {
+                return Ok(ServerMessage::AgentTranscript {
+                    session: id,
+                    agent: Some(kind),
+                    entries: parsed.entries,
+                    truncated: parsed.truncated,
+                    fallback_screen: None,
+                });
+            }
+
+            let lines = match session.screen_text(200) {
+                ServerMessage::ScreenText { mut lines, .. } => {
+                    while lines.last().is_some_and(String::is_empty) {
+                        lines.pop();
+                    }
+                    cap_screen_tail_bytes(lines, 512 * 1024)
+                }
+                _ => Vec::new(),
+            };
+            return Ok(ServerMessage::AgentTranscript {
+                session: id,
+                agent,
+                entries: Vec::new(),
+                truncated: false,
+                fallback_screen: Some(lines),
+            });
+        }
+
+        // Stopped pane: NEVER start it; read persisted transcript from disk if available.
+        let record = self
+            .store
+            .pane(id)?
+            .ok_or(ProtocolError::UnknownSession { session: id })?;
+        let agent = record
+            .command
+            .as_deref()
+            .and_then(agents::detect_argv);
+        let cwd = PathBuf::from(&record.root);
+        if let (Some(home), Some(kind @ (AgentKind::Claude | AgentKind::Agy))) =
+            (home.as_deref(), agent)
+            && let Some(parsed) = agents::transcript::read_agent_transcript(
+                home,
+                kind,
+                record.agent_session_id.as_deref(),
+                None,
+                &cwd,
+                max_items,
+            )
+        {
+            return Ok(ServerMessage::AgentTranscript {
+                session: id,
+                agent: Some(kind),
+                entries: parsed.entries,
+                truncated: parsed.truncated,
+                fallback_screen: None,
+            });
+        }
+
+        Ok(ServerMessage::AgentTranscript {
+            session: id,
+            agent,
+            entries: Vec::new(),
+            truncated: false,
+            fallback_screen: None,
+        })
     }
 
     /// Persists a validated agent conversation ID to SQLite before updating the in-memory

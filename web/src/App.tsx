@@ -1,7 +1,10 @@
 import { useEffect, useState } from "preact/hooks";
+import { AgentLauncher } from "./components/AgentLauncher";
 import { AlertBanner } from "./components/AlertBanner";
+import { ChatView } from "./components/ChatView";
 import { WorkspaceList } from "./components/WorkspaceList";
 import { useLiveWorkspace } from "./lib/sse";
+import type { PaneDto, TabDto } from "./types/generated";
 
 type NavTab = "agents" | "chat" | "tools" | "settings";
 type ThemePreference = "system" | "dark" | "light";
@@ -10,6 +13,12 @@ export function App() {
   const { workspace, streamConnected, ackAlert } = useLiveWorkspace();
   const [tab, setTab] = useState<NavTab>("agents");
   const [theme, setTheme] = useState<ThemePreference>("system");
+  const [activePaneId, setActivePaneId] = useState<number | null>(null);
+  const [pendingLaunched, setPendingLaunched] = useState<{
+    pane: PaneDto;
+    tab: TabDto;
+  } | null>(null);
+  const [launcherProjectId, setLauncherProjectId] = useState<number | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -20,11 +29,40 @@ export function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (
+      pendingLaunched &&
+      workspace.panes.some((p) => p.id === pendingLaunched.pane.id)
+    ) {
+      setPendingLaunched(null);
+    }
+  }, [pendingLaunched, workspace.panes]);
+
   const cycleTheme = () => {
     setTheme((prev) =>
       prev === "system" ? "dark" : prev === "dark" ? "light" : "system"
     );
   };
+
+  const openPane = (paneId: number) => {
+    setActivePaneId(paneId);
+    setPendingLaunched(null);
+    setLauncherProjectId(null);
+    setTab("chat");
+  };
+
+  const activePane =
+    activePaneId !== null
+      ? workspace.panes.find((p) => p.id === activePaneId) ??
+        (pendingLaunched?.pane.id === activePaneId ? pendingLaunched.pane : null)
+      : null;
+  const activeTabInfo = activePane
+    ? workspace.tabs.find((t) => t.id === activePane.tab) ??
+      (pendingLaunched?.tab.id === activePane.tab ? pendingLaunched.tab : undefined)
+    : undefined;
+  const activeProjectInfo = activeTabInfo
+    ? workspace.projects.find((p) => p.id === activeTabInfo.project)
+    : undefined;
 
   const healthy = streamConnected && workspace.daemon_connected;
   const statusLabel = !streamConnected
@@ -64,26 +102,45 @@ export function App() {
           }}
         />
 
-        {tab === "agents" && <WorkspaceList workspace={workspace} />}
-
-        {tab === "chat" && (
-          <div class="empty-card">
-            <h2>Live Agent Chat</h2>
-            <p>
-              Streaming Claude and agy conversations, safe prompt sending, and agent
-              launching arrive in the next slice.
-            </p>
-          </div>
-        )}
-
-        {tab === "tools" && (
+        {launcherProjectId !== null ? (
+          <AgentLauncher
+            projects={workspace.projects}
+            initialProjectId={launcherProjectId}
+            onClose={() => setLauncherProjectId(null)}
+            onLaunched={(res) => {
+              setLauncherProjectId(null);
+              setPendingLaunched({ pane: res.pane, tab: res.tab });
+              setActivePaneId(res.pane.id);
+              setTab("chat");
+            }}
+          />
+        ) : tab === "agents" ? (
+          <WorkspaceList
+            workspace={workspace}
+            onSelectPane={openPane}
+            onLaunchInProject={(projectId) => setLauncherProjectId(projectId)}
+          />
+        ) : tab === "chat" ? (
+          activePane ? (
+            <ChatView
+              key={activePane.id}
+              pane={activePane}
+              projectName={activeProjectInfo?.name || "workspace"}
+              tabTitle={activeTabInfo?.title || "tab"}
+              onBack={() => setTab("agents")}
+            />
+          ) : (
+            <div class="empty-card">
+              <h2>Select an agent or shell</h2>
+              <p>Tap any pane in the Agents tab to view its live chat or read-only shell output.</p>
+            </div>
+          )
+        ) : tab === "tools" ? (
           <div class="empty-card">
             <h2>Prompts, Commands & Processes</h2>
             <p>Quick actions and process controls arrive in upcoming mobile slices.</p>
           </div>
-        )}
-
-        {tab === "settings" && (
+        ) : (
           <div class="empty-card">
             <h2>Settings & Notifications</h2>
             <p>
@@ -98,8 +155,11 @@ export function App() {
         <div class="bottom-nav-inner">
           <button
             type="button"
-            class={`nav-btn ${tab === "agents" ? "active" : ""}`}
-            onClick={() => setTab("agents")}
+            class={`nav-btn ${tab === "agents" && launcherProjectId === null ? "active" : ""}`}
+            onClick={() => {
+              setLauncherProjectId(null);
+              setTab("agents");
+            }}
           >
             <span>Agents</span>
             {workspace.alerts.length > 0 && (
@@ -108,22 +168,31 @@ export function App() {
           </button>
           <button
             type="button"
-            class={`nav-btn ${tab === "chat" ? "active" : ""}`}
-            onClick={() => setTab("chat")}
+            class={`nav-btn ${tab === "chat" && launcherProjectId === null ? "active" : ""}`}
+            onClick={() => {
+              setLauncherProjectId(null);
+              setTab("chat");
+            }}
           >
             <span>Chat</span>
           </button>
           <button
             type="button"
-            class={`nav-btn ${tab === "tools" ? "active" : ""}`}
-            onClick={() => setTab("tools")}
+            class={`nav-btn ${tab === "tools" && launcherProjectId === null ? "active" : ""}`}
+            onClick={() => {
+              setLauncherProjectId(null);
+              setTab("tools");
+            }}
           >
             <span>Tools</span>
           </button>
           <button
             type="button"
-            class={`nav-btn ${tab === "settings" ? "active" : ""}`}
-            onClick={() => setTab("settings")}
+            class={`nav-btn ${tab === "settings" && launcherProjectId === null ? "active" : ""}`}
+            onClick={() => {
+              setLauncherProjectId(null);
+              setTab("settings");
+            }}
           >
             <span>Settings</span>
           </button>

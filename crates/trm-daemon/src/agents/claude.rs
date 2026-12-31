@@ -367,6 +367,19 @@ fn is_model_prefix(s: &str) -> bool {
     )
 }
 
+pub(crate) fn transcript_path(home: &Path, cwd: &str, session_id: &str) -> PathBuf {
+    home.join(".claude/projects")
+        .join(encode_project_dir(cwd))
+        .join(format!("{session_id}.jsonl"))
+}
+
+pub(crate) fn live_transcript_path(home: &Path, pid: i32) -> Option<PathBuf> {
+    let session = read_session_file(home, pid)?;
+    (session.proc_start? == proc_start(pid)?
+        && trm_proto::is_valid_agent_session_id(&session.id))
+    .then_some(session.transcript)
+}
+
 fn encode_project_dir(cwd: &str) -> String {
     cwd.chars()
         .map(|c| {
@@ -386,13 +399,22 @@ struct SessionFile {
     transcript: PathBuf,
 }
 
+/// Maximum byte size accepted when reading `~/.claude/sessions/{pid}.json`.
+const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
+
 fn read_session_file(home: &Path, pid: i32) -> Option<SessionFile> {
-    let session_file = home.join(format!(".claude/sessions/{pid}.json"));
-    let raw = std::fs::read_to_string(&session_file).ok()?;
+    let sessions_dir = home.join(".claude/sessions");
+    let session_file = sessions_dir.join(format!("{pid}.json"));
+    let file = super::transcript::open_confined_regular_file(&sessions_dir, &session_file)?;
+    let mut buf = Vec::new();
+    file.take(MAX_SESSION_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let raw = String::from_utf8(buf).ok()?;
     let session_val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let session_id = session_val.get("sessionId")?.as_str()?;
     let cwd = session_val.get("cwd")?.as_str()?;
-    if session_id.is_empty() || cwd.is_empty() {
+    if !trm_proto::is_valid_agent_session_id(session_id) || cwd.is_empty() {
         return None;
     }
     let encoded = encode_project_dir(cwd);

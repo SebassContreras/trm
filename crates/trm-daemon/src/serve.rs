@@ -69,6 +69,10 @@ enum SlowRpc {
     ListAgentModels {
         agent: AgentKind,
     },
+    ReadAgentTranscript {
+        session: SessionId,
+        max_items: u32,
+    },
 }
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
@@ -252,6 +256,9 @@ fn slow_rpc_loop(
                 agent,
                 models: agents::list_agent_models(agent),
             }),
+            SlowRpc::ReadAgentTranscript { session, max_items } => {
+                sessions.read_agent_transcript(session, max_items)
+            }
         };
         if reply(queue, result).is_err() {
             return;
@@ -886,6 +893,16 @@ fn serve_requests(
                     }
                 });
                 reply(queue, stopped)?;
+            }
+            ClientMessage::ReadAgentTranscript { session, max_items } => {
+                enqueue_slow(
+                    slow_tx,
+                    queue,
+                    SlowRpc::ReadAgentTranscript { session, max_items },
+                    ProtocolError::ProcessLookupFailed {
+                        reason: "daemon slow-RPC queue is full; retry shortly".to_owned(),
+                    },
+                )?;
             }
             ClientMessage::BrowseDirs { path } => {
                 let answer = files::browse_dirs(path.as_deref()).map(|(path, parent, entries)| {

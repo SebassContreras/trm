@@ -3,6 +3,8 @@ import type { AgentStatus, PaneDto, WorkspaceSnapshot } from "../types/generated
 
 interface Props {
   workspace: WorkspaceSnapshot;
+  onSelectPane: (paneId: number) => void;
+  onLaunchInProject: (projectId: number) => void;
 }
 
 function statusBadge(pane: PaneDto): { label: string; cls: string } {
@@ -33,7 +35,11 @@ function formatTelemetry(pane: PaneDto): string {
   return pane.foreground_cmd || (pane.running ? "running" : "stopped");
 }
 
-export function WorkspaceList({ workspace }: Props) {
+export function WorkspaceList({
+  workspace,
+  onSelectPane,
+  onLaunchInProject,
+}: Props) {
   const [selectedProject, setSelectedProject] = useState<number | null>(null);
 
   if (!workspace.daemon_connected && workspace.projects.length === 0) {
@@ -97,10 +103,21 @@ export function WorkspaceList({ workspace }: Props) {
         return (
           <article key={project.id} class="project-card">
             <header class="project-head">
-              <span class="project-name">{project.name}</span>
-              <span class="project-count">
-                {activeAgents > 0 ? `${activeAgents} agent${activeAgents === 1 ? "" : "s"}` : `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`}
-              </span>
+              <div>
+                <div class="project-name">{project.name}</div>
+                <div class="project-count">
+                  {activeAgents > 0
+                    ? `${activeAgents} agent${activeAgents === 1 ? "" : "s"}`
+                    : `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="chip active"
+                onClick={() => onLaunchInProject(project.id)}
+              >
+                + New agent
+              </button>
             </header>
 
             {tabs.length === 0 ? (
@@ -117,7 +134,12 @@ export function WorkspaceList({ workspace }: Props) {
                       {panes.map((pane) => {
                         const badge = statusBadge(pane);
                         return (
-                          <div key={pane.id} class="pane-row">
+                          <button
+                            key={pane.id}
+                            type="button"
+                            class="pane-row pane-btn"
+                            onClick={() => onSelectPane(pane.id)}
+                          >
                             <div class="pane-main">
                               <div class="pane-title">
                                 <span>{pane.name}</span>
@@ -130,7 +152,7 @@ export function WorkspaceList({ workspace }: Props) {
                               <div class="pane-sub">{formatTelemetry(pane)}</div>
                             </div>
                             <span class={badge.cls}>{badge.label}</span>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>

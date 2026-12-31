@@ -195,13 +195,7 @@ fn parse_origin(origin: &str) -> Option<(&'static str, &str)> {
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        Json(ApiErrorBody {
-            error: message.to_owned(),
-        }),
-    )
-        .into_response()
+    (status, Json(ApiErrorBody::simple(message))).into_response()
 }
 
 #[cfg(test)]

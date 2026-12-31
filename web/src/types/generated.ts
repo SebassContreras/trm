@@ -3,6 +3,8 @@
 
 export type AgentKind = "claude" | "agy" | "opencode";
 export type AgentStatus = "idle" | "waiting-subagents" | "waiting-shells" | "working" | "waiting-approval" | "rate-limited" | "done";
+export type ChatRole = "user" | "assistant" | "tool" | "system";
+export type PermissionMode = "standard" | "auto" | "accept-edits" | "plan" | "dont-ask";
 
 export interface ProjectDto {
   id: number;
@@ -63,4 +65,58 @@ export type SseEvent =
 
 export interface AckAlertRequest {
   id: number | null;
+}
+
+export interface ChatEntryDto {
+  index: number;
+  role: ChatRole;
+  text: string;
+  tool_name: string | null;
+  tool_detail: string | null;
+  is_error: boolean;
+  timestamp: string | null;
+}
+
+export interface PaneChatDto {
+  session: number;
+  agent: AgentKind | null;
+  entries: ChatEntryDto[];
+  truncated: boolean;
+  fallback_screen: string[] | null;
+}
+
+export interface SendPromptRequest {
+  text: string;
+  force: boolean;
+}
+
+export interface LaunchAgentRequest {
+  project: number;
+  tab?: number | null;
+  name?: string | null;
+  agent: "claude" | "agy";
+  prompt?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  permission?: PermissionMode | null;
+}
+
+export interface LaunchAgentResponse {
+  pane: PaneDto;
+  tab: TabDto;
+}
+
+export interface StopAgentRequest {
+  force: boolean;
+}
+
+export interface AgentModelDto {
+  id: string;
+  label: string;
+}
+
+export interface ApiErrorBody {
+  error: string;
+  code?: "draft_detected" | "prompt_dialog_open" | "session_closed" | "input_blocked" | string;
+  preview?: string;
 }

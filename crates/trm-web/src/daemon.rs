@@ -20,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
-    sync::{broadcast, watch},
+    sync::{Notify, broadcast, watch},
     time::{Instant, interval, sleep, timeout},
 };
 use trm_proto::{
@@ -41,7 +41,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(2);
 const MAX_ALERTS: usize = 50;
 
 #[derive(Debug, thiserror::Error)]
-enum BridgeError {
+pub enum BridgeError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("codec error: {0}")]
@@ -112,10 +112,12 @@ impl HubState {
 /// Shared state and SSE event broadcaster backed by one `trm-daemon` connection.
 #[derive(Clone)]
 pub struct DaemonHub {
+    socket: Arc<PathBuf>,
     state: Arc<RwLock<HubState>>,
     tx: broadcast::Sender<SseEvent>,
     next_alert_id: Arc<AtomicU64>,
     shutdown_tx: Arc<watch::Sender<bool>>,
+    refresh_notify: Arc<Notify>,
 }
 
 impl DaemonHub {
@@ -124,16 +126,71 @@ impl DaemonHub {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let hub = Self {
+            socket: Arc::new(daemon_socket.clone()),
             state: Arc::new(RwLock::new(HubState::default())),
             tx,
             next_alert_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Arc::new(shutdown_tx),
+            refresh_notify: Arc::new(Notify::new()),
         };
         let worker = hub.clone();
         tokio::spawn(async move {
             worker.supervise(daemon_socket, shutdown_rx).await;
         });
         hub
+    }
+
+    /// Wakes the supervisor to refresh workspace projects/tabs/panes immediately.
+    pub fn nudge_refresh(&self) {
+        self.refresh_notify.notify_one();
+    }
+
+    /// Executes a single request/response RPC against `trm-daemon` over a dedicated short-lived
+    /// Unix socket connection so slow disk/subprocess RPCs never stall the live SSE stream.
+    pub async fn rpc(&self, message: &ClientMessage) -> Result<ServerMessage, BridgeError> {
+        let mut shutdown = self.subscribe_shutdown();
+        if *shutdown.borrow() {
+            return Err(BridgeError::Eof);
+        }
+        let stream = tokio::select! {
+            _ = shutdown.changed() => return Err(BridgeError::Eof),
+            res = timeout(IO_TIMEOUT, UnixStream::connect(self.socket.as_path())) => {
+                res.map_err(|_| BridgeError::Timeout)??
+            }
+        };
+        let (mut reader, mut writer) = stream.into_split();
+
+        send_cancellable(
+            &mut writer,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+            },
+            &mut shutdown,
+        )
+        .await?;
+        let hello = tokio::select! {
+            _ = shutdown.changed() => return Err(BridgeError::Eof),
+            res = timeout(IO_TIMEOUT, read_frame_async::<ServerMessage, _>(&mut reader)) => {
+                res.map_err(|_| BridgeError::Timeout)??
+            }
+        };
+        match hello {
+            ServerMessage::Hello { .. } => {}
+            ServerMessage::Error(e) => return Err(BridgeError::Protocol(e)),
+            _ => return Err(BridgeError::BadHandshake),
+        }
+
+        send_cancellable(&mut writer, message, &mut shutdown).await?;
+        let reply = tokio::select! {
+            _ = shutdown.changed() => return Err(BridgeError::Eof),
+            res = timeout(Duration::from_secs(15), read_frame_async::<ServerMessage, _>(&mut reader)) => {
+                res.map_err(|_| BridgeError::Timeout)??
+            }
+        };
+        match reply {
+            ServerMessage::Error(e) => Err(BridgeError::Protocol(e)),
+            other => Ok(other),
+        }
     }
 
     /// Signals the background daemon supervisor and every active SSE stream to stop.
@@ -190,7 +247,18 @@ impl DaemonHub {
                     if started.elapsed() > Duration::from_secs(5) {
                         backoff = RECONNECT_MIN;
                     }
-                    self.mark_disconnected(err.to_string());
+                    eprintln!("trm-web: daemon connection lost: {err}");
+                    let public_msg = match err {
+                        BridgeError::Timeout => "trm-daemon timed out".to_owned(),
+                        BridgeError::BadHandshake => {
+                            "trm-daemon protocol handshake failed".to_owned()
+                        }
+                        BridgeError::Protocol(ProtocolError::VersionMismatch { .. }) => {
+                            "trm-daemon protocol version mismatch".to_owned()
+                        }
+                        _ => "trm-daemon disconnected".to_owned(),
+                    };
+                    self.mark_disconnected(public_msg);
                     tokio::select! {
                         _ = sleep(backoff) => {}
                         _ = shutdown.changed() => return,
@@ -273,6 +341,16 @@ impl DaemonHub {
                     return Ok(());
                 }
                 _ = poll.tick() => {
+                    for req in [
+                        ClientMessage::ListProjects,
+                        ClientMessage::ListTabs,
+                        ClientMessage::ListPanes,
+                        ClientMessage::ListProcesses,
+                    ] {
+                        send_cancellable(&mut writer, &req, shutdown).await?;
+                    }
+                }
+                _ = self.refresh_notify.notified() => {
                     for req in [
                         ClientMessage::ListProjects,
                         ClientMessage::ListTabs,
@@ -445,6 +523,9 @@ async fn send_cancellable<T: Serialize, W: AsyncWrite + Unpin>(
     message: &T,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), BridgeError> {
+    if *shutdown.borrow() {
+        return Err(BridgeError::Eof);
+    }
     tokio::select! {
         _ = shutdown.changed() => Err(BridgeError::Eof),
         res = timeout(IO_TIMEOUT, write_frame_async(writer, message)) => {

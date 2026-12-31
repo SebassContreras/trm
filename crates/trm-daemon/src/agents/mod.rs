@@ -12,6 +12,7 @@ pub mod claude;
 pub mod launch;
 pub mod opencode;
 pub mod prompt;
+pub mod transcript;
 mod screen;
 mod shells;
 mod tracker;
@@ -45,19 +46,25 @@ const LAUNCHERS: &[&str] = &[
 
 /// Which agent a process is, from the NUL-separated contents of `/proc/<pid>/cmdline`.
 pub fn detect(cmdline: &[u8]) -> Option<AgentKind> {
-    let mut args = cmdline
+    let args: Vec<String> = cmdline
         .split(|b| *b == 0)
         .filter(|arg| !arg.is_empty())
-        .map(|arg| String::from_utf8_lossy(arg).into_owned());
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    detect_argv(&args)
+}
+
+/// Which agent an argv slice launches, skipping common script interpreters like `node`.
+pub fn detect_argv(argv: &[String]) -> Option<AgentKind> {
+    let mut args = argv.iter();
     let program = args.next()?;
-    if let Some(kind) = AgentKind::from_name(basename(&program)) {
+    if let Some(kind) = AgentKind::from_name(basename(program)) {
         return Some(kind);
     }
-    if LAUNCHERS.contains(&basename(&program)) {
+    if LAUNCHERS.contains(&basename(program)) {
         // Skip interpreter flags such as `node --no-warnings /path/claude`.
         return args
             .find(|arg| !arg.starts_with('-'))
-            .as_deref()
             .and_then(|p| AgentKind::from_name(basename(p)));
     }
     None
@@ -65,6 +72,16 @@ pub fn detect(cmdline: &[u8]) -> Option<AgentKind> {
 
 pub(crate) fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 /// The state of the agent `kind` with process `pid` from its screen and the shells it runs.

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 30;
+pub const PROTOCOL_VERSION: u16 = 31;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -20,6 +20,8 @@ pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
 /// and not starting with `-`).
 pub fn is_valid_agent_session_id(id: &str) -> bool {
     !id.is_empty()
+        && id != "."
+        && id != ".."
         && id.len() <= MAX_AGENT_SESSION_ID_LEN
         && !id.starts_with('-')
         && id
@@ -68,6 +70,9 @@ pub const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
 
 /// Most scrollback lines `ReadScreen` can return.
 pub const MAX_SCREEN_HISTORY: u32 = 10_000;
+
+/// Most structured chat entries `ReadAgentTranscript` returns.
+pub const MAX_TRANSCRIPT_ITEMS: u32 = 500;
 
 /// Largest accepted payload; larger frames are rejected before allocating.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -1354,6 +1359,13 @@ pub enum ClientMessage {
         session: SessionId,
         force: bool,
     },
+    /// Reads the structured conversation transcript of a Claude or `agy` agent pane (up to
+    /// `max_items`, capped at `MAX_TRANSCRIPT_ITEMS`), or the current read-only screen for plain
+    /// running shells, without ever attaching or starting a stopped pane.
+    ReadAgentTranscript {
+        session: SessionId,
+        max_items: u32,
+    },
 }
 
 /// Live git and worktree state of a pane's working directory, computed directly by `trm-daemon`
@@ -1427,6 +1439,27 @@ pub struct AgentFeedItem {
     pub agent: AgentKind,
     pub status: AgentStatus,
     pub status_line: Option<AgentStatusLine>,
+}
+
+/// Speaker / entry kind in a parsed agent conversation transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChatRole {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+/// One structured item parsed defensively from an agent's on-disk JSONL transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEntry {
+    pub index: u64,
+    pub role: ChatRole,
+    pub text: String,
+    pub tool_name: Option<String>,
+    pub tool_detail: Option<String>,
+    pub is_error: bool,
+    pub timestamp: Option<String>,
 }
 
 /// The two limits agent plans have: a short one that refills in hours, and a weekly one.
@@ -1849,6 +1882,15 @@ pub enum ServerMessage {
     AgentStopped {
         session: SessionId,
         forced: bool,
+    },
+    /// Answer to `ReadAgentTranscript`. `fallback_screen` holds read-only screen lines when the
+    /// pane is a running plain shell or an agent whose transcript file does not exist yet.
+    AgentTranscript {
+        session: SessionId,
+        agent: Option<AgentKind>,
+        entries: Vec<ChatEntry>,
+        truncated: bool,
+        fallback_screen: Option<Vec<String>>,
     },
 }
 
@@ -2631,6 +2673,10 @@ mod tests {
                 session,
                 force: true,
             },
+            ClientMessage::ReadAgentTranscript {
+                session,
+                max_items: 100,
+            },
         ];
         for msg in client_msgs {
             let mut wire = Vec::new();
@@ -2665,6 +2711,32 @@ mod tests {
                 session,
                 preview: "half typed".to_owned(),
             }),
+            ServerMessage::AgentTranscript {
+                session,
+                agent: Some(AgentKind::Claude),
+                entries: vec![
+                    ChatEntry {
+                        index: 1,
+                        role: ChatRole::User,
+                        text: "hello".to_owned(),
+                        tool_name: None,
+                        tool_detail: None,
+                        is_error: false,
+                        timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
+                    },
+                    ChatEntry {
+                        index: 2,
+                        role: ChatRole::Tool,
+                        text: "cargo test".to_owned(),
+                        tool_name: Some("Bash".to_owned()),
+                        tool_detail: Some("1 test failed".to_owned()),
+                        is_error: true,
+                        timestamp: None,
+                    },
+                ],
+                truncated: true,
+                fallback_screen: None,
+            },
         ];
         for msg in server_msgs {
             let mut wire = Vec::new();
@@ -2675,5 +2747,14 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn agent_session_id_validation_rejects_traversal_and_flags() {
+        assert!(is_valid_agent_session_id("6766e481-e900-4b12-b022-8318adb55201"));
+        assert!(is_valid_agent_session_id("sess_01.a"));
+        for bad in ["", ".", "..", "-resume", "a/b", "a\\b", "a b", "a\nb", "a\0b"] {
+            assert!(!is_valid_agent_session_id(bad), "should reject {bad:?}");
+        }
     }
 }
