@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped on every incompatible wire change. Checked in the `Hello` handshake.
-pub const PROTOCOL_VERSION: u16 = 29;
+pub const PROTOCOL_VERSION: u16 = 30;
 
 /// Maximum byte length accepted for a persisted agent conversation/session ID.
 pub const MAX_AGENT_SESSION_ID_LEN: usize = 128;
@@ -1322,6 +1322,38 @@ pub enum ClientMessage {
         run: CronRunId,
         path: String,
     },
+    /// Subscribes this connection to live agent state transitions across all running panes
+    /// without attaching to or resizing any pane and without starting stopped panes.
+    SubscribeAgentFeed,
+    /// Stops delivering the daemon-wide agent feed to this connection.
+    UnsubscribeAgentFeed,
+    /// Safely submits a prompt to a running pane: refuses if an approval/choice dialog is open,
+    /// refuses if a half-typed draft is detected unless `force` is true, wraps multi-line input
+    /// with bracketed paste when the pane enabled it, and submits with Enter.
+    SendPrompt {
+        session: SessionId,
+        text: String,
+        force: bool,
+    },
+    /// Launches a coding agent in an existing project (either in a new tab or as a column of
+    /// `tab`), detached from the caller.
+    LaunchAgent {
+        project: ProjectId,
+        tab: Option<TabId>,
+        name: Option<String>,
+        agent: AgentKind,
+        prompt: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        permission: CronPermission,
+        cwd: Option<String>,
+    },
+    /// Interrupts (`force: false`) or forcefully terminates (`force: true`) a running agent
+    /// session without attaching to it.
+    StopAgent {
+        session: SessionId,
+        force: bool,
+    },
 }
 
 /// Live git and worktree state of a pane's working directory, computed directly by `trm-daemon`
@@ -1386,6 +1418,15 @@ pub struct AgentStatusLine {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cycle_mode: Option<String>,
+}
+
+/// Snapshot entry of one currently running agent in `ServerMessage::AgentFeedSubscribed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFeedItem {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    pub status: AgentStatus,
+    pub status_line: Option<AgentStatusLine>,
 }
 
 /// The two limits agent plans have: a short one that refills in hours, and a weekly one.
@@ -1789,6 +1830,26 @@ pub enum ServerMessage {
         path: String,
         windows_path: String,
     },
+    /// Answer to `SubscribeAgentFeed` with the live state of every currently running agent.
+    AgentFeedSubscribed {
+        states: Vec<AgentFeedItem>,
+    },
+    /// Answer to `UnsubscribeAgentFeed`.
+    AgentFeedUnsubscribed,
+    /// Answer to `SendPrompt`.
+    PromptSent {
+        session: SessionId,
+    },
+    /// Answer to `LaunchAgent`; the new pane runs detached from the caller.
+    AgentLaunched {
+        pane: PaneInfo,
+        tab: TabInfo,
+    },
+    /// Answer to `StopAgent`.
+    AgentStopped {
+        session: SessionId,
+        forced: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1867,6 +1928,10 @@ pub enum ProtocolError {
     InvalidPin { reason: String },
     #[error("invalid worktree: {reason}")]
     InvalidWorktree { reason: String },
+    #[error("an interactive prompt or approval dialog is open in session {session:?}; resolve it first")]
+    PromptDialogOpen { session: SessionId },
+    #[error("session {session:?} has an unsent draft in its input box: {preview:?}")]
+    DraftDetected { session: SessionId, preview: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2537,6 +2602,78 @@ mod tests {
             read_frame::<ClientMessage, _>(&mut wire.as_slice())?,
             Some(req)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_feed_prompt_and_launch_messages_round_trip() -> Result<(), FrameError> {
+        let session = SessionId(11);
+        let client_msgs = [
+            ClientMessage::SubscribeAgentFeed,
+            ClientMessage::UnsubscribeAgentFeed,
+            ClientMessage::SendPrompt {
+                session,
+                text: "line 1\nline 2".to_owned(),
+                force: false,
+            },
+            ClientMessage::LaunchAgent {
+                project: ProjectId(2),
+                tab: Some(TabId(3)),
+                name: Some("worker".to_owned()),
+                agent: AgentKind::Claude,
+                prompt: Some("run tests".to_owned()),
+                model: Some("sonnet".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission: CronPermission::AcceptEdits,
+                cwd: None,
+            },
+            ClientMessage::StopAgent {
+                session,
+                force: true,
+            },
+        ];
+        for msg in client_msgs {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &msg)?;
+            assert_eq!(
+                read_frame::<ClientMessage, _>(&mut wire.as_slice())?,
+                Some(msg)
+            );
+        }
+
+        let server_msgs = [
+            ServerMessage::AgentFeedSubscribed {
+                states: vec![AgentFeedItem {
+                    session,
+                    agent: AgentKind::Agy,
+                    status: AgentStatus::WaitingShells,
+                    status_line: Some(AgentStatusLine {
+                        model: Some("Gemini Neon".to_owned()),
+                        effort: Some("high".to_owned()),
+                        cycle_mode: Some("accept-edits".to_owned()),
+                    }),
+                }],
+            },
+            ServerMessage::AgentFeedUnsubscribed,
+            ServerMessage::PromptSent { session },
+            ServerMessage::AgentStopped {
+                session,
+                forced: true,
+            },
+            ServerMessage::Error(ProtocolError::PromptDialogOpen { session }),
+            ServerMessage::Error(ProtocolError::DraftDetected {
+                session,
+                preview: "half typed".to_owned(),
+            }),
+        ];
+        for msg in server_msgs {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &msg)?;
+            assert_eq!(
+                read_frame::<ServerMessage, _>(&mut wire.as_slice())?,
+                Some(msg)
+            );
+        }
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ mod worktree;
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::Subcommand;
@@ -110,6 +111,9 @@ pub enum Control {
     /// Create git worktrees where trm keeps them.
     #[command(subcommand)]
     Worktree(worktree::Worktree),
+    /// Follow, launch and stop coding agents without attaching to panes.
+    #[command(subcommand)]
+    Agent(agent::Agent),
     /// Show how much is left of the plan limits of the agents.
     Usage(agent::Usage),
 }
@@ -129,6 +133,7 @@ impl Control {
             Self::Cron(command) => cron::run(c, command),
             Self::Template(command) => template::run(c, command),
             Self::Worktree(command) => worktree::run(c, command),
+            Self::Agent(command) => agent::run(conn, command),
             Self::Usage(args) => agent::usage(c, args),
         }
     }
@@ -159,6 +164,14 @@ fn read_stdin() -> Result<Vec<u8>, CtlError> {
         .read_to_end(&mut buf)
         .map_err(|e| CtlError::Usage(format!("cannot read stdin: {e}")))?;
     Ok(buf)
+}
+
+/// Parses a non-negative duration in seconds (for `--timeout` and `--idle`).
+fn seconds(text: &str) -> Result<Duration, String> {
+    text.parse()
+        .ok()
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(|| "it must be a number of seconds, such as 30 or 0.5".to_owned())
 }
 
 /// The daemon runs elsewhere, so a relative folder means nothing to it.

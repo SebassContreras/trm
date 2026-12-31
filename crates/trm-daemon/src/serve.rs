@@ -28,7 +28,7 @@ use crate::{
     files, git,
     paths::ensure_private_parent,
     reaper::Process,
-    session::{NewPane, Sessions},
+    session::{LaunchAgentRequest, NewPane, Sessions},
     storage::Store,
     usage,
 };
@@ -178,6 +178,7 @@ fn handle_connection(
     );
 
     // Sessions outlive their clients: just stop delivering to this connection.
+    sessions.unsubscribe_agent_feed(connection);
     for &id in &attached {
         if let Ok(session) = sessions.get(id) {
             session.detach(connection);
@@ -828,6 +829,64 @@ fn serve_requests(
                         windows_path,
                     }),
             )?,
+            ClientMessage::SubscribeAgentFeed => {
+                sessions.subscribe_agent_feed(connection, SyncSender::clone(queue));
+            }
+            ClientMessage::UnsubscribeAgentFeed => {
+                sessions.unsubscribe_agent_feed(connection);
+                send(queue, ServerMessage::AgentFeedUnsubscribed)?;
+            }
+            ClientMessage::SendPrompt {
+                session,
+                text,
+                force,
+            } => {
+                let sent = sessions
+                    .get_running_or_closed(session)
+                    .and_then(|found| found.send_prompt(&text, force))
+                    .map(|()| ServerMessage::PromptSent { session });
+                reply(queue, sent)?;
+            }
+            ClientMessage::LaunchAgent {
+                project,
+                tab,
+                name,
+                agent,
+                prompt,
+                model,
+                effort,
+                permission,
+                cwd,
+            } => {
+                let launched = check_name(name.as_deref())
+                    .and_then(|()| {
+                        sessions.launch_agent(LaunchAgentRequest {
+                            project,
+                            tab,
+                            name: name.as_deref(),
+                            agent,
+                            prompt: prompt.as_deref(),
+                            model: model.as_deref(),
+                            effort: effort.as_deref(),
+                            permission,
+                            cwd: cwd.as_deref(),
+                        })
+                    })
+                    .map(|(pane, tab)| ServerMessage::AgentLaunched { pane, tab });
+                reply(queue, launched)?;
+            }
+            ClientMessage::StopAgent { session, force } => {
+                let stopped = sessions.stop_agent(session, force).map(|()| {
+                    if force {
+                        attached.retain(|&id| id != session);
+                    }
+                    ServerMessage::AgentStopped {
+                        session,
+                        forced: force,
+                    }
+                });
+                reply(queue, stopped)?;
+            }
             ClientMessage::BrowseDirs { path } => {
                 let answer = files::browse_dirs(path.as_deref()).map(|(path, parent, entries)| {
                     ServerMessage::DirsListed {
@@ -963,8 +1022,13 @@ fn reply_error(
     context: &str,
     err: ProtocolError,
 ) -> Result<(), ConnectionError> {
-    if !matches!(err, ProtocolError::NotAGitRepository { .. }) {
-        log_line(&format!("rpc error ({context}): {err}"));
+    match &err {
+        ProtocolError::NotAGitRepository { .. } => {}
+        // Never write the user's half-typed draft text (which may contain secrets) to logs.
+        ProtocolError::DraftDetected { session, .. } => {
+            log_line(&format!("rpc error ({context}): draft detected in {session:?}"));
+        }
+        _ => log_line(&format!("rpc error ({context}): {err}")),
     }
     send(queue, ServerMessage::Error(err))
 }

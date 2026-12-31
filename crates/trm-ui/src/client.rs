@@ -2732,8 +2732,13 @@ impl Shared {
             ServerMessage::Hello { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::Attached { .. }
-            // Only the `trm` CLI asks for screen text.
-            | ServerMessage::ScreenText { .. } => DirtyFlags::NONE,
+            // Only the `trm` CLI and mobile web bridge ask for these messages.
+            | ServerMessage::ScreenText { .. }
+            | ServerMessage::AgentFeedSubscribed { .. }
+            | ServerMessage::AgentFeedUnsubscribed
+            | ServerMessage::PromptSent { .. }
+            | ServerMessage::AgentLaunched { .. }
+            | ServerMessage::AgentStopped { .. } => DirtyFlags::NONE,
         }
     }
 

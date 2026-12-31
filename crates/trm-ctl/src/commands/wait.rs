@@ -10,7 +10,7 @@ use clap::Args;
 use regex::Regex;
 use trm_proto::{AgentStatus, ClientMessage, ServerMessage};
 
-use super::agent::status_name;
+use super::{agent::status_name, seconds};
 use crate::{Conn, CtlError, answer, output};
 
 #[derive(Args)]
@@ -43,13 +43,6 @@ struct Until {
 
 /// An agent looks idle for a moment while it starts, before it takes its prompt.
 const AGENT_SETTLED: Duration = Duration::from_secs(2);
-
-fn seconds(text: &str) -> Result<Duration, String> {
-    text.parse()
-        .ok()
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-        .ok_or_else(|| "it must be a number of seconds, such as 30 or 0.5".to_owned())
-}
 
 pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
     let Wait {
@@ -86,12 +79,33 @@ pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
         }
     }
 
-    // The rest follow the live stream: attach, then read frames on a helper thread so a
-    // timeout never interrupts a frame halfway.
-    conn.request(
-        &ClientMessage::Attach { session },
-        answer!(ServerMessage::Attached { .. } => ()),
-    )?;
+    // `--agent` follows the daemon-wide agent feed without attaching or resizing; `--idle` and
+    // `--exit` attach to follow raw PTY output.
+    let mut agent: Option<(AgentStatus, Instant)> = None;
+    if until.agent {
+        let states = conn.request(
+            &ClientMessage::SubscribeAgentFeed,
+            answer!(ServerMessage::AgentFeedSubscribed { states } => states),
+        )?;
+        if let Some(item) = states.into_iter().find(|s| s.session == session) {
+            agent = match item.status {
+                AgentStatus::Done => {
+                    return Err(CtlError::Unexpected("the agent ended".to_owned()));
+                }
+                AgentStatus::Working
+                | AgentStatus::WaitingSubagents
+                | AgentStatus::WaitingShells => None,
+                AgentStatus::Idle | AgentStatus::WaitingApproval | AgentStatus::RateLimited => {
+                    Some((item.status, Instant::now()))
+                }
+            };
+        }
+    } else {
+        conn.request(
+            &ClientMessage::Attach { session },
+            answer!(ServerMessage::Attached { .. } => ()),
+        )?;
+    }
     let (tx, rx) = sync_channel::<Result<ServerMessage, CtlError>>(256);
     thread::spawn(move || {
         loop {
@@ -103,8 +117,6 @@ pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
         }
     });
     let mut last_output = Instant::now();
-    // The state it stopped in, and when.
-    let mut agent: Option<(AgentStatus, Instant)> = None;
     loop {
         let mut slice = Duration::from_millis(50);
         if let Some(d) = deadline {
@@ -137,6 +149,22 @@ pub fn run(mut conn: Conn, args: Wait) -> Result<(), CtlError> {
                         Some((status, Instant::now()))
                     }
                 };
+            }
+            Ok(Ok(ServerMessage::AgentFeedSubscribed { states })) if until.agent => {
+                if let Some(item) = states.into_iter().find(|s| s.session == session) {
+                    agent = match item.status {
+                        AgentStatus::Done => {
+                            return Err(CtlError::Unexpected("the agent ended".to_owned()));
+                        }
+                        AgentStatus::Working
+                        | AgentStatus::WaitingSubagents
+                        | AgentStatus::WaitingShells => None,
+                        _ if agent.is_some_and(|(known, _)| known == item.status) => agent,
+                        AgentStatus::Idle
+                        | AgentStatus::WaitingApproval
+                        | AgentStatus::RateLimited => Some((item.status, Instant::now())),
+                    };
+                }
             }
             Ok(Ok(ServerMessage::Error(e))) => return Err(e.into()),
             Ok(Ok(_)) => {}

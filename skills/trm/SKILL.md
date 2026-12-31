@@ -62,13 +62,14 @@ writes to external services). Do not add tasks the user did not ask for.
 | `trm wait PANE --agent --timeout 600` | Until its agent stops; prints `idle` or `waiting-approval`. Exit code 4 is a timeout |
 | `trm wait PANE --idle 5 --timeout 600` | Until it prints nothing for 5 s, for a shell |
 | `trm send PANE "text" --enter` | Type into it |
+| `trm send PANE "text" --prompt` | Submit a prompt safely (bracketed paste + Enter; refuses open dialogs and drafts) |
 
 After opening a pane, tell the user its id and what you asked the agent, and stop there. Wait for it or read it only if
 the user wants its result. Type only into panes you opened, unless the user names another.
 
 ## Everything else
 
-`trm tab`, `trm project`, `trm cron`, `trm template` and `trm worktree` manage the rest; `trm usage` shows
+`trm agent`, `trm tab`, `trm project`, `trm cron`, `trm template` and `trm worktree` manage the rest; `trm usage` shows
 the plan limits left. `ls` commands take `--json`. See `trm --help` and `trm COMMAND --help`.
 
 - **Agent in its own worktree:** `trm open claude - --cwd "$(trm worktree add NAME)" ...`.

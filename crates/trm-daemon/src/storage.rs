@@ -383,7 +383,7 @@ impl Store {
     pub fn create_tab(&self, project: ProjectId, title: &str) -> Result<TabInfo, StoreError> {
         let conn = self.conn();
         let known: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND closed = 0)",
             [sql(project.0)],
             |row| row.get(0),
         )?;

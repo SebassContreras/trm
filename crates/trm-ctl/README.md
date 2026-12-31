@@ -92,7 +92,7 @@ run it before a commit that touches any of them, and before every push.
 
 <!-- BEGIN GENERATED REFERENCE: do not edit by hand -->
 
-31 commands.
+34 commands.
 
 | Command | What it does |
 | :--- | :--- |
@@ -124,6 +124,9 @@ run it before a commit that touches any of them, and before every push.
 | [`trm template save`](#trm-template-save) | Save the tabs and panes of a project as the template. |
 | [`trm template apply`](#trm-template-apply) | Open the tabs and panes of the template in a project, next to those it has. |
 | [`trm worktree add`](#trm-worktree-add) | Create a worktree with its branch and print its folder, which `trm open --cwd` takes. |
+| [`trm agent feed`](#trm-agent-feed) | Subscribe to live agent state transitions without attaching or starting stopped panes. |
+| [`trm agent launch`](#trm-agent-launch) | Launch a coding agent in an existing project without attaching. |
+| [`trm agent stop`](#trm-agent-stop) | Interrupt or forcefully terminate a running agent session. |
 | [`trm usage`](#trm-usage) | Show how much is left of the plan limits of the agents. |
 | [`trm hook`](#trm-hook) | Report an agent lifecycle hook event to the daemon (always exits 0). *Internal: the agents call it.* |
 | [`trm statusline`](#trm-statusline) | Report agent status-line telemetry to the daemon and optionally wrap an existing command. *Internal: the agents call it.* |
@@ -184,6 +187,8 @@ trm send [OPTIONS] <PANE> <TEXT>
 | `TEXT` | What to type. |
 | `--enter` | Press Enter after the text. |
 | `--raw` | Expand \\n \\r \\t \\e \\\\ and \\xHH in TEXT, for control keys. |
+| `--prompt` | Submit TEXT safely as an agent prompt (bracketed paste + Enter; refuses open dialogs and drafts). |
+| `--force` | Override a half-typed draft warning when using --prompt. |
 
 ### `trm read`
 
@@ -520,6 +525,55 @@ trm worktree add [OPTIONS] <NAME>
 | :--- | :--- |
 | `NAME` | Name of the branch. |
 | `--project PROJECT` | Project to use. Default: `@self`. |
+
+### `trm agent feed`
+
+Subscribe to live agent state transitions without attaching or starting stopped panes.
+
+```text
+trm agent feed [OPTIONS]
+```
+
+| Argument | Meaning |
+| :--- | :--- |
+| `--json` | Print one JSON object per event (NDJSON). |
+| `--once` | Print the current snapshot of running agents and exit. |
+| `--count N` | Stop after printing this many live events after the initial snapshot. |
+| `--timeout SECONDS` | Give up after this many seconds (exit code 4). |
+
+### `trm agent launch`
+
+Launch a coding agent in an existing project without attaching.
+
+```text
+trm agent launch [OPTIONS] <AGENT> [PROMPT]
+```
+
+| Argument | Meaning |
+| :--- | :--- |
+| `AGENT` | Coding agent to launch. One of `claude`, `agy`, `opencode`. |
+| `PROMPT` | Optional initial prompt for the agent. `-` reads stdin. |
+| `--project PROJECT` | Project to use. Default: `@self`. |
+| `--tab TAB` | Existing tab in that project to add the pane to; omit to open a new tab. |
+| `--name NAME` | Name of the pane, and title of the new tab. |
+| `--cwd DIR` | Folder to start in: the project's root (the default) or a folder of one of its git worktrees. |
+| `--model MODEL` | Model of the agent (opencode only takes it in background jobs). |
+| `--effort EFFORT` | Reasoning effort of the agent (claude and agy). One of `low`, `medium`, `high`, `xhigh`, `max`. |
+| `--mode MODE` | Permission mode of the agent (in a pane, opencode only takes `auto`). One of `standard`, `auto`, `accept-edits`, `plan`. |
+
+### `trm agent stop`
+
+Interrupt or forcefully terminate a running agent session.
+
+```text
+trm agent stop [OPTIONS] <PANE>
+```
+
+| Argument | Meaning |
+| :--- | :--- |
+| `PANE` | Pane whose running agent should be stopped. |
+| `--force` | Force-kill the session and its descendants instead of sending SIGINT. |
+| `--yes, -y` | Do it without asking. Needed when there is no terminal to ask on. |
 
 ### `trm usage`
 

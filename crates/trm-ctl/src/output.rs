@@ -11,13 +11,25 @@ pub fn json(value: &Value) -> Result<(), CtlError> {
     text(&format!("{value}\n"))
 }
 
-pub fn text(text: &str) -> Result<(), CtlError> {
+/// Writes one streaming line to stdout. Returns `Ok(false)` when the downstream reader closed
+/// the pipe (`BrokenPipe`), so streaming commands can exit cleanly instead of looping forever.
+pub fn stream_line(text: &str) -> Result<bool, CtlError> {
     let mut out = io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        // The reader has all it wanted, as in `trm ls | head -1`.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        written => written.map_err(CtlError::Output),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(CtlError::Output(e)),
     }
+}
+
+/// Writes one streaming JSON line to stdout; returns `Ok(false)` on `BrokenPipe`.
+pub fn stream_json(value: &Value) -> Result<bool, CtlError> {
+    stream_line(&format!("{value}\n"))
+}
+
+pub fn text(text: &str) -> Result<(), CtlError> {
+    let _ = stream_line(text)?;
+    Ok(())
 }
 
 /// Columns as wide as their longest cell.

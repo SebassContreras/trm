@@ -7,7 +7,7 @@ use trm_proto::{
     SessionId, TabId,
 };
 
-use super::{agent::status_name, read_stdin};
+use super::{agent::status_name, read_stdin, text_or_stdin};
 use crate::{Conn, CtlError, answer, confirm::Confirm, output};
 
 #[derive(Args)]
@@ -29,6 +29,12 @@ pub struct Send {
     /// Expand \n \r \t \e \\ and \xHH in TEXT, for control keys.
     #[arg(long)]
     raw: bool,
+    /// Submit TEXT safely as an agent prompt (bracketed paste + Enter; refuses open dialogs and drafts).
+    #[arg(long, conflicts_with_all = ["enter", "raw"])]
+    prompt: bool,
+    /// Override a half-typed draft warning when using --prompt.
+    #[arg(long, requires = "prompt")]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -225,6 +231,17 @@ fn kill(conn: &mut Conn, session: SessionId) -> Result<(), CtlError> {
 
 pub fn send(conn: &mut Conn, args: Send) -> Result<(), CtlError> {
     let target = conn.resolve_running(&args.pane)?;
+    if args.prompt {
+        let text = text_or_stdin(args.text)?;
+        return conn.request(
+            &ClientMessage::SendPrompt {
+                session: target.pane.id,
+                text,
+                force: args.force,
+            },
+            answer!(ServerMessage::PromptSent { .. } => ()),
+        );
+    }
     let mut data = if args.text == "-" {
         read_stdin()?
     } else if args.raw {

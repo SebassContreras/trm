@@ -314,3 +314,114 @@ fn concurrent_senders_never_interleave_inside_a_line() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn agent_feed_launch_safe_prompt_and_stop_work_from_cli() -> TestResult {
+    let mut fx = Fixture::new()?;
+    let (_, _) = fx.project("proj")?;
+
+    // Launch claude and agy in the existing project without attaching.
+    let claude_out = fx.trm(&[
+        "agent",
+        "launch",
+        "claude",
+        "hello from cli",
+        "--project",
+        "proj",
+        "--name",
+        "c-cli",
+    ])?;
+    assert_eq!(code(&claude_out), Some(0), "{claude_out:?}");
+    let claude_id = String::from_utf8(claude_out.stdout)?.trim().to_owned();
+    fx.wait_for(&claude_id, "PROMPT:hello from cli:")?;
+
+    let agy_out = fx.trm(&[
+        "agent",
+        "launch",
+        "agy",
+        "--project",
+        "proj",
+        "--name",
+        "a-cli",
+    ])?;
+    assert_eq!(code(&agy_out), Some(0), "{agy_out:?}");
+    let agy_id = String::from_utf8(agy_out.stdout)?.trim().to_owned();
+
+    // Wait until agy is registered in the feed snapshot before counting live transitions.
+    fx.trm(&["send", &agy_id, "agy:idle", "--enter"])?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let snap = fx.trm(&["agent", "feed", "--once", "--json"])?;
+        let text = String::from_utf8(snap.stdout)?;
+        if text.contains("\"agent\":\"agy\"") && text.contains("\"status\":\"idle\"") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("agy never appeared in feed snapshot: {text}").into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Start streaming the agent feed and wait for its initial snapshot line before sending hooks.
+    let mut feed_child = Command::new(TRM)
+        .arg("--socket")
+        .arg(&fx.socket)
+        .args(["agent", "feed", "--json", "--count", "2", "--timeout", "15"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let feed_stdout_pipe = feed_child.stdout.take().ok_or("feed stdout not piped")?;
+    let mut reader = std::io::BufReader::new(feed_stdout_pipe);
+    let mut snapshot_line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut snapshot_line)?;
+    assert!(
+        snapshot_line.contains("\"event\":\"snapshot\""),
+        "{snapshot_line}"
+    );
+
+    fx.trm(&["send", &agy_id, "agy:working", "--enter"])?;
+    fx.trm(&["send", &agy_id, "agy:waiting_shells", "--enter"])?;
+
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut rest)?;
+    let status = feed_child.wait()?;
+    assert_eq!(status.code(), Some(0), "feed exited with {status:?}: {rest}");
+    assert!(rest.contains("\"status\":\"working\""), "{rest}");
+    assert!(rest.contains("\"status\":\"waiting-shells\""), "{rest}");
+
+    // One-shot snapshot reports the running agent state without attaching.
+    let once = fx.trm(&["agent", "feed", "--once", "--json"])?;
+    assert_eq!(code(&once), Some(0), "{once:?}");
+    let once_stdout = String::from_utf8(once.stdout)?;
+    assert!(once_stdout.contains("\"event\":\"snapshot\""), "{once_stdout}");
+    assert!(
+        once_stdout.contains("\"status\":\"waiting-shells\""),
+        "{once_stdout}"
+    );
+
+    // Safe prompt send delivers single-line text cleanly and refuses multi-line without bracketed paste.
+    let sent = fx.trm(&["send", &claude_id, "single-safe-line", "--prompt"])?;
+    assert_eq!(code(&sent), Some(0), "{sent:?}");
+    fx.wait_for(&claude_id, "single-safe-line")?;
+    let multi_refused = fx.trm(&["send", &claude_id, "line-one\nline-two", "--prompt"])?;
+    assert_eq!(code(&multi_refused), Some(1), "{multi_refused:?}");
+
+    // Forced stop needs confirmation without --yes (exit code 2), and succeeds with --yes.
+    let no_yes = fx.trm(&["agent", "stop", &agy_id, "--force"])?;
+    assert_eq!(code(&no_yes), Some(2), "{no_yes:?}");
+    let killed = fx.trm(&["agent", "stop", &agy_id, "--force", "--yes"])?;
+    assert_eq!(code(&killed), Some(0), "{killed:?}");
+
+    // Restart daemon: stopped pane stays stopped for `agent feed --once`, `send --prompt`, and `agent stop`.
+    fx.restart_daemon()?;
+    let empty_feed = fx.trm(&["agent", "feed", "--once", "--json"])?;
+    assert_eq!(code(&empty_feed), Some(0), "{empty_feed:?}");
+    assert!(String::from_utf8(empty_feed.stdout)?.trim().is_empty());
+
+    let stopped_send = fx.trm(&["send", "c-cli", "hi", "--prompt"])?;
+    assert_eq!(code(&stopped_send), Some(1), "{stopped_send:?}");
+    let stopped_stop = fx.trm(&["agent", "stop", "c-cli"])?;
+    assert_eq!(code(&stopped_stop), Some(1), "{stopped_stop:?}");
+    assert!(!fx.conn.resolve("c-cli")?.pane.running);
+    Ok(())
+}

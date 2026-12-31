@@ -38,12 +38,15 @@ use alacritty_terminal::{
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    process::{Signal, kill_process_group},
     termios::{Winsize, tcgetpgrp, tcsetwinsize},
 };
 use trm_proto::{
-    AgentKind, AgentStatus, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN, MAX_TERMINAL_DIMENSION,
-    PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId, ProtocolError,
-    ServerMessage, SessionId, TabId, TabInfo, UsageGroup,
+    AgentCronCommand, AgentFeedItem, AgentKind, AgentStatus, CronCommand, CronMode,
+    CronPermission, MAX_CRON_COMMAND_LEN, MAX_PTY_CHUNK, MAX_SCREEN_HISTORY, MAX_SNAPSHOT_LEN,
+    MAX_TERMINAL_DIMENSION, PaneGitInfo, PaneInfo, Placement, ProcessInfo, ProcessState, ProjectId,
+    ProtocolError, ServerMessage, SessionId, TabId, TabInfo, UsageGroup,
+    agent::normalize_effort,
 };
 
 use crate::{
@@ -227,6 +230,9 @@ pub struct Session {
     input: PtyInput,
     emulator: Mutex<Emulator>,
     subscribers: Mutex<Vec<Subscriber>>,
+    /// Daemon-wide agent feed hub (shared with [`Sessions`]) that delivers agent state
+    /// transitions without attaching to or resizing panes.
+    agent_feed: Arc<AgentFeedHub>,
     /// The agent (`claude`, `agy`, `opencode`) running in the foreground of this pane, if any.
     agent: Mutex<Tracker>,
     /// Latest status-line telemetry reported by `trm statusline` or parsed passively from screen.
@@ -292,6 +298,71 @@ impl Session {
             git: next,
         };
         Self::broadcast(&mut lock(&self.subscribers), &message);
+    }
+
+    /// Safely submits a prompt to a running pane: refuses open approval/choice dialogs (even with
+    /// `force`), refuses half-typed input-box drafts unless `force` is true, wraps multi-line
+    /// text with bracketed paste when the pane enabled it, and writes body + Enter atomically.
+    pub fn send_prompt(&self, text: &str, force: bool) -> Result<(), ProtocolError> {
+        let tracked = lock(&self.agent).current();
+        if tracked.is_some_and(|(_, status)| status == AgentStatus::WaitingApproval) {
+            return Err(ProtocolError::PromptDialogOpen { session: self.id });
+        }
+        let kind = tracked
+            .map(|(k, _)| k)
+            .or_else(|| self.foreground_agent().map(|(k, _, _)| k));
+
+        let (bracketed_paste, dialog_open, draft) = {
+            let emulator = lock(&self.emulator);
+            let term = &emulator.term;
+            let lines = Self::screen_lines_from_term(term);
+            let observed = match kind {
+                Some(k) => agents::screen_status(k, &lines),
+                None => agents::classify(&lines),
+            };
+            let dialog_open = observed == AgentStatus::WaitingApproval;
+            let draft = if !force && !dialog_open {
+                agents::prompt::detect_draft(term)
+            } else {
+                None
+            };
+            (
+                term.mode().contains(TermMode::BRACKETED_PASTE),
+                dialog_open,
+                draft,
+            )
+        };
+
+        if dialog_open {
+            return Err(ProtocolError::PromptDialogOpen { session: self.id });
+        }
+        if let Some(preview) = draft {
+            return Err(ProtocolError::DraftDetected {
+                session: self.id,
+                preview,
+            });
+        }
+
+        let payload = agents::prompt::format_prompt(text, bracketed_paste)?;
+        self.write_input(&payload)
+    }
+
+    /// Sends `SIGINT` to the pane's foreground process group (falling back to Ctrl+C on the PTY).
+    pub fn interrupt_foreground(&self) -> Result<(), ProtocolError> {
+        if let Ok(pgrp) = tcgetpgrp(&self.master)
+            && kill_process_group(pgrp, Signal::INT).is_ok()
+        {
+            return Ok(());
+        }
+        self.write_input(b"\x03")
+    }
+
+    fn screen_lines_from_term(term: &Term<PtyReplies>) -> Vec<String> {
+        let grid = term.grid();
+        let last = i32::try_from(term.screen_lines()).unwrap_or(i32::MAX);
+        (0..last)
+            .map(|line| agents::prompt::grid_row_text(grid, line, term.columns()))
+            .collect()
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), ProtocolError> {
@@ -439,6 +510,17 @@ impl Session {
         });
     }
 
+    /// Sends an agent lifecycle or status-line event to attached subscribers AND to daemon-wide
+    /// agent feed subscribers (deduplicated by connection ID), never blocking the PTY pump.
+    fn broadcast_agent_event(&self, message: &ServerMessage) {
+        let attached: HashSet<u64> = {
+            let mut subscribers = lock(&self.subscribers);
+            Self::broadcast(&mut subscribers, message);
+            subscribers.iter().map(|s| s.connection).collect()
+        };
+        self.agent_feed.fan_out(message, &attached);
+    }
+
     /// Applies one batch to the emulator and fans it out, atomically with respect to `attach`.
     fn apply_output(&self, data: &[u8]) {
         let mut emulator = lock(&self.emulator);
@@ -474,7 +556,7 @@ impl Session {
                 agent,
                 status,
             };
-            Self::broadcast(&mut lock(&self.subscribers), &message);
+            self.broadcast_agent_event(&message);
         }
         let Some((kind, pid, cmdline)) = fg else {
             *lock(&self.status_line) = None;
@@ -507,7 +589,7 @@ impl Session {
                     session: self.id,
                     status_line: merged,
                 };
-                Self::broadcast(&mut lock(&self.subscribers), &message);
+                self.broadcast_agent_event(&message);
             }
         }
     }
@@ -603,7 +685,7 @@ impl Session {
                 agent,
                 status,
             };
-            Self::broadcast(&mut lock(&self.subscribers), &message);
+            self.broadcast_agent_event(&message);
         }
         // The footer is newer than any hook, so the hook only counts while it is hidden.
         if let Some(mode) = permission_mode.and_then(agents::claude_hook_mode)
@@ -627,7 +709,7 @@ impl Session {
             status_line: status_line.clone(),
         };
         drop(slot);
-        Self::broadcast(&mut lock(&self.subscribers), &message);
+        self.broadcast_agent_event(&message);
     }
 
     fn check_token(&self, token: &str) -> Result<(), ProtocolError> {
@@ -667,7 +749,7 @@ impl Session {
             session: self.id,
             status_line,
         };
-        Self::broadcast(&mut lock(&self.subscribers), &message);
+        self.broadcast_agent_event(&message);
     }
 
     fn current_size(&self) -> (u16, u16) {
@@ -704,18 +786,68 @@ impl Session {
 
     /// Final message to every client, delivered even if it has to wait for queue room.
     fn announce_exit(&self, exit_code: Option<i32>) {
+        if let Some((agent, status)) = lock(&self.agent).observe(None) {
+            self.broadcast_agent_event(&ServerMessage::AgentStatus {
+                session: self.id,
+                agent,
+                status,
+            });
+        }
         let message = ServerMessage::SessionExited {
             session: self.id,
             exit_code,
         };
-        let targets: Vec<SyncSender<ServerMessage>> = lock(&self.subscribers)
-            .iter()
-            .map(|s| s.queue.clone())
-            .collect();
+        let (targets, attached): (Vec<SyncSender<ServerMessage>>, HashSet<u64>) = {
+            let subs = lock(&self.subscribers);
+            (
+                subs.iter().map(|s| s.queue.clone()).collect(),
+                subs.iter().map(|s| s.connection).collect(),
+            )
+        };
         for queue in targets {
             // A client that is gone just means nobody is left to tell.
             let _ = queue.send(message.clone());
         }
+        self.agent_feed.fan_out(&message, &attached);
+    }
+}
+
+struct FeedSubscriber {
+    connection: u64,
+    queue: SyncSender<ServerMessage>,
+    lagging: bool,
+}
+
+/// Bounded fan-out hub for daemon-wide agent feed subscribers with lagging resync.
+#[derive(Default)]
+struct AgentFeedHub {
+    subscribers: Mutex<Vec<FeedSubscriber>>,
+}
+
+impl AgentFeedHub {
+    fn fan_out(&self, message: &ServerMessage, skip_attached: &HashSet<u64>) {
+        let mut subs = lock(&self.subscribers);
+        subs.retain_mut(|sub| {
+            if skip_attached.contains(&sub.connection) || sub.lagging {
+                return true;
+            }
+            match sub.queue.try_send(message.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    sub.lagging = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+
+    fn has_lagging(&self) -> bool {
+        lock(&self.subscribers).iter().any(|s| s.lagging)
+    }
+
+    fn unsubscribe(&self, connection: u64) {
+        lock(&self.subscribers).retain(|s| s.connection != connection);
     }
 }
 
@@ -745,6 +877,8 @@ pub struct Sessions {
     removed_roots: Mutex<HashMap<ProjectId, String>>,
     /// Signals the background git monitor to scan immediately (or stop on drop).
     git_signal: Arc<(Mutex<GitSignal>, Condvar)>,
+    /// Connections subscribed to daemon-wide agent state transitions (without `Attach`).
+    agent_feed: Arc<AgentFeedHub>,
     usage: UsageBook,
 }
 
@@ -775,6 +909,7 @@ impl Sessions {
             preserve_rows: Mutex::new(HashSet::new()),
             removed_roots: Mutex::new(HashMap::new()),
             git_signal: Arc::clone(&git_signal),
+            agent_feed: Arc::new(AgentFeedHub::default()),
             usage: UsageBook::default(),
         });
         spawn_git_monitor(Arc::downgrade(&sessions), git_signal);
@@ -804,6 +939,228 @@ impl Sessions {
             .get(&id)
             .cloned()
             .ok_or(ProtocolError::UnknownSession { session: id })
+    }
+
+    /// Returns a currently running session without ever starting a stopped pane.
+    /// Stopped workspace panes return [`ProtocolError::SessionClosed`].
+    pub fn get_running_or_closed(&self, id: SessionId) -> Result<Arc<Session>, ProtocolError> {
+        if let Some(session) = lock(&self.map).get(&id).cloned() {
+            return Ok(session);
+        }
+        if self.store.pane(id)?.is_some() {
+            Err(ProtocolError::SessionClosed { session: id })
+        } else {
+            Err(ProtocolError::UnknownSession { session: id })
+        }
+    }
+
+    /// Snapshots every currently running agent without attaching or starting stopped panes.
+    fn collect_feed_snapshot(&self) -> Vec<AgentFeedItem> {
+        let running: Vec<Arc<Session>> = lock(&self.map).values().cloned().collect();
+        let mut items: Vec<AgentFeedItem> = running
+            .into_iter()
+            .filter_map(|session| {
+                let (agent, status) = lock(&session.agent).current()?;
+                let status_line = lock(&session.status_line).clone();
+                Some(AgentFeedItem {
+                    session: session.id(),
+                    agent,
+                    status,
+                    status_line,
+                })
+            })
+            .collect();
+        items.sort_by_key(|item| item.session.0);
+        items
+    }
+
+    /// Atomically snapshots all currently running agents, queues `AgentFeedSubscribed`, and
+    /// registers `connection` for subsequent live updates (lock order: `agent_feed -> map`).
+    pub fn subscribe_agent_feed(&self, connection: u64, queue: SyncSender<ServerMessage>) {
+        let mut subs = lock(&self.agent_feed.subscribers);
+        subs.retain(|s| s.connection != connection);
+        let states = self.collect_feed_snapshot();
+        match queue.try_send(ServerMessage::AgentFeedSubscribed { states }) {
+            Ok(()) => subs.push(FeedSubscriber {
+                connection,
+                queue,
+                lagging: false,
+            }),
+            Err(TrySendError::Full(_)) => subs.push(FeedSubscriber {
+                connection,
+                queue,
+                lagging: true,
+            }),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Resyncs any feed subscriber whose queue filled up by delivering a fresh state snapshot.
+    pub fn resync_lagging_feed(&self) {
+        if !self.agent_feed.has_lagging() {
+            return;
+        }
+        let mut subs = lock(&self.agent_feed.subscribers);
+        if !subs.iter().any(|s| s.lagging) {
+            return;
+        }
+        let states = self.collect_feed_snapshot();
+        let resync = ServerMessage::AgentFeedSubscribed { states };
+        subs.retain_mut(|sub| {
+            if !sub.lagging {
+                return true;
+            }
+            match sub.queue.try_send(resync.clone()) {
+                Ok(()) => {
+                    sub.lagging = false;
+                    true
+                }
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+
+    pub fn unsubscribe_agent_feed(&self, connection: u64) {
+        self.agent_feed.unsubscribe(connection);
+    }
+
+    /// Launches a coding agent in an existing open project, detached from the caller.
+    pub fn launch_agent(
+        self: &Arc<Self>,
+        req: LaunchAgentRequest<'_>,
+    ) -> Result<(PaneInfo, TabInfo), ProtocolError> {
+        let (project_info, _) = self
+            .store
+            .project_record(req.project)?
+            .filter(|(_, closed)| !closed)
+            .ok_or(ProtocolError::UnknownProject {
+                project: req.project,
+            })?;
+
+        let prompt_str = req.prompt.unwrap_or_default();
+        if prompt_str.contains('\0') {
+            return Err(ProtocolError::InvalidCommand {
+                reason: "agent prompt cannot contain NUL bytes".to_owned(),
+            });
+        }
+        let model = match req.model.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                if m.starts_with('-') || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(ProtocolError::InvalidCommand {
+                        reason: format!("invalid model identifier {m:?}"),
+                    });
+                }
+                Some(m.to_owned())
+            }
+            None => None,
+        };
+        let effort = match req.effort.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => {
+                let normalized =
+                    normalize_effort(e).ok_or_else(|| ProtocolError::InvalidCommand {
+                        reason: format!("invalid reasoning effort {e:?}"),
+                    })?;
+                Some(normalized.to_owned())
+            }
+            None => None,
+        };
+
+        let mut spec = AgentCronCommand::new(req.agent, prompt_str);
+        spec.model = model;
+        spec.effort = effort;
+        spec.permission = req.permission;
+
+        let mode = CronMode::PersistentPane;
+        if (spec.model.is_some() && !spec.agent.supports_model(mode))
+            || (spec.effort.is_some() && !spec.agent.supports_effort(mode))
+            || !spec.agent.supported_permissions(mode).contains(&spec.permission)
+        {
+            return Err(ProtocolError::InvalidCommand {
+                reason: format!(
+                    "{} does not support the requested model, effort or permission mode in a pane",
+                    spec.agent.name()
+                ),
+            });
+        }
+        let command = CronCommand::Agent(Box::new(spec));
+        if !prompt_str.trim().is_empty() {
+            command
+                .validate(mode)
+                .map_err(|reason| ProtocolError::InvalidCommand { reason })?;
+        } else {
+            let len = command.to_shell_line(mode).len();
+            if len > MAX_CRON_COMMAND_LEN {
+                return Err(ProtocolError::InvalidCommand {
+                    reason: format!(
+                        "the command line takes {len} bytes and the limit is {MAX_CRON_COMMAND_LEN}"
+                    ),
+                });
+            }
+        }
+        let argv = command.agent_argv(mode);
+
+        // Validate `cwd` before creating any tab so invalid folders never leave transient tabs.
+        let validated_cwd = match req.cwd {
+            Some(dir) => Some(git::validate_pane_cwd(&project_info.root, dir)?),
+            None => None,
+        };
+
+        let pane_name = req.name.unwrap_or_else(|| req.agent.name());
+        let (tab_id, created_tab) = match req.tab {
+            Some(tab_id) => {
+                let owner = self.store.project_of_tab(tab_id)?;
+                if owner.as_ref().map(|p| p.id) != Some(req.project) {
+                    return Err(ProtocolError::UnknownTab { tab: tab_id });
+                }
+                (tab_id, false)
+            }
+            None => {
+                let tab = self.store.create_tab(req.project, pane_name)?;
+                (tab.id, true)
+            }
+        };
+
+        let created = self.create_pane(
+            NewPane {
+                tab: tab_id,
+                name: Some(pane_name),
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                placement: Placement::ColumnsEqual,
+                command: argv.as_deref(),
+                cwd: validated_cwd.as_deref(),
+            },
+            None,
+        );
+        match created {
+            Ok((_session, pump, pane, tab)) => {
+                pump.spawn();
+                Ok((pane, tab))
+            }
+            Err(e) => {
+                if created_tab
+                    && let Err(rollback) = self.store.delete_tab(tab_id)
+                {
+                    eprintln!(
+                        "trm-daemon: cannot roll back tab {:?} after failed agent launch: {rollback}",
+                        tab_id
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Gracefully interrupts (`force: false`) or forcefully terminates (`force: true`) a running
+    /// agent session without attaching or starting stopped panes.
+    pub fn stop_agent(&self, id: SessionId, force: bool) -> Result<(), ProtocolError> {
+        let session = self.get_running_or_closed(id)?;
+        if force {
+            self.kill_session(id)
+        } else {
+            session.interrupt_foreground()
+        }
     }
 
     /// Persists a validated agent conversation ID to SQLite before updating the in-memory
@@ -1474,6 +1831,7 @@ impl Sessions {
                     .into_iter()
                     .collect(),
             ),
+            agent_feed: Arc::clone(&self.agent_feed),
         });
         let pump = Pump {
             session: Arc::clone(&session),
@@ -1633,6 +1991,19 @@ pub struct NewPane<'a> {
     pub cwd: Option<&'a str>,
 }
 
+/// Structured parameters for launching a coding agent in an existing project.
+pub struct LaunchAgentRequest<'a> {
+    pub project: ProjectId,
+    pub tab: Option<TabId>,
+    pub name: Option<&'a str>,
+    pub agent: AgentKind,
+    pub prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub permission: CronPermission,
+    pub cwd: Option<&'a str>,
+}
+
 /// Runs a single background thread per daemon that inspects `/proc/<pid>/cwd` for subscribed
 /// panes, deduplicates directories, runs `git` once per unique repo/worktree directory, and
 /// broadcasts `PaneGitChanged` only when a pane's git state changes.
@@ -1734,6 +2105,7 @@ impl Pump {
                 }
                 Ok(Batch::Idle) => {
                     self.session.retry_lagging();
+                    self.sessions.resync_lagging_feed();
                     self.refresh_agent();
                     last_agent_check = Instant::now();
                 }

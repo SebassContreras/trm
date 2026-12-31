@@ -11,6 +11,7 @@ pub mod agy;
 pub mod claude;
 pub mod launch;
 pub mod opencode;
+pub mod prompt;
 mod screen;
 mod shells;
 mod tracker;
@@ -31,7 +32,7 @@ pub use claude::{
     read_live_session_id as read_claude_live_session_id,
     read_settings_effort as read_claude_settings_effort,
 };
-pub use screen::{classify, is_rate_limit_error};
+pub use screen::{classify, is_rate_limit_error, screen_status};
 pub use tracker::{Tracker, hook_status};
 
 /// Minimum interval between read-only disk metadata polls for the same foreground agent PID.
